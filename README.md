@@ -2,9 +2,9 @@
 
 将办公电脑上已授权的 Android 手机接入独立测试环境。不需要 Chat AI、Staff MCP、SSH 转发或 USB/IP。服务端运行本机管理页和独立 TLS 端口；一个 Client 进程只为批准的设备创建本地 ADB 入口。两端都使用原版 Platform Tools。
 
-## 运行服务端
+## 先在本机看手机
 
-使用 Node.js 24、npm 和 `adb`。先在办公电脑确认 `adb devices -l` 可识别设备并在手机上完成调试授权。Windows 注意 USB 驱动，Linux 注意 USB 权限。不要用两套不同版本的 Platform Tools 反复接管同一个 ADB Server。
+在接手机的电脑上，进入有 `package.json` 的项目根目录。已经装好依赖、构建完成的副本只需 `npm start`。全新源码使用 Node.js 24 和 npm，第一次先执行：
 
 ```sh
 npm ci
@@ -12,7 +12,26 @@ npm run build
 npm start
 ```
 
-默认只在本机监听。需要供远端使用时，启动前将 `DEVICE_HOST` 设为办公电脑上 Docker 可以访问的**具体内网 IPv4**，例如 Linux 的 `export DEVICE_HOST=192.0.2.10` 或 PowerShell 的 `$env:DEVICE_HOST='192.0.2.10'`（示例地址请替换）。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528）。不开放 5037 或管理页。
+打开终端输出的完整 `Admin:` 链接，等待 USB 设备出现。手机首次接入需要允许调试。点击设备上的「只读投屏」即可验证实时画面，不需要 Docker 或 Client。不要把当前管理链接发给别人。关闭浏览器不停止服务；回到终端按 Ctrl+C 才会停止。再次运行只需 `npm start`。
+
+### 工具发现与一次性设置
+
+- 服务端启动时打印实际使用的路径。默认从 `PATH`、Android SDK 的 `platform-tools` 目录（`ANDROID_HOME`、`ANDROID_SDK_ROOT`、用户默认 SDK 路径）查找 ADB 和 Fastboot，也在 ADB 同目录找 Fastboot。Windows 需 USB 驱动，Linux 需设备访问权限。缺少工具不会阻止管理页启动。
+- 可选投屏使用官方 `scrcpy-server-v3.3.3`，不是桌面端 `scrcpy`。可直接放在 `tools/scrcpy-server-v3.3.3` 或个人设置目录下，也会检查 `PATH` 和 Linux 常用安装目录中的 `scrcpy-server`。程序只使用与固定版本校验值一致的文件，不自动下载或执行未知文件。
+- 首次运行生成 `~/.staff-device/settings.json`（具体路径见启动日志）。通常不用编辑。未识别时填入对应文件的完整路径，保存后重启服务即可；空字符串表示自动查找。`fastboot` 或 `scrcpy` 可设为 `false` 禁用。已有的 `ADB_PATH`、`FASTBOOT_PATH`、`SCRCPY_SERVER_PATH`、`DEVICE_HOST` 环境变量仍优先，不需要设置。
+
+```json
+{
+    "adb": "",
+    "fastboot": "",
+    "scrcpy": "",
+    "deviceHost": "127.0.0.1"
+}
+```
+
+### 接入远程测试环境
+
+默认只在本机监听。远程 Docker 需要连接时，把上面 `deviceHost` 改成办公电脑可达的**具体内网 IPv4**，保存并重启。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528）。不开放 5037 或管理页。
 
 1. 在本机打开控制台输出的 `Admin` 链接。它含本次进程的管理密钥，禁止分享、转发或公开日志。浏览器将密钥保存在当前标签页中。管理服务仅监听 `127.0.0.1`，`WEB_PORT` 默认 9527。
 2. 将 `Client` 行中的 `--server` 和 `--pin` 通过可信途径提供给目标测试环境；证书保存在 `STAFF_DEVICE_HOME`（默认个人目录下 `.staff-device`），私钥仅限服务用户可读。更换证书需要重新核对指纹。
@@ -34,11 +53,11 @@ npx --offline -y --package ./staff-device-client-0.2.0.tgz staff-device-client -
 - 本机管理员授权的是**整个执行环境**，包含有权访问其回环地址的 SSH 和 Shell 使用者。程序不隔离整个网络，不阻止执行环境另行连接其它地址。批准 ADB 代表允许广泛设备操作，包括 Shell、文件读写和重启，请用专用测试机。
 - 只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持 `adb reverse`、任意 USB 透传。不是所有原版命令和测试框架都已验证。
 - 分配和远程地址只保留在本次服务进程内。未审批申请约 5 分钟失效，客户端掉线保留授权约 2 分钟；手机掉线而 Client 仍在线时不释放分配。恢复依赖稳定且唯一的设备序列号，不能防止伪造序列号。USB 重枚举时重建桥接，不自动重放中断的业务命令。`adb wait-for-device` 不保证系统就绪或已解锁。
-- 投屏可选。将 `SCRCPY_SERVER_PATH` 指向自行校验的官方 `scrcpy-server-v3.3.3` 文件，重启服务，使用支持 WebCodecs H.264 的浏览器。在卡片按需启动，只读模式不会转发输入。投屏会向设备临时推送并运行 scrcpy-server；不要在禁止临时程序的设备上使用。人工接管会暂停远程通道，但不能停止手机里已运行的测试。键盘仅支持基础功能键和可打印 ASCII。关闭页面不结束授权或解除手动暂停。
+- 投屏可选。使用支持 WebCodecs H.264 的浏览器。在卡片按需启动，只读模式不会转发输入。投屏会向设备临时推送并运行 scrcpy-server；不要在禁止临时程序的设备上使用。人工接管会暂停远程通道，但不能停止手机里已运行的测试。键盘仅支持基础功能键和可打印 ASCII。关闭页面不结束授权或解除手动暂停。
 
 ## 可选：Fastboot 故障恢复
 
-在连接手机的电脑上设置 `FASTBOOT_PATH` 为可信的原版 `fastboot` 可执行文件路径后启动服务。不设置时不枚举 Fastboot，也不会开放相应权限。两端需安装支持网络设备登记的 Platform Tools；Client 默认通过 PATH 查找 `fastboot`，也可以单独设置 `FASTBOOT_PATH`。
+服务端找到 Fastboot 后自动枚举，但不会自动授权。两端需安装支持网络设备登记的 Platform Tools；Client 默认通过 PATH 查找 `fastboot`，也可以单独设置 `FASTBOOT_PATH`。
 
 - 在本机管理页选中 USB 设备，另勾选「另允许 Fastboot 查询和重启」，再批准或更新分配。授权包含该设备返回 Android 后的 ADB 访问。远程 ADB 地址不提供 Fastboot。
 - 仅在 USB 序列号相同且唯一时延续分配，不按 USB 插口或设备型号推测身份。换序列号会出现新设备，需要人工核对和重新分配。相同序列号同时出现在两种模式或多台手机上时暂停通道。未确认机型支持标准 Fastboot 和可远程退出前，不要远程切入引导模式。

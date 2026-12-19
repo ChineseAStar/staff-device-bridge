@@ -31,6 +31,7 @@ export function admin(
     secret: string,
     pin: string,
     endpoint: string,
+    scrcpy?: Buffer,
 ) {
     const host = `127.0.0.1:${port}`;
     const origin = `http://${host}`;
@@ -107,7 +108,7 @@ export function admin(
                 endpoint,
                 adbOnline: devices.online,
                 fastbootEnabled: Boolean(devices.fastboot),
-                mirror: Boolean(process.env.SCRCPY_SERVER_PATH),
+                mirror: Boolean(scrcpy),
                 devices: devices.list(),
                 clients: sessions.list(),
             };
@@ -133,7 +134,7 @@ export function admin(
     const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
     http.on("upgrade", (req, socket, head) => {
         if (
-            !process.env.SCRCPY_SERVER_PATH ||
+            !scrcpy ||
             req.headers.host !== host ||
             req.headers.origin !== origin ||
             req.headers["sec-websocket-protocol"] !== `admin.${secret}` ||
@@ -156,7 +157,7 @@ export function admin(
             viewers.set(ws, { id, control, transport });
             ws.on("error", () => ws.terminate());
             ws.once("close", () => viewers.delete(ws));
-            mirror(ws, devices.port, transport, control);
+            mirror(ws, devices.port, transport, control, scrcpy);
         });
     });
     return { http, refresh };

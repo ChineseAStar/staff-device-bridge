@@ -180,7 +180,7 @@ export class Devices {
                 current = await fastboot.scan();
                 failed = false;
             } catch {
-                if (!failed) console.warn("Fastboot 枚举失败，请检查 FASTBOOT_PATH 和 USB 权限");
+                if (!failed) console.warn("Fastboot 枚举失败，请检查本机工具路径和 USB 权限");
                 failed = true;
                 current = new Map();
             }
@@ -194,8 +194,9 @@ export class Devices {
             await delay(failed ? 10000 : 2000);
         }
     }
-    async watch() {
+    async watch(adbAvailable: boolean) {
         if (this.fastboot) void this.watchFastboot(this.fastboot);
+        if (!adbAvailable) return;
         setInterval(() => this.retry(), 5000).unref();
         for (;;) {
             try {

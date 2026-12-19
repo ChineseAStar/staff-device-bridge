@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import { AdbServerClient, type Adb } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from "@yume-chan/adb-scrcpy";
@@ -97,12 +96,13 @@ export function mirror(
     adbPort: number,
     transportId: number,
     control: boolean,
+    jar: Buffer,
 ): void {
     const session = new AbortController();
     const { signal } = session;
     let adb: Adb | undefined;
     let client: AdbScrcpyClient<AdbScrcpyOptions3_3_3<true>> | undefined;
-    let failure = "无法读取 SCRCPY_SERVER_PATH 指定的 scrcpy-server 3.3.3";
+    let failure = "无法连接指定的 ADB 设备";
     const timeout = setTimeout(() => stop("预览启动超时"), 20_000);
 
     function stop(reason: string) {
@@ -121,12 +121,6 @@ export function mirror(
         if (!Number.isSafeInteger(transportId) || transportId <= 0) {
             return stop("无效的 ADB transport ID");
         }
-        const path = process.env.SCRCPY_SERVER_PATH;
-        if (!path) return stop("未配置 SCRCPY_SERVER_PATH（需要 scrcpy-server 3.3.3）");
-        const jar = await readFile(path, { signal });
-        if (!jar.length || signal.aborted) return stop(failure);
-
-        failure = "无法连接指定的 ADB 设备";
         const server = new AdbServerClient(new SessionConnector(adbPort, signal));
         adb = await server.createAdb({ transportId: BigInt(transportId) });
         if (signal.aborted) return adb.close();
@@ -137,7 +131,7 @@ export function mirror(
         failure = "无法推送 scrcpy-server";
         const scid = ScrcpyInstanceId.random();
         const remote = `/data/local/tmp/staff-scrcpy-${scid.value}.jar`;
-        await AdbScrcpyClient.pushServer(adb, ReadableStream.from([jar]), remote);
+        await AdbScrcpyClient.pushServer(adb, ReadableStream.from([Buffer.from(jar)]), remote);
         if (signal.aborted || ws.readyState !== WebSocket.OPEN) return stop("预览已关闭");
 
         failure = "启动失败，请检查 scrcpy-server 3.3.3 和设备编码支持";
