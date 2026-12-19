@@ -1,0 +1,9 @@
+node_modules/
+dist/
+out/
+.next/
+*.tgz
+*.tsbuildinfo
+*.log
+.env*
+web/next-env.d.ts

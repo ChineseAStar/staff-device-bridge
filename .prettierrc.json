@@ -1,0 +1,13 @@
+{
+    "tabWidth": 4,
+    "printWidth": 100,
+    "semi": true,
+    "singleQuote": false,
+    "quoteProps": "preserve",
+    "trailingComma": "all",
+    "arrowParens": "avoid",
+    "objectWrap": "preserve",
+    "embeddedLanguageFormatting": "off",
+    "proseWrap": "preserve",
+    "endOfLine": "lf"
+}

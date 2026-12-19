@@ -1,0 +1,226 @@
+#!/usr/bin/env node
+import { generateKeyPairSync, sign } from "node:crypto";
+import { createServer, type Socket } from "node:net";
+import { connect, type TLSSocket } from "node:tls";
+import { parseArgs } from "node:util";
+import { hostname } from "node:os";
+import { once } from "node:events";
+import { adb, portNumber } from "../../../shared/adb.js";
+import { fingerprint, proof, messages, writeMessage, type Update } from "../../../shared/wire.js";
+
+const { values } = parseArgs({
+    options: {
+        server: { type: "string" },
+        pin: { type: "string" },
+        name: { type: "string", default: hostname() },
+        "adb-port": { type: "string" },
+        help: { type: "boolean" },
+    },
+});
+if (values.help || !values.server || !values.pin) {
+    console.error(
+        "Usage: staff-device-client --server HOST:PORT --pin SHA256_HEX [--name NAME] [--adb-port 5037]",
+    );
+    process.exit(values.help ? 0 : 1);
+}
+const { name, pin } = values;
+const endpoint = /^([\w.-]+):(\d+)$/.exec(values.server);
+if (!endpoint || !/^[-\w.]{1,64}$/.test(name) || !/^[a-f\d]{64}$/i.test(pin))
+    throw Error("Invalid server, name or fingerprint");
+const host = endpoint[1];
+const port = portNumber(endpoint[2], 9528);
+const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
+const local = (...args: string[]) => adb(adbPort, ...args);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const encoded = publicKey.export({ format: "der", type: "spki" });
+const key = encoded.toString("base64");
+const listeners = new Map<string, Endpoint>();
+let control: TLSSocket | undefined;
+let stopping = false;
+let status = "";
+function report(message: string) {
+    if (status === message) return;
+    status = message;
+    console.error(message);
+}
+function open(device: string | null, ready: (socket: TLSSocket) => void) {
+    // A self-signed server is authenticated by its exact pinned certificate, before any application data.
+    const socket = connect({ host, port, minVersion: "TLSv1.3", rejectUnauthorized: false }, () => {
+        if (fingerprint(socket.getPeerCertificate().raw) !== pin!.toLowerCase()) {
+            socket.destroy();
+            report("Certificate mismatch. Verify --pin on the host.");
+            void stop(1);
+            return;
+        }
+        socket.setTimeout(device ? 0 : 20000);
+        const signature = sign(null, proof(socket, name, device), privateKey).toString("base64");
+        writeMessage(socket, { v: 1, name, device, key, signature });
+        ready(socket);
+    });
+    socket.setTimeout(10000, () => socket.destroy());
+    socket.on("error", () => socket.destroy());
+    return socket;
+}
+class Endpoint {
+    readonly server = createServer(socket => this.attach(socket));
+    private active = new Set<Socket>();
+    private pending: Promise<void> = Promise.resolve();
+    private target = "";
+    private online = false;
+    constructor(readonly id: string) {
+        this.server.on("error", error => {
+            console.error(error.message);
+            void stop(1);
+        });
+        this.server.listen(0, "127.0.0.1", () => {
+            const addr = this.server.address();
+            if (!addr || typeof addr === "string") return;
+            this.target = `127.0.0.1:${addr.port}`;
+            console.error(`ADB endpoint ${this.target} [${this.id.slice(0, 8)}]`);
+            if (this.online) this.ensure();
+        });
+    }
+    private attach(socket: Socket) {
+        if (!this.online) {
+            socket.destroy();
+            return;
+        }
+        this.active.add(socket);
+        socket.on("error", () => socket.destroy());
+        const upstream = open(this.id, stream => {
+            if (socket.destroyed) {
+                stream.destroy();
+                return;
+            }
+            stream.pipe(socket);
+            socket.pipe(stream);
+        });
+        upstream.on("close", () => socket.destroy());
+        socket.on("close", () => {
+            this.active.delete(socket);
+            upstream.destroy();
+        });
+    }
+    private ensure() {
+        if (!this.target || this.active.size) return;
+        this.pending = this.pending
+            .then(async () => {
+                if (!this.online || this.active.size) return;
+                const output = await local("connect", this.target);
+                if (!/^(already )?connected to /.test(output))
+                    console.error("Waiting for ADB:", this.target);
+            })
+            .catch(() => {
+                console.error("Cannot reach local ADB, retrying");
+            });
+    }
+    setOnline(online: boolean) {
+        const disconnect = this.online && !online;
+        this.online = online;
+        if (online) this.ensure();
+        else if (disconnect) {
+            for (const socket of this.active) socket.destroy();
+            if (this.target)
+                this.pending = this.pending
+                    .then(() => local("disconnect", this.target))
+                    .then(
+                        () => {},
+                        () => {},
+                    );
+        }
+    }
+    close() {
+        this.setOnline(false);
+        this.server.close();
+        return this.pending;
+    }
+}
+function update(input: unknown) {
+    const { state, devices } = input as Update;
+    if (state === "revoked") {
+        report("Access revoked");
+        void stop(0);
+        return;
+    }
+    if (
+        !["pending", "approved"].includes(state) ||
+        !Array.isArray(devices) ||
+        devices.length > 32 ||
+        devices.some(d => typeof d.id !== "string" || typeof d.online !== "boolean")
+    )
+        throw Error("Invalid server state");
+    report(
+        state === "pending"
+            ? "Waiting for approval"
+            : `Approved: ${devices.filter(d => d.online).length}/${devices.length} online`,
+    );
+    for (const [id, endpoint] of listeners) {
+        if (!devices.some(d => d.id === id)) {
+            listeners.delete(id);
+            void endpoint.close();
+        }
+    }
+    for (const { id, online } of devices) {
+        const endpoint = listeners.get(id) ?? new Endpoint(id);
+        listeners.set(id, endpoint);
+        endpoint.setOnline(online);
+    }
+}
+function dial() {
+    if (stopping) return;
+    const socket = open(null, stream => {
+        let lastUpdate = Date.now();
+        messages(stream, input => {
+            lastUpdate = Date.now();
+            update(input);
+        });
+        const beat = setInterval(() => {
+            if (Date.now() - lastUpdate > 20000) stream.destroy();
+            else stream.write("\n");
+        }, 5000);
+        stream.once("close", () => clearInterval(beat));
+    });
+    control = socket;
+    socket.once("close", () => {
+        if (stopping) return;
+        for (const endpoint of listeners.values()) endpoint.setOnline(false);
+        report("Server disconnected, retrying");
+        setTimeout(dial, 3000);
+    });
+}
+async function stop(code: number) {
+    if (stopping) return;
+    stopping = true;
+    control?.destroy();
+    await Promise.all([...listeners.values()].map(e => e.close()));
+    process.exit(code);
+}
+// A named pipe / Linux abstract socket lives exactly as long as this process.
+const lock = createServer(s => s.destroy());
+const lockName = "staff-device-adb-" + adbPort;
+lock.listen(process.platform === "win32" ? "\\\\.\\pipe\\" + lockName : "\0" + lockName);
+await once(lock, "listening").catch(() => {
+    console.error("Another client is using this ADB server");
+    process.exit(1);
+});
+process.on("SIGTERM", () => void stop(0));
+process.on("SIGINT", () => void stop(0));
+try {
+    await local("start-server");
+    if (
+        (await local("devices"))
+            .split("\n")
+            .slice(1)
+            .some(line => line.trim())
+    ) {
+        console.error(
+            "Local ADB already has devices. Use a dedicated execution environment or an empty ADB server via --adb-port.",
+        );
+        process.exit(1);
+    }
+} catch {
+    console.error("Cannot start local adb. Check Platform Tools, ADB_PATH and --adb-port.");
+    process.exit(1);
+}
+console.error(`Client ${name} SHA256 ${fingerprint(encoded)}`);
+dial();

@@ -1,0 +1,19 @@
+{
+    "name": "staff-device-client",
+    "version": "0.1.0",
+    "type": "module",
+    "description": "Attach approved Staff Device transports to a local Android Debug Bridge server",
+    "bin": {
+        "staff-device-client": "dist/main.js"
+    },
+    "engines": {
+        "node": ">=24"
+    },
+    "files": [
+        "dist/main.js"
+    ],
+    "scripts": {
+        "build": "esbuild src/main.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/main.js",
+        "prepack": "npm run build"
+    }
+}
