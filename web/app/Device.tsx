@@ -7,6 +7,8 @@ import {
     type DeviceView,
 } from "../../shared/admin";
 import Mirror from "./Mirror";
+import { readinessLabels } from "../../shared/checks";
+import { Compatibility, Identity, Extensions } from "./Compatibility";
 
 type Submit = (action: Action) => Promise<boolean>;
 type Props = { d: DeviceView; data: Dashboard; submit: Submit };
@@ -130,6 +132,7 @@ function Permissions({ d, owner, data, submit }: Props & { owner?: ClientView })
 }
 export default function Device({ d, data, submit }: Props) {
     const owner = data.clients.find(c => c.devices.includes(d.id));
+    const props = { d, data, submit, owner, usbAvailable: data.usbAvailable };
     const [view, setView] = useState<"view" | "control">();
     const [expanded, expand] = useState(false);
     const [editing, edit] = useState(false);
@@ -166,6 +169,10 @@ export default function Device({ d, data, submit }: Props) {
                     {d.android && <span>Android {d.android}</span>}
                     {d.battery !== undefined && <span>电量 {d.battery}%</span>}
                     <span>{access}</span>
+                    {d.readiness && <span>{readinessLabels[d.readiness]}</span>}
+                    {d.bootSerial && d.serial !== d.bootSerial && (
+                        <span>当前序列号：{d.bootSerial}</span>
+                    )}
                     {owner?.fastboot.includes(d.id) && <span>已授权 Fastboot</span>}
                 </div>
             )}
@@ -213,6 +220,16 @@ export default function Device({ d, data, submit }: Props) {
             {editing && !expanded && (
                 <div className="manage">
                     <Profile d={d} submit={submit} />
+                    {!data.limited && (
+                        <>
+                            <Compatibility d={d} submit={submit} />
+                            {!d.remote && <Identity key={JSON.stringify(d.modes)} {...props} />}
+                            <Extensions
+                                key={`${owner?.id}:${owner?.fastboot.includes(d.id)}:${JSON.stringify(owner?.extensions?.[d.id])}`}
+                                {...props}
+                            />
+                        </>
+                    )}
                     <Permissions
                         key={(owner?.id ?? "") + owner?.fastboot.includes(d.id)}
                         d={d}

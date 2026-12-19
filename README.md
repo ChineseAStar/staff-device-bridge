@@ -40,7 +40,7 @@ npm start
 
 ## Web 工作台
 
-- **设备管理**：按名称、备注、型号或序列号搜索，筛选连接方式、在线及占用状态。Android 版本、电量在上线时读取。点击「管理」为已确认身份的手机保存名称和备注（保存在本机设置目录的 `profiles.json`，不依据 IP 匹配）、分配或撤销客户端权限。
+- **设备管理**：按名称、备注、型号或各模式序列号搜索，筛选连接方式、在线及占用状态。Android 版本、电量在上线时读取。点击「管理」为已确认身份的手机保存名称和备注（保存在本机设置目录的 `profiles.json`，不依据 IP 匹配）、分配或撤销客户端权限。
 - **查看和控制**：「只读投屏」不会向手机发送输入；「控制设备」在收到画面后支持单指点击、长按、滑动、鼠标、键盘及下方的安卓导航键。每台手机只允许一个控制窗口。接管已分配的设备前会提示；控制期间暂停设备桥接，结束控制或控制连接断开后恢复原分配。已手动暂停的通道仍需手动恢复。暂停桥接不能停止手机内已运行的程序。
 - **客户端**：核对接入指纹、选择设备、独立勾选 Fastboot 权限。仅有一台设备的客户端被撤权后需要重新启动 Client 才能再次申请。
 - **活动记录**：仅保留本次进程内最近 100 条状态变化和控制事件，不记录投屏画面或输入内容。
@@ -51,7 +51,7 @@ npm start
 Client 的独立 npm 工作区是 `packages/client`，没有运行时 npm 依赖。未发布前在仓库根执行 `npm pack -w packages/client`，将生成的 `.tgz` 传给测试环境。**不要在未核对包名和发布者时从公共 npm 安装同名包。**
 
 ```sh
-npx --offline -y --package ./staff-device-client-0.2.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
+npx --offline -y --package ./staff-device-client-0.3.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
 ```
 
 也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端身份只在内存，进程重建需重新审批。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
@@ -63,14 +63,32 @@ npx --offline -y --package ./staff-device-client-0.2.0.tgz staff-device-client -
 - 分配和远程地址只保留在本次服务进程内。未审批申请约 5 分钟失效，客户端掉线保留授权约 2 分钟；手机掉线而 Client 仍在线时不释放分配。恢复依赖稳定且唯一的设备序列号，不能防止伪造序列号。USB 重枚举时重建桥接，不自动重放中断的业务命令。`adb wait-for-device` 不保证系统就绪或已解锁。
 - 投屏可选。使用支持 WebCodecs H.264 的浏览器。在卡片按需启动，只读模式不会转发输入。投屏会向设备临时推送并运行 scrcpy-server；不要在禁止临时程序的设备上使用。人工接管会暂停远程通道，但不能停止手机里已运行的测试。键盘仅支持基础功能键和可打印 ASCII。关闭页面不结束授权或解除手动暂停。
 
+## 重启恢复和只读自检
+
+- **ADB 在线不等于可以开始测试**。重新枚举后，服务端核对设备、重新选择 transport，Client 在同一进程和分配下复用原 ADB 地址。Web 卡片和 Client 日志按设备短编号显示状态：`waiting` 等待 Shell、`booting` 等待 `sys.boot_completed=1`、`package` 等待包管理器、`locked` 等待当前用户首次解锁、`unconfirmed` 无法确认解锁状态、`ready` 基础就绪。就绪前仍可用已授权的 ADB 诊断。状态为周期采样，不代表屏幕未锁或目标应用已恢复。
+- 本机「管理 → 只读自检」只检查当前模式。Android 检查上述四项，另查询 `/system/bin/sh` 文件属性和 `logcat -g` 缓冲区信息，不读取日志正文；Fastboot 查询 `product` 与 `is-userspace`。切换设备连接后清除旧结果。自检不切换模式、不代替刷机工具或应用测试。
+- 手机仍须信任办公电脑的 ADB 密钥。普通重启后若手机保留授权，可自动重连；出现 `unauthorized` 需在手机上确认，首次解锁也可能需人工完成。设备离线时不会自行重启、解锁或重试中断的业务命令。
+
 ## 可选：Fastboot 故障恢复
 
 服务端找到 Fastboot 后自动枚举，但不会自动授权。两端需安装支持网络设备登记的 Platform Tools；Client 默认通过 PATH 查找 `fastboot`，也可以单独设置 `FASTBOOT_PATH`。
 
 - 在本机管理页选中 USB 设备，另勾选「另允许 Fastboot 查询和重启」，再批准或更新分配。授权包含该设备返回 Android 后的 ADB 访问。远程 ADB 地址不提供 Fastboot。
-- 仅在 USB 序列号相同且唯一时延续分配，不按 USB 插口或设备型号推测身份。换序列号会出现新设备，需要人工核对和重新分配。相同序列号同时出现在两种模式或多台手机上时暂停通道。未确认机型支持标准 Fastboot 和可远程退出前，不要远程切入引导模式。
-- 设备进入该模式后，Client 用原版 `fastboot connect` 登记独立回环端口。通过 `fastboot devices` 查看目标，再用 `fastboot -s tcp:127.0.0.1:端口 getvar product` 查询。支持 `getvar`（含 `all`）、`reboot`、`reboot bootloader`，不透传下载、刷写、擦除、解锁或厂商命令。原版 ADB 的 `reboot bootloader` 和 `reboot fastboot` 服务也只对该授权开放；这不限制已授权 ADB Shell 本身能执行的操作。
+- 默认按相同且唯一的 USB 序列号识别。不同序列号需事先在受控条件下核对，**不按插口、型号或 IP 猜测**。USB ADB 在线时，结束控制并撤销分配，在「管理 → 多模式身份」填入 Bootloader、Fastbootd 各自的序列号（空白沿用 Android 序列号），确认登记后再分配。已登记设备的稳定 ID、名称、备注和映射保留在 `profiles.json`，服务端重启后仍需重新审批客户端。解除关联后只保留名称和备注。
+- 两个引导序列号不同的档案，还需 `getvar is-userspace` 返回匹配的 `no`（Bootloader）或 `yes`（Fastbootd）。无法确认时保持核验，不开放通道。两者相同时仅按登记的唯一引导序列号匹配。未登记的其他序列号不会继承分配；序列号重复、模式不符或同档案多个模式同时出现时停止转发。此机制不能识别伪造或填错的唯一序列号。
+- **未确认机型支持标准 Fastboot 且可远程退出前，不要远程切入引导模式。** 厂商 Download Mode 等私有模式不在支持范围内。
+- 设备进入该模式后，Client 用原版 `fastboot connect` 登记独立回环端口。通过 `fastboot devices` 查看目标，再用 `fastboot -s tcp:127.0.0.1:端口 getvar product` 查询。支持 `getvar`（含 `all`）、`reboot`、`reboot bootloader`，不开放下载、刷写、擦除或解锁，厂商诊断命令需额外审批。原版 ADB 的 `reboot bootloader` 和 `reboot fastboot` 服务也只对该授权开放；这不限制已授权 ADB Shell 本身能执行的操作。
 - 测试脚本应检查 `FAILED` 和返回值，不应只看退出码，也不要自动重放重启。退出 Fastboot、暂停或撤权时客户端移除自己登记的地址；异常强制退出后若有遗留，核对后仅对那个地址执行 `fastboot disconnect tcp:127.0.0.1:端口`。Fastboot 登记跟随客户端用户目录，不随 ADB 端口隔离，务必使用独立执行环境。
+
+## 可选：厂商协议扩展
+
+在「管理 → 厂商扩展」为**当前在线客户端和指定设备**逐条登记完整协议请求。每类最多 16 条，区分大小写，无通配符。只批准已向厂商确认用途的请求；名称过滤不能保证命令只读。授权 ADB 服务也允许在该服务连接中双向传输数据，不检查其私有负载。
+
+- ADB：允许 `vendor`、`odm`、`oem` 命名空间的设备服务，例如 `vendor:status`，不开放 `host:`。普通 `adb shell` 中运行的厂商程序不属于此项；批准 ADB 本身已包含 Shell 操作权限。
+- Fastboot：先批准基础 Fastboot 权限，再按需批准 `oem `、`odm:`、`vendor:` 开头的诊断请求，例如 `oem get-version`。仅这些扩展经服务端可选的 `usb` 模块访问标准 Fastboot bulk 接口，支持 `INFO`、`TEXT`、`OKAY`、`FAIL` 响应，不支持 `DATA` 阶段、私有 USB 协议或任意透传。基础查询、重启仍使用宿主机 Fastboot 工具，不依赖此模块。模块加载成功不代表系统驱动或 USB 权限允许访问。
+- 修改或清除扩展会断开受影响的协议通道，包括其上的普通会话；基础权限仍在时可重连。撤销设备分配会清除对应扩展；撤销基础 Fastboot 权限或禁用工具也会清除 Fastboot 扩展，重新启用不会恢复。已发给设备的请求不能撤回。
+
+验证范围：三星 SM-S9260 真机验证过普通 ADB 重启恢复和 Android 只读自检。Bootloader/Fastbootd 往返及厂商请求使用原版工具和模拟设备验证，不能据此认定真实 USB 引导模式、Windows 驱动或某厂商定制版工具兼容。
 
 ## 开发和发布
 

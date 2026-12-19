@@ -4,18 +4,23 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AdbServerClient } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { adb } from "../shared/adb.js";
-import type { DeviceView } from "../shared/admin.js";
+import type { DeviceView, ModeSerials } from "../shared/admin.js";
+import { Profiles, validSerial } from "./profiles.js";
+import { probe, selfCheck } from "./checks.js";
 import { Fastboot } from "./fastboot.js";
 
 interface Entry extends DeviceView {
     transport?: number;
-    inspection?: symbol;
+    inspection?: AbortController;
+    adbSeen?: boolean;
     features: string;
     hardware?: string;
     retry: number;
 }
 
 export class Devices {
+    readonly profiles: Profiles;
+    private checking = new Set<string>();
     readonly entries = new Map<string, Entry>();
     online = false;
     fastboot?: Fastboot;
@@ -28,6 +33,7 @@ export class Devices {
         private readonly changed: () => void,
         private readonly home: string,
     ) {
+        this.profiles = new Profiles(home);
         this.client = new AdbServerClient(
             new AdbServerNodeTcpConnector({ host: "127.0.0.1", port }),
         );
@@ -45,7 +51,9 @@ export class Devices {
         }
         if (fastbootPath === (this.fastboot?.binary ?? "")) return;
         this.fastboot?.stop();
-        this.fastboot = fastbootPath ? new Fastboot(fastbootPath, this.home) : undefined;
+        this.fastboot = fastbootPath
+            ? new Fastboot(fastbootPath, this.home, this.profiles)
+            : undefined;
         if (this.bootDevices.size) {
             // Drop stale transports (and their data streams) before the next enumeration.
             this.bootDevices.clear();
@@ -56,7 +64,26 @@ export class Devices {
     list(): DeviceView[] {
         return Array.from(
             this.entries.values(),
-            ({ id, serial, model, remote, state, paused, android, battery }) => ({
+            ({
+                id,
+                serial,
+                model,
+                remote,
+                state,
+                paused,
+                android,
+                battery,
+                hardware,
+                bootSerial,
+                readiness,
+                report,
+            }) => ({
+                alias: hardware && this.profiles.get(hardware)?.alias,
+                note: hardware && this.profiles.get(hardware)?.note,
+                modes: remote ? undefined : this.profiles.get(serial)?.modes,
+                bootSerial,
+                readiness,
+                report,
                 id,
                 serial,
                 model,
@@ -70,7 +97,7 @@ export class Devices {
     }
     private register(serial: string, remote: boolean) {
         const item: Entry = {
-            id: randomUUID(),
+            id: (!remote && this.profiles.get(serial)?.id) || randomUUID(),
             remote,
             serial,
             state: "offline",
@@ -110,63 +137,123 @@ export class Devices {
             }
         }
     }
+    forget(id: string) {
+        const d = this.entries.get(id);
+        if (!d?.remote) throw Error("仅可移除远程地址");
+        d.inspection?.abort();
+        this.entries.delete(id);
+    }
+    bind(id: string, serial: string, modes: ModeSerials | null, occupied: (id: string) => boolean) {
+        const entry = this.entries.get(id);
+        if (
+            !entry ||
+            entry.remote ||
+            entry.serial !== serial ||
+            !validSerial(serial) ||
+            entry.hardware !== serial ||
+            entry.state !== "device"
+        )
+            throw Error("请在原手机的 USB ADB 在线时核对并登记");
+        const related = new Set([serial]);
+        let validated: ModeSerials | null = null;
+        if (modes !== null) {
+            if (typeof modes?.bootloader !== "string" || typeof modes.fastbootd !== "string")
+                throw Error("缺少引导模式序列号");
+            validated = {
+                bootloader: modes.bootloader.trim() || serial,
+                fastbootd: modes.fastbootd.trim() || serial,
+            };
+            related.add(validated.bootloader);
+            related.add(validated.fastbootd);
+        }
+        for (const value of Object.values(this.profiles.get(serial)?.modes ?? {}))
+            related.add(value);
+        const stale: string[] = [];
+        for (const d of this.entries.values()) {
+            if (!related.has(d.serial) && (!d.hardware || !related.has(d.hardware))) continue;
+            if (occupied(d.id)) throw Error("请先撤销关联设备的授权或控制");
+            if (d.id !== id) {
+                if (d.remote || d.adbSeen || d.state !== "offline")
+                    throw Error("序列号与其他设备冲突");
+                stale.push(d.id);
+            }
+        }
+        this.profiles.bind(serial, id, validated);
+        for (const old of stale) this.entries.delete(old);
+        this.refresh(this.latestList);
+    }
     private refresh(text: string) {
         this.latestList = text;
         const rows = AdbServerClient.parseDeviceList(text, ["device", "offline", "unauthorized"]);
-        const usb = new Set(
-            text
-                .split("\n")
-                .filter(line => /\susb:\S+/.test(line))
-                .map(line => line.split(/\s/)[0]),
-        );
-        const seen = new Set(Array.from(this.entries.values(), d => d.serial));
-        for (const { serial } of rows) {
-            // Do not import arbitrary Wi-Fi, emulator or other staff-device endpoints.
-            if (
-                !seen.has(serial) &&
-                !serial.includes(":") &&
-                !serial.startsWith("emulator-") &&
-                (usb.has(serial) || /^[a-zA-Z0-9._-]+$/.test(serial))
-            ) {
+        const known = new Set(Array.from(this.entries.values(), d => d.serial));
+        const primary = (serial: string) => this.profiles.primary(serial);
+        const boots = new Map<string, string[]>();
+        for (const [serial, count] of this.bootDevices) {
+            const root = primary(serial);
+            const found = boots.get(root) ?? [];
+            for (let i = 0; i < count; i++) found.push(serial);
+            boots.set(root, found);
+        }
+        for (const serial of [...rows.map(r => primary(r.serial)), ...boots.keys()]) {
+            if (validSerial(serial) && !known.has(serial)) {
                 this.register(serial, false);
-                seen.add(serial);
+                known.add(serial);
             }
         }
-        for (const serial of this.bootDevices.keys()) {
-            if (!seen.has(serial)) this.register(serial, false);
-        }
         for (const entry of this.entries.values()) {
-            const matches = rows.filter(row => row.serial === entry.serial);
+            const matches = rows.filter(row => primary(row.serial) === entry.serial);
             const row = matches[0];
             const transport = Number(row?.transportId);
-            const boot = entry.remote ? 0 : (this.bootDevices.get(entry.serial) ?? 0);
+            const boot = entry.remote ? [] : (boots.get(entry.serial) ?? []);
             if (
-                !boot &&
+                !boot.length &&
                 matches.length === 1 &&
+                row.serial === entry.serial &&
                 row.state === "device" &&
                 entry.transport === transport
             )
                 continue;
+            if (!row && boot.length === 1 && entry.bootSerial === boot[0]) continue;
+            // All probes and results belong to one enumeration, not just the serial.
+            entry.inspection?.abort();
+            entry.inspection = undefined;
+            entry.readiness = undefined;
+            entry.report = undefined;
             entry.android = undefined;
             entry.battery = undefined;
+            entry.transport = undefined;
+            entry.bootSerial = undefined;
             if (
-                boot > 1 ||
-                (boot && row) ||
+                boot.length > 1 ||
+                (boot.length && row) ||
                 matches.length > 1 ||
-                (row && !Number.isSafeInteger(transport))
+                (row &&
+                    (row.serial !== entry.serial ||
+                        !Number.isSafeInteger(transport) ||
+                        transport <= 0))
             ) {
-                entry.transport = undefined;
                 entry.state = "conflict";
                 continue;
             }
-            if (boot) {
-                entry.transport = undefined;
-                entry.hardware = entry.serial;
-                entry.state = "fastboot";
+            if (boot.length) {
+                entry.bootSerial = boot[0];
+                const modes = this.profiles.get(entry.serial)?.modes;
+                if (modes && ![modes.bootloader, modes.fastbootd].includes(boot[0])) {
+                    entry.state = "conflict";
+                    continue;
+                }
+                entry.inspection = new AbortController();
+                if (modes && modes.bootloader !== modes.fastbootd) {
+                    entry.state = "checking";
+                    void this.inspectBoot(entry, boot[0], modes, entry.inspection.signal);
+                } else {
+                    entry.hardware = entry.serial;
+                    entry.state = "fastboot";
+                }
                 continue;
             }
+            if (row) entry.adbSeen = true;
             if (!row || row.state !== "device") {
-                entry.transport = undefined;
                 entry.state = row?.state ?? "offline";
                 continue;
             }
@@ -177,8 +264,30 @@ export class Devices {
         }
         this.changed();
     }
+    // Distinct mode serials are not interchangeable. Keep the channel closed if
+    // this bootloader cannot confirm which side of the mapping is active.
+    private async inspectBoot(
+        entry: Entry,
+        serial: string,
+        modes: ModeSerials,
+        signal: AbortSignal,
+    ) {
+        while (!signal.aborted && this.fastboot) {
+            const role = await this.fastboot.mode(serial, signal).catch(() => undefined);
+            if (signal.aborted) return;
+            if (role) {
+                if (serial === modes[role]) {
+                    entry.hardware = entry.serial;
+                    entry.state = "fastboot";
+                } else entry.state = "conflict";
+                this.changed();
+                return;
+            }
+            await delay(15000, undefined, { signal, ref: false }).catch(() => {});
+        }
+    }
     private async inspect(entry: Entry, transport: number) {
-        const inspection = Symbol();
+        const inspection = new AbortController();
         entry.inspection = inspection;
         const current = () =>
             entry.inspection === inspection &&
@@ -193,14 +302,15 @@ export class Devices {
                 : entry.serial;
             if (!current()) return;
             if (
-                !/^[a-zA-Z0-9._-]+$/.test(hardware) ||
-                /^(unknown|0+|\?+)$/i.test(hardware) ||
+                !validSerial(hardware) ||
+                this.profiles.primary(hardware) !== hardware ||
                 (entry.hardware && entry.hardware !== hardware)
             ) {
                 entry.state = "changed";
             } else {
                 entry.hardware = hardware;
                 entry.state = "device";
+                entry.readiness = "waiting";
                 entry.features = features.split(/\s+/).join(",");
             }
             this.changed();
@@ -213,6 +323,7 @@ export class Devices {
         }
         // Optional metadata must never gate identification or cause a retry loop.
         if (entry.state !== "device") return;
+        void this.monitorReady(entry, transport, inspection.signal);
         const shell = (...args: string[]) =>
             adb(this.port, "-t", String(transport), "shell", ...args).catch(() => "");
         const [android, battery] = await Promise.all([
@@ -224,6 +335,45 @@ export class Devices {
         const level = Number(/^\s*level:\s*(\d+)\s*$/m.exec(battery)?.[1]);
         const scale = Number(/^\s*scale:\s*(\d+)\s*$/m.exec(battery)?.[1] ?? 100);
         if (scale > 0 && level <= scale) entry.battery = Math.round((level * 100) / scale);
+    }
+    private async monitorReady(entry: Entry, transport: number, signal: AbortSignal) {
+        // Keep adb available to diagnostics even when Android is not test-ready.
+        while (!signal.aborted) {
+            const state = await probe(this.port, transport, signal).catch(
+                () => "unconfirmed" as const,
+            );
+            if (signal.aborted) return;
+            if (entry.readiness !== state) {
+                entry.readiness = state;
+                this.changed();
+            }
+            const ms =
+                state === "ready"
+                    ? 60000
+                    : state === "unconfirmed" || state === "locked"
+                      ? 15000
+                      : 3000;
+            await delay(ms, undefined, { signal, ref: false }).catch(() => {});
+        }
+    }
+    async check(id: string) {
+        const d = this.entries.get(id);
+        if (!d?.inspection || !["device", "fastboot"].includes(d.state))
+            throw Error("设备尚未连接");
+        if (this.checking.has(id)) throw Error("此设备正在自检");
+        const signal = d.inspection.signal;
+        this.checking.add(id);
+        try {
+            const report = d.transport
+                ? await selfCheck(this.port, d.transport, signal)
+                : d.bootSerial && this.fastboot
+                  ? await this.fastboot.check(d.bootSerial, signal)
+                  : undefined;
+            if (signal.aborted || !report) throw Error("自检期间设备已切换，请重试");
+            d.report = report;
+        } finally {
+            this.checking.delete(id);
+        }
     }
     private async watchFastboot(fastboot: Fastboot) {
         let failed = false;

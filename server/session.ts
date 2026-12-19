@@ -8,14 +8,21 @@ import {
     messages,
     writeMessage,
 } from "../shared/wire.js";
-import type { ClientView } from "../shared/admin.js";
+import { validateExtensions } from "./extensions.js";
+import type { ClientView, Extensions } from "../shared/admin.js";
 import { Devices } from "./devices.js";
 import { bridge } from "./adb/bridge.js";
 
 interface Lease extends ClientView {
     control: TLSSocket;
-    streams: Map<TLSSocket, { device: string; transport: number | "fastboot" }>;
+    streams: Map<TLSSocket, { device: string; transport: number | string; close(): void }>;
     expires: number;
+}
+function clearBootExtensions(lease: Lease, device: string) {
+    const rules = lease.extensions[device];
+    if (!rules) return;
+    if (rules.adb.length) rules.fastboot = [];
+    else delete lease.extensions[device];
 }
 function authenticate(socket: TLSSocket, input: unknown) {
     const h = input as Hello;
@@ -47,13 +54,14 @@ export class Sessions {
     list(): ClientView[] {
         return Array.from(
             this.leases.values(),
-            ({ id, name, address, online, devices, fastboot }) => ({
+            ({ id, name, address, online, devices, fastboot, extensions }) => ({
                 id,
                 name,
                 address,
                 online,
                 devices,
                 fastboot,
+                extensions,
             }),
         );
     }
@@ -77,7 +85,36 @@ export class Sessions {
             !entry.remote &&
             lease.fastboot.includes(id)
         )
-            return "fastboot";
+            return entry.bootSerial;
+    }
+    setExtensions(client: string, device: string, rules: Extensions, usb: boolean) {
+        const lease = this.leases.get(client);
+        if (!lease?.online || !lease.devices.includes(device))
+            throw Error("请先授权在线客户端使用此设备");
+        const next = validateExtensions(rules);
+        if (
+            next.fastboot.length &&
+            (!usb || !this.devices.fastboot || !lease.fastboot.includes(device))
+        )
+            throw Error("请先启用 USB 扩展并授予 Fastboot 权限");
+        const old = lease.extensions[device];
+        if (next.adb.length || next.fastboot.length) lease.extensions[device] = next;
+        else delete lease.extensions[device];
+        // Existing channels hold an immutable grant snapshot. Invalidate on change,
+        // including outstanding ADB streams and queued USB operations.
+        for (const stream of lease.streams.values()) {
+            if (stream.device !== device) continue;
+            const key = typeof stream.transport === "number" ? "adb" : "fastboot";
+            if (JSON.stringify(old?.[key] ?? []) !== JSON.stringify(next[key])) stream.close();
+        }
+        this.sync();
+    }
+    disableFastboot() {
+        for (const lease of this.leases.values()) {
+            lease.fastboot = [];
+            for (const key of Object.keys(lease.extensions)) clearBootExtensions(lease, key);
+        }
+        this.sync();
     }
     assign(id: string, devices: string[], fastboot: string[] = []) {
         const lease = this.leases.get(id);
@@ -126,6 +163,10 @@ export class Sessions {
                 throw Error("同一手机已分配");
             hardware.add(serial);
         }
+        for (const key of Object.keys(lease.extensions)) {
+            if (!devices.includes(key)) delete lease.extensions[key];
+            else if (!fastboot.includes(key)) clearBootExtensions(lease, key);
+        }
         lease.devices = devices;
         lease.fastboot = fastboot;
         lease.expires = Infinity;
@@ -135,11 +176,17 @@ export class Sessions {
         const lease = this.leases.get(id);
         if (!lease) return;
         this.leases.delete(id);
-        for (const socket of lease.streams.keys()) socket.destroy();
+        for (const stream of lease.streams.values()) stream.close();
         if (lease.online) {
             writeMessage(lease.control, { state: "revoked", devices: [] });
             lease.control.end();
         }
+    }
+    private status(id: string) {
+        const d = this.devices.entries.get(id);
+        if (!d) return "offline";
+        if (d.paused || this.controlling.has(id)) return "paused";
+        return d.state === "device" ? d.readiness : d.state;
     }
     sync() {
         for (const lease of this.leases.values()) {
@@ -147,8 +194,8 @@ export class Sessions {
                 this.revoke(lease.id);
                 continue;
             }
-            for (const [socket, { device, transport }] of lease.streams) {
-                if (this.transport(lease, device) !== transport) socket.destroy();
+            for (const stream of lease.streams.values()) {
+                if (this.transport(lease, stream.device) !== stream.transport) stream.close();
             }
             if (!lease.online) continue;
             writeMessage(lease.control, {
@@ -158,7 +205,8 @@ export class Sessions {
                     return {
                         id,
                         online: typeof transport === "number",
-                        fastboot: transport === "fastboot",
+                        fastboot: typeof transport === "string",
+                        status: this.status(id),
                     };
                 }),
             });
@@ -186,21 +234,44 @@ export class Sessions {
                         !prior ||
                         !entry ||
                         !transport ||
-                        boot !== (transport === "fastboot") ||
+                        boot !== (typeof transport === "string") ||
                         prior.streams.size >= 64
                     ) {
                         socket.destroy();
                         return;
                     }
                     socket.setTimeout(0);
-                    prior.streams.set(socket, { device: key, transport });
-                    socket.once("close", () => prior.streams.delete(socket));
-                    if (transport === "fastboot") {
+                    const session = new AbortController();
+                    prior.streams.set(socket, {
+                        device: key,
+                        transport,
+                        close() {
+                            // Cancel pending USB discovery before the async socket close event.
+                            session.abort();
+                            socket.destroy();
+                        },
+                    });
+                    socket.once("close", () => {
+                        session.abort();
+                        prior.streams.delete(socket);
+                    });
+                    const rules = prior.extensions[key];
+                    if (typeof transport === "string") {
                         if (!this.devices.fastboot) return socket.destroy();
-                        void this.devices.fastboot.serve(socket, entry.serial);
+                        void this.devices.fastboot.serve(
+                            socket,
+                            transport,
+                            session.signal,
+                            rules?.fastboot,
+                        );
                     } else {
-                        bridge(socket, transport, this.devices.port, entry.features, () =>
-                            prior.fastboot.includes(key),
+                        bridge(
+                            socket,
+                            transport,
+                            this.devices.port,
+                            entry.features,
+                            () => prior.fastboot.includes(key),
+                            rules?.adb,
                         );
                     }
                     return;
@@ -218,6 +289,7 @@ export class Sessions {
                     online: true,
                     devices,
                     fastboot: prior?.fastboot ?? [],
+                    extensions: prior?.extensions ?? {},
                     streams: new Map(),
                     expires: devices.length ? Infinity : Date.now() + 300000,
                 };
@@ -235,7 +307,7 @@ export class Sessions {
                     clearInterval(check);
                     lease.online = false;
                     lease.expires = Math.min(lease.expires, Date.now() + 120000);
-                    for (const channel of lease.streams.keys()) channel.destroy();
+                    for (const stream of lease.streams.values()) stream.close();
                 });
                 socket.resume();
                 this.sync();

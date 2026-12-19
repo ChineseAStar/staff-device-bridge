@@ -184,15 +184,19 @@ function update(input: unknown) {
                 typeof d.id !== "string" ||
                 !/^[0-9a-f-]{36}$/.test(d.id) ||
                 typeof d.online !== "boolean" ||
+                (d.status !== undefined &&
+                    (typeof d.status !== "string" || !/^[a-z]{1,24}$/.test(d.status))) ||
                 (d.fastboot !== undefined && typeof d.fastboot !== "boolean") ||
                 (d.online && d.fastboot),
         )
     )
         throw Error("Invalid server state");
+    const online = devices.filter(d => d.online || d.fastboot).length;
+    const statuses = devices.filter(d => d.status).map(d => `[${d.id.slice(0, 8)}] ${d.status}`);
     report(
         state === "pending"
             ? "Waiting for approval"
-            : `Approved: ${devices.filter(d => d.online || d.fastboot).length}/${devices.length} online`,
+            : [`Approved: ${online}/${devices.length} online`, ...statuses].join(" "),
     );
     // Keep the ADB address stable even across a bootloader excursion. Fastboot is
     // registered separately and removed when the mode or authorization changes.

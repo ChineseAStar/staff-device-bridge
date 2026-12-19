@@ -6,7 +6,7 @@ import { labels, type Action, type Dashboard, type Activity } from "../shared/ad
 import type { Devices } from "./devices.js";
 import type { Sessions } from "./session.js";
 import type { ToolSettings } from "./settings.js";
-import { Profiles } from "./profiles.js";
+import { readinessLabels } from "../shared/checks.js";
 import { mirror } from "./mirror.js";
 
 const types: Record<string, string> = {
@@ -34,12 +34,11 @@ export function admin(
     pin: string,
     endpoint: string,
     tools: ToolSettings,
-    home: string,
+    usbAvailable: boolean,
 ) {
     const host = `127.0.0.1:${port}`;
     const origin = `http://${host}`;
     const web = resolve("web/out");
-    const profiles = new Profiles(devices, home);
     const activity: Activity[] = [];
     const previous = new Map<string, string>();
     function log(device: string, message: string) {
@@ -49,7 +48,12 @@ export function admin(
     const viewers = new Map<WebSocket, { id: string; transport: number }>();
     function refresh() {
         for (const d of devices.entries.values()) {
-            const status = [labels[d.state], sessions.owner(d.id)?.name, d.paused ? "已暂停" : ""]
+            const status = [
+                labels[d.state],
+                d.readiness && readinessLabels[d.readiness],
+                sessions.owner(d.id)?.name,
+                d.paused ? "已暂停" : "",
+            ]
                 .filter(Boolean)
                 .join(" · ");
             if (previous.get(d.id) !== status) {
@@ -64,8 +68,35 @@ export function admin(
     }
     async function act(data: Action) {
         switch (data.op) {
-            case "profile":
-                return profiles.save(data.device, data.alias, data.note);
+            case "profile": {
+                const entry = devices.entries.get(data.device);
+                if (!entry?.hardware || entry.state === "changed" || entry.state === "conflict")
+                    throw Error("请先确认设备身份");
+                return devices.profiles.save(entry.hardware, data.alias, data.note);
+            }
+            case "identity": {
+                devices.bind(
+                    data.device,
+                    data.serial,
+                    data.modes,
+                    id => !!sessions.owner(id) || sessions.controlling.has(id),
+                );
+                log(data.device, data.modes ? "已确认多模式身份" : "已解除多模式关联");
+                return;
+            }
+            case "extensions": {
+                sessions.setExtensions(data.client, data.device, data.rules, usbAvailable);
+                log(
+                    data.device,
+                    `更新扩展授权：ADB ${data.rules.adb.length} 条 · Fastboot ${data.rules.fastboot.length} 条`,
+                );
+                return;
+            }
+            case "check": {
+                await devices.check(data.device);
+                log(data.device, "完成当前模式只读自检");
+                return;
+            }
             case "configure": {
                 await tools.save(data.config);
                 sessions.sync();
@@ -89,7 +120,7 @@ export function admin(
             case "forget": {
                 if (sessions.owner(data.device)) throw Error("请先撤销授权");
                 if (!devices.entries.get(data.device)?.remote) break;
-                devices.entries.delete(data.device);
+                devices.forget(data.device);
                 previous.delete(data.device);
                 return;
             }
@@ -146,12 +177,12 @@ export function admin(
                 endpoint,
                 adbOnline: devices.online,
                 fastbootEnabled: Boolean(devices.fastboot),
+                usbAvailable,
                 mirror: Boolean(tools.scrcpy),
                 tools: tools.view,
                 activity,
                 devices: devices.list().map(d => ({
                     ...d,
-                    ...profiles.get(d.id),
                     controlled: sessions.controlling.has(d.id),
                 })),
                 clients: sessions.list(),

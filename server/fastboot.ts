@@ -1,12 +1,15 @@
 import { execFile } from "node:child_process";
 import type { Socket } from "node:net";
 import { promisify } from "node:util";
+import { validSerial, type Profiles } from "./profiles.js";
+import { exchangeUsb } from "./fastboot-usb.js";
+import type { Report, Check } from "../shared/checks.js";
 
 const run = promisify(execFile);
 const hello = Buffer.from("FB01");
-const maxCommand = 64;
+const maxCommand = 4096;
 
-function packet(text: string) {
+function packet(text: string | Buffer) {
     const bytes = Buffer.from(text);
     const header = Buffer.alloc(8);
     header.writeBigUInt64BE(BigInt(bytes.length));
@@ -21,6 +24,7 @@ export class Fastboot {
     constructor(
         readonly binary: string,
         private readonly home: string,
+        private readonly profiles: Profiles,
     ) {}
 
     stop() {
@@ -51,23 +55,70 @@ export class Fastboot {
         const counts = new Map<string, number>();
         for (const line of stdout.split(/\r?\n/)) {
             const serial = /^([\w.-]+)\s+fastboot(?:\s|$)/.exec(line)?.[1];
-            if (!serial || /^(?:unknown|0+|emulator-.*)$/i.test(serial)) continue;
+            if (!validSerial(serial)) continue;
             counts.set(serial, (counts.get(serial) ?? 0) + 1);
         }
         return counts;
     }
 
-    private async command(serial: string, command: string, signal: AbortSignal) {
+    private async query(serial: string, variable: string, signal: AbortSignal) {
+        const reply = await this.command(serial, `getvar:${variable}`, signal);
+        signal.throwIfAborted();
+        if (reply.toString("latin1", 8, 12) === "OKAY") return reply.toString("utf8", 12).trim();
+    }
+    async mode(serial: string, signal: AbortSignal) {
+        const value = await this.query(serial, "is-userspace", signal);
+        if (value === "yes") return "fastbootd";
+        if (value === "no") return "bootloader";
+    }
+    async check(serial: string, signal: AbortSignal): Promise<Report> {
+        function result(name: string, detail?: string): Check {
+            return { name, state: detail ? "pass" : "unknown", detail: detail || "未获得有效响应" };
+        }
+        const product = await this.query(serial, "product", signal);
+        const mode = await this.mode(serial, signal);
+        return {
+            time: Date.now(),
+            checks: [
+                result("getvar product", product),
+                result("getvar is-userspace", mode === "bootloader" ? "Bootloader" : mode),
+            ],
+        };
+    }
+    private async command(
+        serial: string,
+        command: string,
+        signal: AbortSignal,
+        extensions: readonly string[] = [],
+    ) {
         const variable = /^getvar:([\w.][\w.:-]*)$/.exec(command)?.[1];
-        if (!variable && command !== "reboot" && command !== "reboot-bootloader") {
+        const vendor = extensions.includes(command);
+        if (!vendor && !variable && command !== "reboot" && command !== "reboot-bootloader") {
             return packet("FAILOnly getvar and reboot are enabled");
         }
         if (this.busy.has(serial)) return packet("FAILDevice busy");
         this.busy.add(serial);
         try {
             // Recheck the current enumeration, not just the last polling snapshot.
-            if ((await this.scan(signal)).get(serial) !== 1)
+            const current = await this.scan(signal);
+            const identity = this.profiles.primary(serial);
+            if (
+                current.get(serial) !== 1 ||
+                [...current.keys()].some(
+                    other => other !== serial && this.profiles.primary(other) === identity,
+                )
+            )
                 return packet("FAILDevice not unique or absent");
+            if (vendor) {
+                // The command is an exact match from this grant. Transfer the original
+                // bytes, never translate an OEM request into host CLI arguments.
+                const result = await exchangeUsb(
+                    serial,
+                    Buffer.from(command, "latin1"),
+                    AbortSignal.any([signal, this.stopped.signal]),
+                );
+                return Buffer.concat(result.map(packet));
+            }
             const args = variable
                 ? ["getvar", variable]
                 : command === "reboot"
@@ -107,9 +158,12 @@ export class Fastboot {
 
     // Fastboot TCP v1: FB01 followed by 64-bit big-endian length-prefixed packets.
     // Download/data phases are intentionally not implemented by this recovery bridge.
-    async serve(socket: Socket, serial: string) {
-        const session = new AbortController();
-        socket.once("close", () => session.abort());
+    async serve(
+        socket: Socket,
+        serial: string,
+        signal: AbortSignal,
+        extensions: readonly string[] = [],
+    ) {
         socket.setTimeout(20000, () => socket.destroy());
         let ready = false;
         let buffer: Buffer = Buffer.alloc(0);
@@ -129,7 +183,7 @@ export class Fastboot {
                     if (buffer.length < size + 8) break;
                     const cmd = buffer.toString("latin1", 8, size + 8);
                     buffer = buffer.subarray(size + 8);
-                    const reply = await this.command(serial, cmd, session.signal);
+                    const reply = await this.command(serial, cmd, signal, extensions);
                     if (socket.destroyed) return;
                     socket.write(reply);
                 }
@@ -137,7 +191,6 @@ export class Fastboot {
         } catch {
             // A client can disconnect at any point, including during discovery.
         } finally {
-            session.abort();
             socket.destroy();
         }
     }

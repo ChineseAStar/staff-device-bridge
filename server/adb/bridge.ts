@@ -21,13 +21,19 @@ const FEATURES = [
 const OKAY = Buffer.from("OKAY");
 const TIMEOUT = 15_000;
 
-function serviceName(data: Buffer, limit: number, allowFastboot: boolean): Buffer | undefined {
+function serviceName(
+    data: Buffer,
+    limit: number,
+    allowFastboot: boolean,
+    extensions: readonly string[],
+): Buffer | undefined {
     // OPEN adds one terminator. Only ABB uses embedded NULs to separate arguments.
     const bytes = data.at(-1) === 0 ? data.subarray(0, -1) : data;
     if (!bytes.length || bytes.length > limit) return;
     const name = bytes.toString("latin1"); // One-to-one: never mask high bits or re-encode the request.
     if (/^abb(?:_exec)?:[\w./-]+(?:\0|$)/.test(name)) return bytes;
     if (name.includes("\0")) return;
+    if (extensions.includes(name)) return bytes;
     if (/^shell(?:,(?:v2|raw|pty|TERM=[\w.+-]*)){0,3}:/.test(name) || name.startsWith("exec:"))
         return bytes;
     if (allowFastboot && (name === "reboot:bootloader" || name === "reboot:fastboot")) return bytes;
@@ -54,6 +60,7 @@ export function bridge(
     adbPort: number,
     features: string,
     allowFastboot = () => false,
+    extensions: readonly string[] = [],
 ): void {
     if (
         !Number.isSafeInteger(transportId) ||
@@ -87,7 +94,7 @@ export function bridge(
 
     function open(remote: number, data: Buffer) {
         if (!remote || streams.has(remote)) return socket.destroy();
-        const service = serviceName(data, serviceLimit, allowFastboot());
+        const service = serviceName(data, serviceLimit, allowFastboot(), extensions);
         if (!service || streams.size >= 64) return packets.send("CLSE", 0, remote);
 
         const adb = createConnection({ host: "127.0.0.1", port: adbPort });

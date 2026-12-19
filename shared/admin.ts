@@ -1,4 +1,14 @@
+import type { Readiness, Report } from "./checks.js";
 import type { ToolConfig, ToolsView } from "./tools.js";
+
+export interface ModeSerials {
+    bootloader: string;
+    fastbootd: string;
+}
+export interface Extensions {
+    adb: string[];
+    fastboot: string[];
+}
 
 export interface DeviceView {
     id: string;
@@ -7,6 +17,10 @@ export interface DeviceView {
     remote: boolean;
     state: "device" | "fastboot" | "offline" | "unauthorized" | "checking" | "conflict" | "changed";
     paused: boolean;
+    modes?: ModeSerials;
+    bootSerial?: string;
+    readiness?: Readiness;
+    report?: Report;
     android?: string;
     battery?: number;
     controlled?: boolean;
@@ -20,6 +34,7 @@ export interface ClientView {
     online: boolean;
     devices: string[];
     fastboot: string[];
+    extensions: Record<string, Extensions>;
 }
 export interface Activity {
     time: number;
@@ -32,6 +47,7 @@ export interface Dashboard {
     mirror: boolean;
     adbOnline: boolean;
     fastbootEnabled: boolean;
+    usbAvailable: boolean;
     tools: ToolsView;
     devices: DeviceView[];
     clients: ClientView[];
@@ -43,6 +59,9 @@ export type Action =
     | { op: "revoke"; client: string }
     | { op: "pause"; device: string; paused: boolean }
     | { op: "profile"; device: string; alias: string; note: string }
+    | { op: "identity"; device: string; serial: string; modes: ModeSerials | null }
+    | { op: "check"; device: string }
+    | { op: "extensions"; device: string; client: string; rules: Extensions }
     | { op: "configure"; config: ToolConfig }
     | { op: "add"; address: string }
     | { op: "forget"; device: string };

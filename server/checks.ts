@@ -1,0 +1,120 @@
+import { createConnection } from "node:net";
+import type { Check, Readiness, Report } from "../shared/checks.js";
+
+// Use the existing server only. Never open a service before it accepts this transport.
+async function request(port: number, transport: number, signal: AbortSignal, service: string) {
+    signal.throwIfAborted();
+    if (!Number.isSafeInteger(transport) || transport <= 0) return;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+    const socket = createConnection({
+        host: "127.0.0.1",
+        port,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+    });
+    const send = (text: string) =>
+        socket.write(Buffer.byteLength(text).toString(16).padStart(4, "0") + text);
+    const chunks = socket[Symbol.asyncIterator]();
+    async function read(min: number) {
+        let data = Buffer.alloc(0);
+        while (data.length < min) {
+            const { value, done } = await chunks.next();
+            if (done) break;
+            if (data.length + value.length > 1024) throw Error("ADB response too large");
+            data = Buffer.concat([data, value]);
+        }
+        return data;
+    }
+    try {
+        send(`host:transport-id:${transport}`);
+        if ((await read(4)).toString() !== "OKAY") return;
+        send(service);
+        if (service !== "sync:") {
+            const response = (await read(Infinity)).toString();
+            if (response.startsWith("OKAY") && response.endsWith("\n"))
+                return response.slice(4, -1);
+            return;
+        }
+        if ((await read(4)).toString() !== "OKAY") return;
+        // Sync v1 STAT returns mode, size and mtime, never file contents.
+        const stat = Buffer.from("STAT\0\0\0\0/system/bin/sh");
+        stat.writeUInt32LE(stat.length - 8, 4);
+        socket.write(stat);
+        const reply = await read(16);
+        if (reply.length === 16 && reply.toString("utf8", 0, 4) === "STAT" && reply.readUInt32LE(4))
+            return "ok";
+    } catch {
+        signal.throwIfAborted();
+    } finally {
+        socket.destroy();
+    }
+}
+
+// A routine probe stops at the first unmet prerequisite. Only send fixed markers back.
+async function inspect(port: number, transport: number, signal: AbortSignal, full: boolean) {
+    const failed = full ? "echo no" : "exit";
+    const script = `exec:exec 2>/dev/null
+echo shell
+boot=$(getprop sys.boot_completed) && [ "$boot" = 1 ] && echo boot || ${failed}
+path=$(pm path android) || path=
+case "$path" in package:/?*.apk) echo package;; *) ${failed};; esac
+user=$(cmd activity get-current-user) || exit
+case "$user" in ''|*[!0-9]*) exit;; esac
+state=$(cmd activity get-started-user-state "$user") || exit
+current=$(cmd activity get-current-user) && [ "$current" = "$user" ] || exit
+case "$state" in RUNNING_UNLOCKED|RUNNING_LOCKED) echo "$state";; esac`;
+    const result = await request(port, transport, signal, script);
+    const [shell, boot, pm, state, extra] = result?.split("\n") ?? [];
+    if (shell !== "shell") return { shell: false };
+    let unlocked: boolean | undefined;
+    if (extra === undefined && (state === "RUNNING_UNLOCKED" || state === "RUNNING_LOCKED"))
+        unlocked = state === "RUNNING_UNLOCKED";
+    return { shell: true, boot: boot === "boot", pm: pm === "package", unlocked };
+}
+
+export async function probe(
+    port: number,
+    transport: number,
+    signal: AbortSignal,
+): Promise<Readiness> {
+    const { shell, boot, pm, unlocked } = await inspect(port, transport, signal, false);
+    signal.throwIfAborted();
+    if (!shell) return "waiting";
+    if (!boot) return "booting";
+    if (!pm) return "package";
+    if (unlocked === undefined) return "unconfirmed";
+    return unlocked ? "ready" : "locked";
+}
+
+function check(name: string, passed: boolean | undefined, yes: string, no: string): Check {
+    if (passed === undefined) return { name, state: "unknown", detail: "未能确认" };
+    return { name, state: passed ? "pass" : "fail", detail: passed ? yes : no };
+}
+
+export async function selfCheck(
+    port: number,
+    transport: number,
+    signal: AbortSignal,
+): Promise<Report> {
+    const [{ shell, boot, pm, unlocked }, sync, log] = await Promise.all([
+        inspect(port, transport, signal, true),
+        request(port, transport, signal, "sync:"),
+        request(
+            port,
+            transport,
+            signal,
+            'exec:info=$(logcat -g 2>/dev/null) && [ -n "$info" ] && echo ok',
+        ),
+    ]);
+    signal.throwIfAborted();
+    return {
+        time: Date.now(),
+        checks: [
+            check("Shell", shell, "响应正常", "无响应或连接中断"),
+            check("系统启动", boot, "启动完成", "启动未完成"),
+            check("包管理器", pm, "可查询系统包", "无法查询系统包"),
+            check("当前用户", unlocked, "已完成首次解锁", "等待首次解锁"),
+            check("文件同步", sync === "ok", "可查询系统文件属性", "无法查询系统文件属性"),
+            check("Logcat", log === "ok", "可查询日志缓冲区大小", "无法查询日志缓冲区大小"),
+        ],
+    };
+}

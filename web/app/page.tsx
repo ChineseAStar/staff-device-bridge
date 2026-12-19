@@ -126,7 +126,9 @@ export default function Home() {
                 method: action ? "POST" : "GET",
                 headers: { Authorization: `Bearer ${sessionStorage.getItem("staff.admin")}` },
                 body: action && JSON.stringify(action),
-                signal: AbortSignal.timeout(action?.op === "configure" ? 30000 : 5000),
+                signal: AbortSignal.timeout(
+                    action?.op === "check" ? 40000 : action?.op === "configure" ? 30000 : 5000,
+                ),
             });
             if (current !== rev.current) return false;
             if (!response.ok) {
@@ -172,7 +174,15 @@ export default function Home() {
         data?.devices.filter(
             d =>
                 matches(filter, d, data) &&
-                [d.alias, d.model, d.serial, d.note, d.id.slice(0, 8)]
+                [
+                    d.alias,
+                    d.model,
+                    d.serial,
+                    d.modes?.bootloader,
+                    d.modes?.fastbootd,
+                    d.note,
+                    d.id.slice(0, 8),
+                ]
                     .join(" ")
                     .toLowerCase()
                     .includes(query.trim().toLowerCase()),

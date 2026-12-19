@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { TLSSocket } from "node:tls";
 
 export type Hello = { v: 1; key: string; name: string; device: string | null; signature: string };
-export type Attached = { id: string; online: boolean; fastboot?: boolean };
+export type Attached = { id: string; online: boolean; fastboot?: boolean; status?: string };
 // Fastboot uses its own signed channel name. Older clients see ADB offline.
 export const fastbootPrefix = "fastboot:";
 export type Update = { state: "pending" | "approved" | "revoked"; devices: Attached[] };
