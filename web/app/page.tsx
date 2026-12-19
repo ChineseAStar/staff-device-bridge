@@ -5,6 +5,7 @@ import Mirror from "./Mirror";
 
 const labels = {
     device: "在线",
+    fastboot: "Fastboot",
     offline: "离线",
     unauthorized: "等待手机授权",
     checking: "核验中",
@@ -14,6 +15,7 @@ const labels = {
 type Submit = (action: Action) => Promise<boolean>;
 function Client({ client, data, submit }: { client: ClientView; data: Dashboard; submit: Submit }) {
     const [selected, set] = useState(client.devices);
+    const [fastboot, setFastboot] = useState(client.fastboot);
     const approved = client.devices.length > 0;
     return (
         <article className="client">
@@ -27,32 +29,54 @@ function Client({ client, data, submit }: { client: ClientView; data: Dashboard;
             <code>{client.id}</code>
             {data.devices.map(d => {
                 const used = data.clients.some(c => c.id !== client.id && c.devices.includes(d.id));
+                const checked = selected.includes(d.id);
+                const available = d.state === "device" || d.state === "fastboot";
                 return (
-                    <label key={d.id}>
-                        <input
-                            type="checkbox"
-                            checked={selected.includes(d.id)}
-                            disabled={
-                                used || (!client.devices.includes(d.id) && d.state !== "device")
-                            }
-                            onChange={e =>
-                                set(
-                                    e.target.checked
-                                        ? [...selected, d.id]
-                                        : selected.filter(i => i !== d.id),
-                                )
-                            }
-                        />
-                        {d.model} {d.serial}
-                        {used ? " · 已占用" : ""}
-                    </label>
+                    <div key={d.id}>
+                        <label>
+                            <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={used || (!client.devices.includes(d.id) && !available)}
+                                onChange={e => {
+                                    set(
+                                        e.target.checked
+                                            ? [...selected, d.id]
+                                            : selected.filter(i => i !== d.id),
+                                    );
+                                    if (!e.target.checked)
+                                        setFastboot(fastboot.filter(i => i !== d.id));
+                                }}
+                            />
+                            {d.model} {d.serial}
+                            {used ? " · 已占用" : ""}
+                        </label>
+                        {data.fastbootEnabled && checked && !d.remote && (
+                            <label>
+                                <input
+                                    type="checkbox"
+                                    checked={fastboot.includes(d.id)}
+                                    onChange={e =>
+                                        setFastboot(
+                                            e.target.checked
+                                                ? [...fastboot, d.id]
+                                                : fastboot.filter(i => i !== d.id),
+                                        )
+                                    }
+                                />
+                                另允许 Fastboot 查询和重启
+                            </label>
+                        )}
+                    </div>
                 );
             })}
             <div className="actions">
                 <button
                     className="primary"
                     disabled={!client.online || !selected.length}
-                    onClick={() => submit({ op: "assign", client: client.id, devices: selected })}
+                    onClick={() =>
+                        submit({ op: "assign", client: client.id, devices: selected, fastboot })
+                    }
                 >
                     {approved ? "更新分配" : "允许接入"}
                 </button>
@@ -236,7 +260,7 @@ export default function Home() {
                                 />
                                 <button>添加远程 ADB</button>
                             </form>
-                            {!data.mirror && <p>未配置 scrcpy-server，仅启用 ADB 管理。</p>}
+                            {!data.mirror && <p>未配置 scrcpy-server，投屏不可用。</p>}
                             <div className="grid">
                                 {!data.devices.length && (
                                     <p>
@@ -259,7 +283,7 @@ export default function Home() {
                             {!data.clients.length && <p>暂无接入申请</p>}
                             {data.clients.map(c => (
                                 <Client
-                                    key={c.id + c.devices.join()}
+                                    key={c.id + c.devices.join() + ":" + c.fastboot.join()}
                                     data={data}
                                     client={c}
                                     submit={load}

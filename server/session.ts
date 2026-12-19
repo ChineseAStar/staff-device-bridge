@@ -1,13 +1,20 @@
 import { createPublicKey, verify } from "node:crypto";
 import type { TLSSocket } from "node:tls";
-import { type Hello, fingerprint, proof, messages, writeMessage } from "../shared/wire.js";
+import {
+    type Hello,
+    fastbootPrefix,
+    fingerprint,
+    proof,
+    messages,
+    writeMessage,
+} from "../shared/wire.js";
 import type { ClientView } from "../shared/admin.js";
 import { Devices } from "./devices.js";
 import { bridge } from "./adb/bridge.js";
 
 interface Lease extends ClientView {
     control: TLSSocket;
-    streams: Map<TLSSocket, { device: string; transport: number }>;
+    streams: Map<TLSSocket, { device: string; transport: number | "fastboot" }>;
     expires: number;
 }
 function authenticate(socket: TLSSocket, input: unknown) {
@@ -37,29 +44,29 @@ export class Sessions {
         setInterval(() => this.sync(), 5000).unref();
     }
     list(): ClientView[] {
-        return Array.from(this.leases.values(), ({ id, name, address, online, devices }) => ({
-            id,
-            name,
-            address,
-            online,
-            devices,
-        }));
+        return Array.from(
+            this.leases.values(),
+            ({ id, name, address, online, devices, fastboot }) => ({
+                id,
+                name,
+                address,
+                online,
+                devices,
+                fastboot,
+            }),
+        );
     }
     owner(device: string) {
         return [...this.leases.values()].find(l => l.devices.includes(device));
     }
-    private target(lease: Lease, id: string) {
+    private transport(lease: Lease, id: string) {
         const entry = this.devices.entries.get(id);
-        if (
-            lease.online &&
-            lease.devices.includes(id) &&
-            entry?.state === "device" &&
-            !entry.paused &&
-            entry.transport
-        )
-            return entry;
+        if (!lease.online || !lease.devices.includes(id) || !entry || entry.paused) return;
+        if (entry.state === "device") return entry.transport;
+        if (entry.state === "fastboot" && !entry.remote && lease.fastboot.includes(id))
+            return "fastboot";
     }
-    assign(id: string, devices: string[]) {
+    assign(id: string, devices: string[], fastboot: string[] = []) {
         const lease = this.leases.get(id);
         if (
             !lease?.online ||
@@ -68,10 +75,31 @@ export class Sessions {
             new Set(devices).size !== devices.length
         )
             throw Error("请选择在线的申请和设备");
+        if (
+            fastboot.length &&
+            (!this.devices.fastboot ||
+                fastboot.some(
+                    key => !devices.includes(key) || this.devices.entries.get(key)?.remote,
+                ))
+        ) {
+            throw Error("Fastboot 仅可授权给选中的本地 USB 设备");
+        }
         const hardware = new Set<string>();
         for (const key of devices) {
             const entry = this.devices.entries.get(key);
-            if (!entry?.hardware || (!lease.devices.includes(key) && entry.state !== "device"))
+            if (
+                entry?.state === "fastboot" &&
+                !lease.devices.includes(key) &&
+                !fastboot.includes(key)
+            ) {
+                throw Error("设备处于 Fastboot，请单独勾选查询和重启权限，或等待设备返回 Android");
+            }
+            if (
+                !entry?.hardware ||
+                (!lease.devices.includes(key) &&
+                    entry.state !== "device" &&
+                    entry.state !== "fastboot")
+            )
                 throw Error("设备不在线或身份不明");
             const serial = entry.hardware;
             if (
@@ -86,6 +114,7 @@ export class Sessions {
             hardware.add(serial);
         }
         lease.devices = devices;
+        lease.fastboot = fastboot;
         lease.expires = Infinity;
         this.sync();
     }
@@ -106,12 +135,19 @@ export class Sessions {
                 continue;
             }
             for (const [socket, { device, transport }] of lease.streams) {
-                if (this.target(lease, device)?.transport !== transport) socket.destroy();
+                if (this.transport(lease, device) !== transport) socket.destroy();
             }
             if (!lease.online) continue;
             writeMessage(lease.control, {
                 state: lease.devices.length ? "approved" : "pending",
-                devices: lease.devices.map(id => ({ id, online: !!this.target(lease, id) })),
+                devices: lease.devices.map(id => {
+                    const transport = this.transport(lease, id);
+                    return {
+                        id,
+                        online: typeof transport === "number",
+                        fastboot: transport === "fastboot",
+                    };
+                }),
             });
         }
     }
@@ -129,15 +165,31 @@ export class Sessions {
                     return;
                 }
                 if (device !== null) {
-                    const entry = prior && this.target(prior, device);
-                    if (!prior || !entry?.transport || prior.streams.size >= 64) {
+                    const boot = device.startsWith(fastbootPrefix);
+                    const key = boot ? device.slice(fastbootPrefix.length) : device;
+                    const entry = this.devices.entries.get(key);
+                    const transport = prior && this.transport(prior, key);
+                    if (
+                        !prior ||
+                        !entry ||
+                        !transport ||
+                        boot !== (transport === "fastboot") ||
+                        prior.streams.size >= 64
+                    ) {
                         socket.destroy();
                         return;
                     }
                     socket.setTimeout(0);
-                    prior.streams.set(socket, { device, transport: entry.transport });
+                    prior.streams.set(socket, { device: key, transport });
                     socket.once("close", () => prior.streams.delete(socket));
-                    bridge(socket, entry.transport, this.devices.port, entry.features);
+                    if (transport === "fastboot") {
+                        if (!this.devices.fastboot) return socket.destroy();
+                        void this.devices.fastboot.serve(socket, entry.serial);
+                    } else {
+                        bridge(socket, transport, this.devices.port, entry.features, () =>
+                            prior.fastboot.includes(key),
+                        );
+                    }
                     return;
                 }
                 if (prior?.online || (!prior && this.leases.size >= 64)) {
@@ -152,6 +204,7 @@ export class Sessions {
                     address: socket.remoteAddress || "",
                     online: true,
                     devices,
+                    fastboot: prior?.fastboot ?? [],
                     streams: new Map(),
                     expires: devices.length ? Infinity : Date.now() + 300000,
                 };

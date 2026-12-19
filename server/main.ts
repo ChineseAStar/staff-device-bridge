@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { generate } from "selfsigned";
+import { Fastboot } from "./fastboot.js";
 import { Devices } from "./devices.js";
 import { Sessions } from "./session.js";
 import { portNumber } from "../shared/adb.js";
@@ -34,10 +35,17 @@ const host = process.env.DEVICE_HOST || "127.0.0.1";
 const port = portNumber(process.env.DEVICE_PORT, 9528);
 const web = portNumber(process.env.WEB_PORT, 9527);
 const secret = randomBytes(32).toString("hex");
-const devices: Devices = new Devices(portNumber(process.env.ANDROID_ADB_SERVER_PORT, 5037), () => {
-    sessions.sync();
-    webUI.refresh();
-});
+const fastboot = process.env.FASTBOOT_PATH
+    ? new Fastboot(process.env.FASTBOOT_PATH, home)
+    : undefined;
+const devices: Devices = new Devices(
+    portNumber(process.env.ANDROID_ADB_SERVER_PORT, 5037),
+    () => {
+        sessions.sync();
+        webUI.refresh();
+    },
+    fastboot,
+);
 const sessions = new Sessions(devices);
 const webUI = admin(devices, sessions, web, secret, pin, `${host}:${port}`);
 const tls = createServer({ key, cert, minVersion: "TLSv1.3", handshakeTimeout: 8000 }, socket =>

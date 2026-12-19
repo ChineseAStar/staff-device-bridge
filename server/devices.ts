@@ -5,6 +5,7 @@ import { AdbServerClient } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { adb } from "../shared/adb.js";
 import type { DeviceView } from "../shared/admin.js";
+import type { Fastboot } from "./fastboot.js";
 
 interface Entry extends DeviceView {
     transport?: number;
@@ -17,10 +18,12 @@ export class Devices {
     readonly entries = new Map<string, Entry>();
     online = false;
     private latestList = "";
+    private bootDevices = new Map<string, number>();
     readonly client: AdbServerClient;
     constructor(
         readonly port: number,
         private readonly changed: () => void,
+        readonly fastboot?: Fastboot,
     ) {
         this.client = new AdbServerClient(
             new AdbServerNodeTcpConnector({ host: "127.0.0.1", port }),
@@ -103,13 +106,28 @@ export class Devices {
                 seen.add(serial);
             }
         }
+        for (const serial of this.bootDevices.keys()) {
+            if (!seen.has(serial)) this.register(serial, false);
+        }
         for (const entry of this.entries.values()) {
             const matches = rows.filter(row => row.serial === entry.serial);
             const row = matches[0];
             const transport = Number(row?.transportId);
-            if (matches.length > 1 || (row && !Number.isSafeInteger(transport))) {
+            const boot = entry.remote ? 0 : (this.bootDevices.get(entry.serial) ?? 0);
+            if (
+                boot > 1 ||
+                (boot && row) ||
+                matches.length > 1 ||
+                (row && !Number.isSafeInteger(transport))
+            ) {
                 entry.transport = undefined;
                 entry.state = "conflict";
+                continue;
+            }
+            if (boot) {
+                entry.transport = undefined;
+                entry.hardware = entry.serial;
+                entry.state = "fastboot";
                 continue;
             }
             if (!row || row.state !== "device") {
@@ -154,7 +172,30 @@ export class Devices {
                 }, 3000);
         }
     }
+    private async watchFastboot(fastboot: Fastboot) {
+        let failed = false;
+        for (;;) {
+            let current: Map<string, number>;
+            try {
+                current = await fastboot.scan();
+                failed = false;
+            } catch {
+                if (!failed) console.warn("Fastboot 枚举失败，请检查 FASTBOOT_PATH 和 USB 权限");
+                failed = true;
+                current = new Map();
+            }
+            if (
+                current.size !== this.bootDevices.size ||
+                [...current].some(([s, n]) => this.bootDevices.get(s) !== n)
+            ) {
+                this.bootDevices = current;
+                this.refresh(this.latestList);
+            }
+            await delay(failed ? 10000 : 2000);
+        }
+    }
     async watch() {
+        if (this.fastboot) void this.watchFastboot(this.fastboot);
         setInterval(() => this.retry(), 5000).unref();
         for (;;) {
             try {

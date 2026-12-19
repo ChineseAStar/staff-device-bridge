@@ -48,7 +48,13 @@ export function admin(
             case "assign":
                 if (!Array.isArray(data.devices) || data.devices.some(d => typeof d !== "string"))
                     break;
-                return sessions.assign(data.client, data.devices);
+                if (
+                    data.fastboot !== undefined &&
+                    (!Array.isArray(data.fastboot) ||
+                        data.fastboot.some(id => typeof id !== "string"))
+                )
+                    break;
+                return sessions.assign(data.client, data.devices, data.fastboot);
             case "revoke":
                 return sessions.revoke(data.client);
             case "add":
@@ -100,6 +106,7 @@ export function admin(
                 pin,
                 endpoint,
                 adbOnline: devices.online,
+                fastbootEnabled: Boolean(devices.fastboot),
                 mirror: Boolean(process.env.SCRCPY_SERVER_PATH),
                 devices: devices.list(),
                 clients: sessions.list(),

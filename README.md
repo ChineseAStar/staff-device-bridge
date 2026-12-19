@@ -24,7 +24,7 @@ npm start
 Client 的独立 npm 工作区是 `packages/client`，没有运行时 npm 依赖。未发布前在仓库根执行 `npm pack -w packages/client`，将生成的 `.tgz` 传给测试环境。**不要在未核对包名和发布者时从公共 npm 安装同名包。**
 
 ```sh
-npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
+npx --offline -y --package ./staff-device-client-0.2.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
 ```
 
 也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端身份只在内存，进程重建需重新审批。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
@@ -32,9 +32,18 @@ npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client -
 两端均支持 `ADB_PATH` 和 `ANDROID_ADB_SERVER_PORT`；Client 可用 `--adb-port` 覆盖。测试程序也必须用同一客户端 ADB Server（默认 5037）。使用独立、初始无设备的环境，不与办公电脑的 ADB Server 共用；启动发现既有设备时客户端会拒绝接入。审批后直接运行 `adb devices`、`adb shell`，多设备请使用 `adb -s 127.0.0.1:端口 …`。
 
 - 本机管理员授权的是**整个执行环境**，包含有权访问其回环地址的 SSH 和 Shell 使用者。程序不隔离整个网络，不阻止执行环境另行连接其它地址。批准 ADB 代表允许广泛设备操作，包括 Shell、文件读写和重启，请用专用测试机。
-- 只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持 `adb reverse`、Fastboot、任意 USB 透传。不是所有原版命令和测试框架都已验证。
+- 只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持 `adb reverse`、任意 USB 透传。不是所有原版命令和测试框架都已验证。
 - 分配和远程地址只保留在本次服务进程内。未审批申请约 5 分钟失效，客户端掉线保留授权约 2 分钟；手机掉线而 Client 仍在线时不释放分配。恢复依赖稳定且唯一的设备序列号，不能防止伪造序列号。USB 重枚举时重建桥接，不自动重放中断的业务命令。`adb wait-for-device` 不保证系统就绪或已解锁。
 - 投屏可选。将 `SCRCPY_SERVER_PATH` 指向自行校验的官方 `scrcpy-server-v3.3.3` 文件，重启服务，使用支持 WebCodecs H.264 的浏览器。在卡片按需启动，只读模式不会转发输入。投屏会向设备临时推送并运行 scrcpy-server；不要在禁止临时程序的设备上使用。人工接管会暂停远程通道，但不能停止手机里已运行的测试。键盘仅支持基础功能键和可打印 ASCII。关闭页面不结束授权或解除手动暂停。
+
+## 可选：Fastboot 故障恢复
+
+在连接手机的电脑上设置 `FASTBOOT_PATH` 为可信的原版 `fastboot` 可执行文件路径后启动服务。不设置时不枚举 Fastboot，也不会开放相应权限。两端需安装支持网络设备登记的 Platform Tools；Client 默认通过 PATH 查找 `fastboot`，也可以单独设置 `FASTBOOT_PATH`。
+
+- 在本机管理页选中 USB 设备，另勾选「另允许 Fastboot 查询和重启」，再批准或更新分配。授权包含该设备返回 Android 后的 ADB 访问。远程 ADB 地址不提供 Fastboot。
+- 仅在 USB 序列号相同且唯一时延续分配，不按 USB 插口或设备型号推测身份。换序列号会出现新设备，需要人工核对和重新分配。相同序列号同时出现在两种模式或多台手机上时暂停通道。未确认机型支持标准 Fastboot 和可远程退出前，不要远程切入引导模式。
+- 设备进入该模式后，Client 用原版 `fastboot connect` 登记独立回环端口。通过 `fastboot devices` 查看目标，再用 `fastboot -s tcp:127.0.0.1:端口 getvar product` 查询。支持 `getvar`（含 `all`）、`reboot`、`reboot bootloader`，不透传下载、刷写、擦除、解锁或厂商命令。原版 ADB 的 `reboot bootloader` 和 `reboot fastboot` 服务也只对该授权开放；这不限制已授权 ADB Shell 本身能执行的操作。
+- 测试脚本应检查 `FAILED` 和返回值，不应只看退出码，也不要自动重放重启。退出 Fastboot、暂停或撤权时客户端移除自己登记的地址；异常强制退出后若有遗留，核对后仅对那个地址执行 `fastboot disconnect tcp:127.0.0.1:端口`。Fastboot 登记跟随客户端用户目录，不随 ADB 端口隔离，务必使用独立执行环境。
 
 ## 开发和发布
 

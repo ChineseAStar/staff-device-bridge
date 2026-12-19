@@ -3,7 +3,7 @@ export interface DeviceView {
     serial: string;
     model: string;
     remote: boolean;
-    state: "device" | "offline" | "unauthorized" | "checking" | "conflict" | "changed";
+    state: "device" | "fastboot" | "offline" | "unauthorized" | "checking" | "conflict" | "changed";
     paused: boolean;
 }
 export interface ClientView {
@@ -12,17 +12,19 @@ export interface ClientView {
     address: string;
     online: boolean;
     devices: string[];
+    fastboot: string[];
 }
 export interface Dashboard {
     pin: string;
     endpoint: string;
     mirror: boolean;
     adbOnline: boolean;
+    fastbootEnabled: boolean;
     devices: DeviceView[];
     clients: ClientView[];
 }
 export type Action =
-    | { op: "assign"; client: string; devices: string[] }
+    | { op: "assign"; client: string; devices: string[]; fastboot?: string[] }
     | { op: "revoke"; client: string }
     | { op: "pause"; device: string; paused: boolean }
     | { op: "add"; address: string }

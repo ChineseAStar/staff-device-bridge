@@ -1,12 +1,20 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer, type Socket } from "node:net";
 import { connect, type TLSSocket } from "node:tls";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { hostname } from "node:os";
 import { once } from "node:events";
 import { adb, portNumber } from "../../../shared/adb.js";
-import { fingerprint, proof, messages, writeMessage, type Update } from "../../../shared/wire.js";
+import {
+    fastbootPrefix,
+    fingerprint,
+    proof,
+    messages,
+    writeMessage,
+    type Update,
+} from "../../../shared/wire.js";
 
 const { values } = parseArgs({
     options: {
@@ -31,6 +39,14 @@ const host = endpoint[1];
 const port = portNumber(endpoint[2], 9528);
 const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
 const local = (...args: string[]) => adb(adbPort, ...args);
+const run = promisify(execFile);
+async function fastboot(action: "connect" | "disconnect", target: string) {
+    await run(process.env.FASTBOOT_PATH || "fastboot", [action, target], {
+        timeout: 8000,
+        windowsHide: true,
+        env: { ...process.env, ANDROID_SERIAL: undefined, FASTBOOT_DEVICE: undefined },
+    });
+}
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const encoded = publicKey.export({ format: "der", type: "spki" });
 const key = encoded.toString("base64");
@@ -67,7 +83,10 @@ class Endpoint {
     private pending: Promise<void> = Promise.resolve();
     private target = "";
     private online = false;
+    private readonly boot: boolean;
+    private registered = false;
     constructor(readonly id: string) {
+        this.boot = id.startsWith(fastbootPrefix);
         this.server.on("error", error => {
             console.error(error.message);
             void stop(1);
@@ -76,7 +95,10 @@ class Endpoint {
             const addr = this.server.address();
             if (!addr || typeof addr === "string") return;
             this.target = `127.0.0.1:${addr.port}`;
-            console.error(`ADB endpoint ${this.target} [${this.id.slice(0, 8)}]`);
+            if (this.boot) this.target = `tcp:${this.target}`;
+            const label = this.boot ? "Fastboot" : "ADB";
+            const key = this.boot ? this.id.slice(fastbootPrefix.length) : this.id;
+            console.error(`${label} endpoint ${this.target} [${key.slice(0, 8)}]`);
             if (this.online) this.ensure();
         });
     }
@@ -102,16 +124,26 @@ class Endpoint {
         });
     }
     private ensure() {
-        if (!this.target || this.active.size) return;
+        if (!this.target || this.active.size || this.registered) return;
         this.pending = this.pending
             .then(async () => {
-                if (!this.online || this.active.size) return;
+                if (!this.online || this.active.size || this.registered) return;
+                if (this.boot) {
+                    await fastboot("connect", this.target);
+                    this.registered = true;
+                    return;
+                }
                 const output = await local("connect", this.target);
                 if (!/^(already )?connected to /.test(output))
                     console.error("Waiting for ADB:", this.target);
             })
             .catch(() => {
-                console.error("Cannot reach local ADB, retrying");
+                console.error(
+                    this.boot
+                        ? "Fastboot registration failed; check Platform Tools. Use -s " +
+                              this.target
+                        : "Cannot reach local ADB, retrying",
+                );
             });
     }
     setOnline(online: boolean) {
@@ -120,13 +152,14 @@ class Endpoint {
         if (online) this.ensure();
         else if (disconnect) {
             for (const socket of this.active) socket.destroy();
-            if (this.target)
-                this.pending = this.pending
-                    .then(() => local("disconnect", this.target))
-                    .then(
-                        () => {},
-                        () => {},
-                    );
+            this.pending = this.pending
+                .then(async () => {
+                    this.registered = false;
+                    if (!this.target) return;
+                    if (this.boot) await fastboot("disconnect", this.target);
+                    else await local("disconnect", this.target);
+                })
+                .catch(() => console.error("Could not remove local registration:", this.target));
         }
     }
     close() {
@@ -146,21 +179,35 @@ function update(input: unknown) {
         !["pending", "approved"].includes(state) ||
         !Array.isArray(devices) ||
         devices.length > 32 ||
-        devices.some(d => typeof d.id !== "string" || typeof d.online !== "boolean")
+        devices.some(
+            d =>
+                typeof d.id !== "string" ||
+                !/^[0-9a-f-]{36}$/.test(d.id) ||
+                typeof d.online !== "boolean" ||
+                (d.fastboot !== undefined && typeof d.fastboot !== "boolean") ||
+                (d.online && d.fastboot),
+        )
     )
         throw Error("Invalid server state");
     report(
         state === "pending"
             ? "Waiting for approval"
-            : `Approved: ${devices.filter(d => d.online).length}/${devices.length} online`,
+            : `Approved: ${devices.filter(d => d.online || d.fastboot).length}/${devices.length} online`,
     );
+    // Keep the ADB address stable even across a bootloader excursion. Fastboot is
+    // registered separately and removed when the mode or authorization changes.
+    const targets = new Map<string, boolean>();
+    for (const device of devices) {
+        targets.set(device.id, device.online);
+        if (device.fastboot) targets.set(fastbootPrefix + device.id, true);
+    }
     for (const [id, endpoint] of listeners) {
-        if (!devices.some(d => d.id === id)) {
+        if (!targets.has(id)) {
             listeners.delete(id);
             void endpoint.close();
         }
     }
-    for (const { id, online } of devices) {
+    for (const [id, online] of targets) {
         const endpoint = listeners.get(id) ?? new Endpoint(id);
         listeners.set(id, endpoint);
         endpoint.setOnline(online);
