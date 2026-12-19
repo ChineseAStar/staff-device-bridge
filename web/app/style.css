@@ -47,12 +47,13 @@ label {
 }
 .columns {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 320px;
+    grid-template-columns: 168px minmax(0, 1fr);
+    align-items: start;
     gap: 28px;
 }
 .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(308px, 100%), 1fr));
     gap: 14px;
     align-items: start;
     margin-top: 16px;
@@ -100,7 +101,9 @@ label {
     margin-top: 12px;
 }
 button,
-input {
+input,
+select,
+textarea {
     font: inherit;
     color: inherit;
     border: 1px solid #ccd4df;
@@ -125,28 +128,273 @@ button:disabled {
     color: white;
     border-color: transparent;
 }
-.screen {
-    height: 360px;
-    margin: 12px 0;
+
+nav {
+    display: grid;
+    position: sticky;
+    top: 12px;
+    gap: 6px;
+    margin-top: 24px;
 }
-.phone:fullscreen {
+nav button {
+    background: transparent;
+    border: 1px solid transparent;
+    color: #506074;
+    text-align: left;
+    padding: 11px 15px;
+    font-weight: 550;
+}
+nav button[aria-current],
+.filters button[aria-pressed="true"] {
+    background: #e3eefa;
+    color: #134e9e;
+    border-color: #c9dcf7;
+}
+.badge {
+    margin-left: 4px;
+    background: #145ab7;
+    color: white;
+    padding: 2px 6px;
+    border-radius: 30px;
+    font-size: 12px;
+}
+section {
+    min-width: 0;
+}
+section > h2,
+.sectionTitle {
+    margin: 24px 0 14px;
+}
+.sectionTitle h2 {
+    margin: 0;
+}
+small {
+    display: block;
+    margin-top: 5px;
+}
+.meta,
+.filters,
+.keyBar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.meta,
+.filters {
+    margin-top: 12px;
+}
+.meta span {
+    font-size: 13px;
+    padding: 3px 7px;
+    background: #f2f5f8;
+    border-radius: 5px;
+    color: #33425a;
+}
+input[type="search"],
+label input:not([type="checkbox"]),
+textarea,
+select {
+    display: block;
+    width: 100%;
+    margin: 6px 0;
+}
+input[type="search"] {
+    padding: 10px 12px;
+}
+label {
+    margin: 12px 0;
+    font-size: 14px;
+}
+label input[type="checkbox"] {
+    width: 17px;
+    height: 17px;
+    vertical-align: middle;
+    margin: 0 6px 2px 0;
+    accent-color: #145ab7;
+}
+textarea {
+    resize: vertical;
+}
+button {
+    min-height: 40px;
+    font-weight: 500;
+    touch-action: manipulation;
+}
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+    outline: 2px solid #2466c0;
+    outline-offset: 1px;
+}
+.filters button {
+    min-height: 34px;
+    font-size: 13px;
+    border-radius: 18px;
+    padding: 5px 12px;
+}
+.phone .actions,
+.toolGrid + div {
+    margin-top: 16px;
+}
+.manage,
+.access {
+    margin-top: 18px;
+    border-top: 1px solid #dae2ee;
+    padding-top: 12px;
+}
+.toolGrid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+    gap: 14px;
+}
+.toolVersion {
+    font-size: 14px;
+    margin-bottom: 4px;
+}
+code {
+    font-size: 13px;
+    white-space: pre-wrap;
+    user-select: all;
+}
+.event {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 0;
+    justify-content: space-between;
+}
+.event + .event {
+    border-top: 1px solid #e8edf2;
+}
+time {
+    font-size: 14px;
+    color: #566a84;
+    font-variant-numeric: tabular-nums;
+}
+.screen {
+    height: clamp(390px, 65dvh, 700px);
     display: flex;
     flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
 }
-.phone:fullscreen .screen {
+.mode {
+    font-size: 13px;
+    color: #526276;
+}
+.viewport {
+    position: relative;
     flex: 1;
     min-height: 0;
+    background: #101214;
+    overflow: hidden;
+    border-radius: 8px;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+.viewport canvas:focus {
+    outline: none;
+}
+.viewport button {
+    margin-top: 12px;
+    color: #182230;
+}
+.keyBar button {
+    flex: 1;
+    padding: 5px;
+    white-space: nowrap;
+}
+.expanded {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+    padding: clamp(8px, 2vw, 18px);
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+.expanded .screen {
+    flex: 1;
+    min-height: 0;
+}
+.expanded small {
+    display: none;
+}
+body:has(.expanded) {
+    overflow: hidden;
 }
 [role="alert"] {
     color: #ae3026;
 }
-@media (max-width: 750px) {
+@media (max-width: 900px) {
     main {
         padding: 14px;
     }
     .columns {
+        display: block;
+    }
+    nav {
         display: flex;
-        flex-direction: column-reverse;
-        gap: 8px;
+        gap: 2px;
+        position: static;
+        margin-top: 14px;
+        overflow-x: auto;
+    }
+    nav button {
+        flex: auto;
+        text-align: center;
+        white-space: nowrap;
+        padding: 9px 6px;
+    }
+    .sectionTitle,
+    section > h2 {
+        margin: 14px 0 12px;
+    }
+    input,
+    textarea,
+    select {
+        font-size: 16px;
+    }
+    .phone {
+        padding: 12px;
+    }
+    .filters {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: thin;
+    }
+    .filters button {
+        flex: none;
+    }
+    .phone.expanded .actions {
+        margin-top: 8px;
+    }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+    .phone.expanded {
+        display: grid;
+        grid-template-columns: 144px minmax(0, 1fr);
+        grid-template-rows: auto 1fr;
+        gap: 10px;
+    }
+    .phone.expanded .actions {
+        align-self: start;
+    }
+    .phone.expanded .screen {
+        grid-row: 1/3;
+        grid-column: 2;
+        flex-direction: row;
+        height: 100%;
+        margin-top: 0;
+    }
+    .phone.expanded .keyBar {
+        flex-direction: column;
+    }
+    .phone.expanded .mode {
+        display: none;
     }
 }

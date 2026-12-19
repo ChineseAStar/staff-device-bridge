@@ -5,7 +5,6 @@ import { resolve } from "node:path";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { generate } from "selfsigned";
 import { loadSettings } from "./settings.js";
-import { Fastboot } from "./fastboot.js";
 import { Devices } from "./devices.js";
 import { Sessions } from "./session.js";
 import { portNumber } from "../shared/adb.js";
@@ -32,9 +31,6 @@ async function identity() {
 }
 const { key, cert } = await identity();
 const pin = fingerprint(new X509Certificate(cert).raw);
-const { adb, fastboot, scrcpy, host } = await loadSettings(home);
-// Pin all ADB subprocesses to the same resolved binary for this service lifetime.
-if (adb) process.env.ADB_PATH = adb;
 const port = portNumber(process.env.DEVICE_PORT, 9528);
 const web = portNumber(process.env.WEB_PORT, 9527);
 const secret = randomBytes(32).toString("hex");
@@ -44,14 +40,25 @@ const devices: Devices = new Devices(
         sessions.sync();
         webUI.refresh();
     },
-    fastboot ? new Fastboot(fastboot, home) : undefined,
+    home,
 );
 const sessions = new Sessions(devices);
-const webUI = admin(devices, sessions, web, secret, pin, `${host}:${port}`, scrcpy);
+const { host, tools } = await loadSettings(home, ({ adb, fastboot }) => {
+    if (adb.path) process.env.ADB_PATH = adb.path;
+    else delete process.env.ADB_PATH;
+    if (devices.fastboot && !fastboot.path) {
+        // Clear even disconnected leases: enabling the tool again is not a new grant.
+        for (const id of devices.entries.keys()) {
+            const lease = sessions.owner(id);
+            if (lease) lease.fastboot = [];
+        }
+    }
+    devices.configure(Boolean(adb.path), fastboot.path);
+});
+const webUI = admin(devices, sessions, web, secret, pin, `${host}:${port}`, tools, home);
 const tls = createServer({ key, cert, minVersion: "TLSv1.3", handshakeTimeout: 8000 }, socket =>
     sessions.accept(socket),
 );
 tls.maxConnections = 256;
 tls.listen(port, host, () => console.log(`Client: --server ${host}:${port} --pin ${pin}`));
 webUI.http.listen(web, "127.0.0.1", () => console.log(`Admin: http://127.0.0.1:${web}/#${secret}`));
-void devices.watch(Boolean(adb));

@@ -39,6 +39,7 @@ function authenticate(socket: TLSSocket, input: unknown) {
     return { id: fingerprint(raw), name: h.name, device: h.device };
 }
 export class Sessions {
+    readonly controlling = new Set<string>();
     private leases = new Map<string, Lease>();
     constructor(readonly devices: Devices) {
         setInterval(() => this.sync(), 5000).unref();
@@ -61,9 +62,21 @@ export class Sessions {
     }
     private transport(lease: Lease, id: string) {
         const entry = this.devices.entries.get(id);
-        if (!lease.online || !lease.devices.includes(id) || !entry || entry.paused) return;
+        if (
+            !lease.online ||
+            !lease.devices.includes(id) ||
+            !entry ||
+            entry.paused ||
+            this.controlling.has(id)
+        )
+            return;
         if (entry.state === "device") return entry.transport;
-        if (entry.state === "fastboot" && !entry.remote && lease.fastboot.includes(id))
+        if (
+            this.devices.fastboot &&
+            entry.state === "fastboot" &&
+            !entry.remote &&
+            lease.fastboot.includes(id)
+        )
             return "fastboot";
     }
     assign(id: string, devices: string[], fastboot: string[] = []) {

@@ -5,10 +5,11 @@ import { AdbServerClient } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { adb } from "../shared/adb.js";
 import type { DeviceView } from "../shared/admin.js";
-import type { Fastboot } from "./fastboot.js";
+import { Fastboot } from "./fastboot.js";
 
 interface Entry extends DeviceView {
     transport?: number;
+    inspection?: symbol;
     features: string;
     hardware?: string;
     retry: number;
@@ -17,28 +18,53 @@ interface Entry extends DeviceView {
 export class Devices {
     readonly entries = new Map<string, Entry>();
     online = false;
+    fastboot?: Fastboot;
+    private tracking?: AbortController;
     private latestList = "";
     private bootDevices = new Map<string, number>();
     readonly client: AdbServerClient;
     constructor(
         readonly port: number,
         private readonly changed: () => void,
-        readonly fastboot?: Fastboot,
+        private readonly home: string,
     ) {
         this.client = new AdbServerClient(
             new AdbServerNodeTcpConnector({ host: "127.0.0.1", port }),
         );
+        setInterval(() => this.retry(), 5000).unref();
+    }
+    configure(adbAvailable: boolean, fastbootPath: string) {
+        if (adbAvailable && !this.tracking) {
+            this.tracking = new AbortController();
+            void this.watch(this.tracking.signal);
+        } else if (!adbAvailable && this.tracking) {
+            this.tracking.abort();
+            this.tracking = undefined;
+            this.online = false;
+            this.refresh("");
+        }
+        if (fastbootPath === (this.fastboot?.binary ?? "")) return;
+        this.fastboot?.stop();
+        this.fastboot = fastbootPath ? new Fastboot(fastbootPath, this.home) : undefined;
+        if (this.bootDevices.size) {
+            // Drop stale transports (and their data streams) before the next enumeration.
+            this.bootDevices.clear();
+            this.refresh(this.latestList);
+        }
+        if (this.fastboot) void this.watchFastboot(this.fastboot);
     }
     list(): DeviceView[] {
         return Array.from(
             this.entries.values(),
-            ({ id, serial, model, remote, state, paused }) => ({
+            ({ id, serial, model, remote, state, paused, android, battery }) => ({
                 id,
                 serial,
                 model,
                 remote,
                 state,
                 paused,
+                android,
+                battery,
             }),
         );
     }
@@ -115,6 +141,15 @@ export class Devices {
             const transport = Number(row?.transportId);
             const boot = entry.remote ? 0 : (this.bootDevices.get(entry.serial) ?? 0);
             if (
+                !boot &&
+                matches.length === 1 &&
+                row.state === "device" &&
+                entry.transport === transport
+            )
+                continue;
+            entry.android = undefined;
+            entry.battery = undefined;
+            if (
                 boot > 1 ||
                 (boot && row) ||
                 matches.length > 1 ||
@@ -135,7 +170,6 @@ export class Devices {
                 entry.state = row?.state ?? "offline";
                 continue;
             }
-            if (entry.transport === transport) continue;
             entry.transport = transport;
             entry.state = "checking";
             entry.model = row.model || "";
@@ -144,7 +178,12 @@ export class Devices {
         this.changed();
     }
     private async inspect(entry: Entry, transport: number) {
-        const current = () => entry.transport === transport && this.entries.has(entry.id);
+        const inspection = Symbol();
+        entry.inspection = inspection;
+        const current = () =>
+            entry.inspection === inspection &&
+            entry.transport === transport &&
+            this.entries.has(entry.id);
         try {
             const features = await adb(this.port, "-t", String(transport), "features");
             if (!current()) return;
@@ -170,16 +209,32 @@ export class Devices {
                 setTimeout(() => {
                     if (current()) void this.inspect(entry, transport);
                 }, 3000);
+            return;
         }
+        // Optional metadata must never gate identification or cause a retry loop.
+        if (entry.state !== "device") return;
+        const shell = (...args: string[]) =>
+            adb(this.port, "-t", String(transport), "shell", ...args).catch(() => "");
+        const [android, battery] = await Promise.all([
+            shell("getprop", "ro.build.version.release"),
+            shell("dumpsys", "battery"),
+        ]);
+        if (!current()) return;
+        if (android && android.length <= 64) entry.android = android;
+        const level = Number(/^\s*level:\s*(\d+)\s*$/m.exec(battery)?.[1]);
+        const scale = Number(/^\s*scale:\s*(\d+)\s*$/m.exec(battery)?.[1] ?? 100);
+        if (scale > 0 && level <= scale) entry.battery = Math.round((level * 100) / scale);
     }
     private async watchFastboot(fastboot: Fastboot) {
         let failed = false;
-        for (;;) {
+        while (this.fastboot === fastboot) {
             let current: Map<string, number>;
             try {
                 current = await fastboot.scan();
+                if (this.fastboot !== fastboot) return;
                 failed = false;
             } catch {
+                if (this.fastboot !== fastboot) return;
                 if (!failed) console.warn("Fastboot 枚举失败，请检查本机工具路径和 USB 权限");
                 failed = true;
                 current = new Map();
@@ -194,17 +249,18 @@ export class Devices {
             await delay(failed ? 10000 : 2000);
         }
     }
-    async watch(adbAvailable: boolean) {
-        if (this.fastboot) void this.watchFastboot(this.fastboot);
-        if (!adbAvailable) return;
-        setInterval(() => this.retry(), 5000).unref();
-        for (;;) {
+    private async watch(signal: AbortSignal) {
+        while (!signal.aborted) {
             try {
                 await adb(this.port, "start-server");
-                const stream = await this.client.createConnection("host:track-devices-l");
+                if (signal.aborted) return;
+                const stream = await this.client.createConnection("host:track-devices-l", {
+                    signal,
+                });
                 try {
                     for (;;) {
                         const list = await stream.readString();
+                        if (signal.aborted) return;
                         this.online = true;
                         this.refresh(list);
                     }
@@ -212,6 +268,7 @@ export class Devices {
                     await stream.dispose();
                 }
             } catch {
+                if (signal.aborted) return;
                 if (this.online) console.warn("本机 ADB 连接中断，等待恢复");
                 this.online = false;
                 this.refresh("");

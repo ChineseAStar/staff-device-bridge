@@ -2,9 +2,11 @@ import { createServer, type IncomingMessage } from "node:http";
 import { extname, resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { Action, Dashboard } from "../shared/admin.js";
+import { labels, type Action, type Dashboard, type Activity } from "../shared/admin.js";
 import type { Devices } from "./devices.js";
 import type { Sessions } from "./session.js";
+import type { ToolSettings } from "./settings.js";
+import { Profiles } from "./profiles.js";
 import { mirror } from "./mirror.js";
 
 const types: Record<string, string> = {
@@ -31,21 +33,44 @@ export function admin(
     secret: string,
     pin: string,
     endpoint: string,
-    scrcpy?: Buffer,
+    tools: ToolSettings,
+    home: string,
 ) {
     const host = `127.0.0.1:${port}`;
     const origin = `http://${host}`;
     const web = resolve("web/out");
-    const viewers = new Map<WebSocket, { id: string; control: boolean; transport: number }>();
+    const profiles = new Profiles(devices, home);
+    const activity: Activity[] = [];
+    const previous = new Map<string, string>();
+    function log(device: string, message: string) {
+        activity.unshift({ time: Date.now(), device, message });
+        if (activity.length > 100) activity.pop();
+    }
+    const viewers = new Map<WebSocket, { id: string; transport: number }>();
     function refresh() {
-        for (const [ws, { id, control, transport }] of viewers) {
+        for (const d of devices.entries.values()) {
+            const status = [labels[d.state], sessions.owner(d.id)?.name, d.paused ? "已暂停" : ""]
+                .filter(Boolean)
+                .join(" · ");
+            if (previous.get(d.id) !== status) {
+                log(d.id, status);
+                previous.set(d.id, status);
+            }
+        }
+        for (const [ws, { id, transport }] of viewers) {
             const d = devices.entries.get(id);
-            if (d?.transport !== transport || d.state !== "device" || (control && !d.paused))
-                ws.terminate();
+            if (d?.transport !== transport || d.state !== "device" || !tools.scrcpy) ws.terminate();
         }
     }
-    function act(data: Action) {
+    async function act(data: Action) {
         switch (data.op) {
+            case "profile":
+                return profiles.save(data.device, data.alias, data.note);
+            case "configure": {
+                await tools.save(data.config);
+                sessions.sync();
+                return;
+            }
             case "assign":
                 if (!Array.isArray(data.devices) || data.devices.some(d => typeof d !== "string"))
                     break;
@@ -65,7 +90,7 @@ export function admin(
                 if (sessions.owner(data.device)) throw Error("请先撤销授权");
                 if (!devices.entries.get(data.device)?.remote) break;
                 devices.entries.delete(data.device);
-                refresh();
+                previous.delete(data.device);
                 return;
             }
             case "pause": {
@@ -73,7 +98,6 @@ export function admin(
                 if (!d || typeof data.paused !== "boolean") break;
                 d.paused = data.paused;
                 sessions.sync();
-                refresh();
                 return;
             }
         }
@@ -98,9 +122,23 @@ export function admin(
                 return fail(401, "请通过服务端终端输出的本机链接登录");
             if (path === "/api/action" && req.method === "POST" && req.headers.origin === origin) {
                 try {
-                    act(await parseAction(req));
+                    await act(await parseAction(req));
+                    refresh();
                 } catch (e) {
                     return fail(400, e instanceof Error ? e.message : "请求失败");
+                }
+            } else if (
+                path === "/api/detect" &&
+                req.method === "POST" &&
+                req.headers.origin === origin
+            ) {
+                try {
+                    const detected = await tools.detect();
+                    return res
+                        .writeHead(200, { "Content-Type": "application/json" })
+                        .end(JSON.stringify(detected));
+                } catch {
+                    return fail(400, "重新检测失败，请检查工具配置");
                 }
             } else if (path !== "/api/state" || req.method !== "GET") return fail(404);
             const state: Dashboard = {
@@ -108,8 +146,14 @@ export function admin(
                 endpoint,
                 adbOnline: devices.online,
                 fastbootEnabled: Boolean(devices.fastboot),
-                mirror: Boolean(scrcpy),
-                devices: devices.list(),
+                mirror: Boolean(tools.scrcpy),
+                tools: tools.view,
+                activity,
+                devices: devices.list().map(d => ({
+                    ...d,
+                    ...profiles.get(d.id),
+                    controlled: sessions.controlling.has(d.id),
+                })),
                 clients: sessions.list(),
             };
             return res
@@ -133,6 +177,7 @@ export function admin(
     });
     const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
     http.on("upgrade", (req, socket, head) => {
+        const scrcpy = tools.scrcpy;
         if (
             !scrcpy ||
             req.headers.host !== host ||
@@ -149,14 +194,39 @@ export function admin(
             !device?.transport ||
             device.state !== "device" ||
             (control &&
-                (!device.paused || [...viewers.values()].some(v => v.id === id && v.control)))
+                (sessions.controlling.has(id) ||
+                    (query.get("owner") || undefined) !== sessions.owner(id)?.id))
         )
             return socket.destroy();
         const transport = device.transport;
         wss.handleUpgrade(req, socket, head, ws => {
-            viewers.set(ws, { id, control, transport });
+            // A controller owns the pause for exactly its WebSocket lifetime. Manual
+            // pauses are independent and must survive the end of a control session.
+            if (control) {
+                sessions.controlling.add(id);
+                sessions.sync();
+                log(id, "开始人工控制");
+            }
+            viewers.set(ws, { id, transport });
             ws.on("error", () => ws.terminate());
-            ws.once("close", () => viewers.delete(ws));
+            let responsive = true;
+            ws.on("pong", () => {
+                responsive = true;
+            });
+            const timer = setInterval(() => {
+                if (!responsive) return ws.terminate();
+                responsive = false;
+                ws.ping();
+            }, 15000);
+            ws.once("close", () => {
+                clearInterval(timer);
+                viewers.delete(ws);
+                if (control) {
+                    sessions.controlling.delete(id);
+                    sessions.sync();
+                    log(id, "结束人工控制");
+                }
+            });
             mirror(ws, devices.port, transport, control, scrcpy);
         });
     });

@@ -17,14 +17,22 @@ function packet(text: string) {
 // or a USB location supplied by the remote client.
 export class Fastboot {
     private readonly busy = new Set<string>();
+    private readonly stopped = new AbortController();
     constructor(
-        private readonly binary: string,
+        readonly binary: string,
         private readonly home: string,
     ) {}
 
+    stop() {
+        this.stopped.abort();
+    }
+
     private invoke(args: string[], signal?: AbortSignal) {
+        const stop = this.stopped.signal;
+        stop.throwIfAborted();
+        signal?.throwIfAborted();
         return run(this.binary, args, {
-            signal,
+            signal: signal ? AbortSignal.any([signal, stop]) : stop,
             timeout: 8000,
             windowsHide: true,
             maxBuffer: 128 * 1024,

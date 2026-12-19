@@ -34,6 +34,8 @@ class SessionConnector extends AdbServerNodeTcpConnector {
 const keys = new Map<string, AndroidKeyCode>([
     ["Escape", AndroidKeyCode.AndroidBack],
     ["Home", AndroidKeyCode.AndroidHome],
+    ["Recents", AndroidKeyCode.AndroidAppSwitch],
+    ["Power", AndroidKeyCode.Power],
     ["Enter", AndroidKeyCode.Enter],
     ["Backspace", AndroidKeyCode.Backspace],
     ["Delete", AndroidKeyCode.Delete],

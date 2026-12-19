@@ -1,17 +1,8 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { Action, ClientView, Dashboard, DeviceView } from "../../shared/admin";
-import Mirror from "./Mirror";
-
-const labels = {
-    device: "在线",
-    fastboot: "Fastboot",
-    offline: "离线",
-    unauthorized: "等待手机授权",
-    checking: "核验中",
-    conflict: "序列号冲突",
-    changed: "身份不符",
-};
+import Device from "./Device";
+import Tools from "./Tools";
 type Submit = (action: Action) => Promise<boolean>;
 function Client({ client, data, submit }: { client: ClientView; data: Dashboard; submit: Submit }) {
     const [selected, set] = useState(client.devices);
@@ -48,7 +39,7 @@ function Client({ client, data, submit }: { client: ClientView; data: Dashboard;
                                         setFastboot(fastboot.filter(i => i !== d.id));
                                 }}
                             />
-                            {d.model} {d.serial}
+                            {d.alias || d.model} {d.serial}
                             {used ? " · 已占用" : ""}
                         </label>
                         {data.fastbootEnabled && checked && !d.remote && (
@@ -92,72 +83,35 @@ function Client({ client, data, submit }: { client: ClientView; data: Dashboard;
         </article>
     );
 }
-function Device({
-    d,
-    owner,
-    mirror,
-    submit,
-}: {
-    d: DeviceView;
-    owner?: ClientView;
-    mirror: boolean;
-    submit: Submit;
-}) {
-    const [preview, setPreview] = useState(false);
-    const ref = useRef<HTMLElement>(null);
-    const online = d.state === "device";
-    return (
-        <article className="phone" ref={ref}>
-            <div className="row">
-                <strong>{d.model || "Android"}</strong>
-                <span className={online ? "tag ok" : "tag"}>{labels[d.state]}</span>
-            </div>
-            <small>
-                {d.remote ? "远程 ADB" : "USB"} · {d.serial} · {d.id.slice(0, 8)}
-            </small>
-            {preview && online && (
-                <div className="screen">
-                    <Mirror id={d.id} control={d.paused} />
-                </div>
-            )}
-            <p>{d.paused ? "已暂停远程访问" : owner ? `已分配 · ${owner.name}` : "未分配"}</p>
-            <div className="actions">
-                {mirror && (
-                    <button disabled={!online && !preview} onClick={() => setPreview(!preview)}>
-                        {preview ? "关闭投屏" : d.paused ? "控制设备" : "只读投屏"}
-                    </button>
-                )}
-                {preview && online && (
-                    <button
-                        onClick={() =>
-                            document.fullscreenElement
-                                ? document.exitFullscreen()
-                                : ref.current?.requestFullscreen()
-                        }
-                    >
-                        切换全屏
-                    </button>
-                )}
-                <button
-                    onClick={() => {
-                        if (
-                            !d.paused &&
-                            !confirm("暂停此设备的远程通道？手机内已运行的测试不会自动停止。")
-                        )
-                            return;
-                        void submit({ op: "pause", device: d.id, paused: !d.paused });
-                    }}
-                >
-                    {d.paused ? "释放并恢复" : mirror ? "人工接管" : "暂停通道"}
-                </button>
-                {d.remote && !owner && (
-                    <button onClick={() => submit({ op: "forget", device: d.id })}>移除登记</button>
-                )}
-            </div>
-        </article>
-    );
+const pages = ["设备管理", "客户端", "活动记录", "设置"] as const;
+const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
+type Filter = (typeof filters)[number];
+function matches(filter: Filter, d: DeviceView, data: Dashboard) {
+    const used = d.controlled || data.clients.some(c => c.devices.includes(d.id));
+    const online = d.state === "device" || d.state === "fastboot";
+    switch (filter) {
+        case "在线":
+            return online;
+        case "使用中":
+            return used;
+        case "空闲":
+            return online && !used && !d.paused;
+        case "异常":
+            return !online;
+        case "USB":
+            return !d.remote;
+        case "远程 ADB":
+            return d.remote;
+        default:
+            return true;
+    }
 }
 export default function Home() {
+    const [page, show] = useState<(typeof pages)[number]>("设备管理");
+    const [filter, setFilter] = useState<Filter>("全部");
+    const [query, search] = useState("");
+    const [copy, setCopy] = useState("");
+    const [adding, add] = useState(false);
     const [data, set] = useState<Dashboard>();
     const [fault, error] = useState("");
     const [address, edit] = useState("");
@@ -172,12 +126,12 @@ export default function Home() {
                 method: action ? "POST" : "GET",
                 headers: { Authorization: `Bearer ${sessionStorage.getItem("staff.admin")}` },
                 body: action && JSON.stringify(action),
-                signal: AbortSignal.timeout(5000),
+                signal: AbortSignal.timeout(action?.op === "configure" ? 30000 : 5000),
             });
             if (current !== rev.current) return false;
             if (!response.ok) {
                 const message = await response.text();
-                if (action && response.status === 400) {
+                if (action && (response.status === 400 || response.status === 403)) {
                     alert(message);
                     return false;
                 }
@@ -214,11 +168,21 @@ export default function Home() {
         };
     }, []);
     const pending = data?.clients.filter(c => !c.devices.length && c.online).length;
+    const list =
+        data?.devices.filter(
+            d =>
+                matches(filter, d, data) &&
+                [d.alias, d.model, d.serial, d.note, d.id.slice(0, 8)]
+                    .join(" ")
+                    .toLowerCase()
+                    .includes(query.trim().toLowerCase()),
+        ) ?? [];
+    const args = `--server ${data?.endpoint} --pin ${data?.pin}`;
     return (
         <main>
             <header className="row">
                 <h1>Staff Device</h1>
-                <span className="tag">
+                <span className={data?.adbOnline && !fault ? "tag ok" : "tag"}>
                     {fault
                         ? "管理连接异常"
                         : !data
@@ -230,68 +194,171 @@ export default function Home() {
             </header>
             {fault && <p role="alert">{fault}</p>}
             {data && (
-                <>
-                    <details>
-                        <summary>客户端接入信息 · {data.endpoint}</summary>
-                        <code>
-                            --server {data.endpoint} --pin {data.pin}
-                        </code>
-                        <small>
-                            共享客户端所在环境 Shell 的人都能使用手机。只批准已核对指纹的独立环境。
-                        </small>
-                    </details>
-                    <div className="columns">
-                        <section>
-                            <h2>设备 · {data.devices.length}</h2>
-                            <form
-                                className="actions"
-                                onSubmit={async e => {
-                                    e.preventDefault();
-                                    if (await load({ op: "add", address: address.trim() }))
-                                        edit("");
-                                }}
+                <div className="columns">
+                    <nav>
+                        {pages.map(item => (
+                            <button
+                                key={item}
+                                aria-current={page === item ? "page" : undefined}
+                                onClick={() => show(item)}
                             >
-                                <input
-                                    aria-label="远程 ADB 地址"
-                                    placeholder="已授权的 IPv4:端口"
-                                    value={address}
-                                    onChange={e => edit(e.target.value)}
-                                    required
-                                />
-                                <button>添加远程 ADB</button>
-                            </form>
-                            {!data.mirror && <p>未配置 scrcpy-server，投屏不可用。</p>}
+                                {item}
+                                {item === "客户端" && !!pending && (
+                                    <span className="badge">{pending}</span>
+                                )}
+                            </button>
+                        ))}
+                    </nav>
+                    {page === "设备管理" && (
+                        <section>
+                            <div className="row sectionTitle">
+                                <h2>设备 · {data.devices.length}</h2>
+                                {!data.limited && (
+                                    <button onClick={() => add(!adding)}>
+                                        {adding ? "取消添加" : "添加远程设备"}
+                                    </button>
+                                )}
+                            </div>
+                            {adding && (
+                                <form
+                                    className="actions"
+                                    onSubmit={async e => {
+                                        e.preventDefault();
+                                        if (await load({ op: "add", address: address.trim() })) {
+                                            edit("");
+                                            add(false);
+                                        }
+                                    }}
+                                >
+                                    <input
+                                        aria-label="远程 ADB 地址"
+                                        placeholder="已授权的 IPv4:端口"
+                                        value={address}
+                                        onChange={e => edit(e.target.value)}
+                                        required
+                                    />
+                                    <button>添加远程 ADB</button>
+                                </form>
+                            )}
+                            <input
+                                type="search"
+                                aria-label="搜索设备"
+                                placeholder="搜索设备名称、型号、序列号或备注"
+                                value={query}
+                                onChange={e => search(e.target.value)}
+                            />
+                            <div className="filters">
+                                {filters.map(f => (
+                                    <button
+                                        key={f}
+                                        aria-pressed={f === filter}
+                                        onClick={() => setFilter(f)}
+                                    >
+                                        {f} {data.devices.filter(d => matches(f, d, data)).length}
+                                    </button>
+                                ))}
+                            </div>
+                            {!data.mirror && <p>投屏不可用，请在设置中检查 scrcpy-server。</p>}
                             <div className="grid">
-                                {!data.devices.length && (
+                                {!list.length && (
                                     <p>
-                                        未发现设备。请连接 USB 并在手机上允许调试，或添加远程地址。
+                                        {data.devices.length
+                                            ? "没有匹配设备，请调整筛选或搜索条件。"
+                                            : "未发现设备，请检查 USB 调试授权或连接远程设备。"}
                                     </p>
                                 )}
-                                {data.devices.map(d => (
+                                {list.map(d => (
                                     <Device
-                                        key={d.id}
+                                        key={d.id + ":" + (d.state === "device" && data.mirror)}
                                         d={d}
-                                        owner={data.clients.find(c => c.devices.includes(d.id))}
-                                        mirror={data.mirror}
+                                        data={data}
                                         submit={load}
                                     />
                                 ))}
                             </div>
                         </section>
-                        <aside>
+                    )}
+                    {page === "客户端" && (
+                        <section>
                             <h2>客户端{pending ? ` · ${pending} 待审批` : ""}</h2>
-                            {!data.clients.length && <p>暂无接入申请</p>}
-                            {data.clients.map(c => (
-                                <Client
-                                    key={c.id + c.devices.join() + ":" + c.fastboot.join()}
-                                    data={data}
-                                    client={c}
-                                    submit={load}
-                                />
-                            ))}
-                        </aside>
-                    </div>
-                </>
+                            {!data.limited && (
+                                <details>
+                                    <summary>客户端接入信息 · {data.endpoint}</summary>
+                                    <code>{args}</code>
+                                    <button
+                                        onClick={async () => {
+                                            try {
+                                                await navigator.clipboard.writeText(args);
+                                                setCopy("已复制");
+                                            } catch {
+                                                setCopy("请手动复制上方参数");
+                                            }
+                                        }}
+                                    >
+                                        {copy || "复制接入参数"}
+                                    </button>
+                                    <p>
+                                        同一环境的 Shell
+                                        用户都能使用已授权的手机。批准前请核对指纹。
+                                    </p>
+                                </details>
+                            )}
+                            {!data.clients.length && (
+                                <p>
+                                    暂无接入申请。
+                                    {data.limited
+                                        ? "本次只开放指定的测试环境。"
+                                        : "启动 Staff Device Client 后，在这里批准设备访问。"}
+                                </p>
+                            )}
+                            <div className="grid">
+                                {data.clients.map(c => (
+                                    <Client
+                                        key={c.id + c.devices.join() + ":" + c.fastboot.join()}
+                                        data={data}
+                                        client={c}
+                                        submit={load}
+                                    />
+                                ))}
+                            </div>
+                        </section>
+                    )}
+                    {page === "活动记录" && (
+                        <section>
+                            <h2>活动记录</h2>
+                            <p>本次服务运行期间最近的 100 条设备活动</p>
+                            {!data.activity.length ? (
+                                <p>暂无记录</p>
+                            ) : (
+                                <article>
+                                    {data.activity.map((a, i) => {
+                                        const d = data.devices.find(d => d.id === a.device);
+                                        return (
+                                            <div className="event" key={i}>
+                                                <time>
+                                                    {new Date(a.time).toLocaleTimeString("zh-CN", {
+                                                        hour12: false,
+                                                    })}
+                                                </time>
+                                                <strong>
+                                                    {d?.alias || d?.model || a.device.slice(0, 8)}
+                                                </strong>
+                                                <span>{a.message}</span>
+                                            </div>
+                                        );
+                                    })}
+                                </article>
+                            )}
+                        </section>
+                    )}
+                    {page === "设置" && (
+                        <Tools
+                            tools={data.tools}
+                            limited={!!data.limited}
+                            save={config => load({ op: "configure", config })}
+                        />
+                    )}
+                </div>
             )}
         </main>
     );

@@ -100,7 +100,17 @@ function controls(canvas: HTMLCanvasElement, ws: WebSocket, signal: AbortSignal)
     );
 }
 
-export default function Mirror({ id, control }: { id: string; control: boolean }) {
+export default function Mirror({
+    id,
+    control,
+    owner,
+}: {
+    id: string;
+    control: boolean;
+    owner?: string;
+}) {
+    const channel = useRef<WebSocket | null>(null);
+    const [generation, retry] = useState(0);
     const ref = useRef<HTMLCanvasElement>(null);
     const [status, setStatus] = useState("正在连接预览…");
 
@@ -117,6 +127,7 @@ export default function Mirror({ id, control }: { id: string; control: boolean }
             if (signal.aborted) return;
             session.abort();
             window.clearTimeout(timeout);
+            channel.current = null;
             ws?.close();
             decoder?.dispose();
             canvas.width = 0;
@@ -127,7 +138,7 @@ export default function Mirror({ id, control }: { id: string; control: boolean }
             const token = sessionStorage.getItem("staff.admin");
             if (!token) return stop("请通过本机管理链接登录");
             if (!window.isSecureContext || !window.VideoDecoder) {
-                return stop("请在支持 WebCodecs 的浏览器中使用本机管理链接");
+                return stop("请使用支持 WebCodecs 的浏览器和 HTTPS 或本机地址");
             }
             const { WebCodecsVideoDecoder } = await import("@yume-chan/scrcpy-decoder-webcodecs");
             if (signal.aborted) return;
@@ -137,6 +148,7 @@ export default function Mirror({ id, control }: { id: string; control: boolean }
             url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
             url.searchParams.set("id", id);
             url.searchParams.set("control", control ? "1" : "0");
+            if (control && owner) url.searchParams.set("owner", owner);
             const socket = new WebSocket(url, "admin." + token);
             ws = socket;
             socket.binaryType = "arraybuffer";
@@ -156,7 +168,10 @@ export default function Mirror({ id, control }: { id: string; control: boolean }
                         ready = true;
                         window.clearTimeout(timeout);
                         setStatus("");
-                        if (control) controls(canvas, socket, signal);
+                        if (control) {
+                            channel.current = socket;
+                            controls(canvas, socket, signal);
+                        }
                     },
                 },
             });
@@ -179,39 +194,68 @@ export default function Mirror({ id, control }: { id: string; control: boolean }
         setStatus("正在连接预览…");
         void start().catch(() => stop("无法初始化预览"));
         return () => stop();
-    }, [id, control]);
+    }, [id, control, owner, generation]);
+    function navigation(key: string) {
+        if (channel.current?.readyState === WebSocket.OPEN)
+            channel.current.send(JSON.stringify({ type: "key", key }));
+    }
 
     return (
-        <div style={{ position: "relative", width: "100%", height: "100%", background: "#101214" }}>
-            <canvas
-                ref={ref}
-                tabIndex={control ? 0 : undefined}
-                aria-label={control ? "设备控制（点击后可输入）" : "设备预览"}
-                style={{
-                    display: "block",
-                    width: "100%",
-                    height: "100%",
-                    objectFit: "contain",
-                    touchAction: control ? "none" : "auto",
-                }}
-            />
-            {status && (
-                <div
-                    role="status"
+        <>
+            <div className="viewport">
+                <canvas
+                    ref={ref}
+                    tabIndex={control ? 0 : undefined}
+                    aria-label={control ? "设备控制（点击后可输入）" : "设备预览"}
                     style={{
-                        position: "absolute",
-                        inset: 0,
-                        display: "grid",
-                        placeItems: "center",
-                        padding: 8,
-                        color: "#eee",
-                        textAlign: "center",
-                        fontSize: 13,
+                        display: "block",
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "contain",
+                        touchAction: control ? "none" : "auto",
                     }}
-                >
-                    {status}
+                />
+                {status && (
+                    <div
+                        role="status"
+                        style={{
+                            position: "absolute",
+                            inset: 0,
+                            display: "grid",
+                            placeItems: "center",
+                            padding: 8,
+                            color: "#eee",
+                            textAlign: "center",
+                            fontSize: 13,
+                        }}
+                    >
+                        <div>
+                            {status}
+                            {status !== "正在连接预览…" && (
+                                <div>
+                                    <button onClick={() => retry(generation + 1)}>重新连接</button>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                )}
+            </div>
+            {control && (
+                <div role="group" className="keyBar" aria-label="手机导航">
+                    <button disabled={!!status} onClick={() => navigation("Escape")}>
+                        返回
+                    </button>
+                    <button disabled={!!status} onClick={() => navigation("Home")}>
+                        主页
+                    </button>
+                    <button disabled={!!status} onClick={() => navigation("Recents")}>
+                        最近任务
+                    </button>
+                    <button disabled={!!status} onClick={() => navigation("Power")}>
+                        电源
+                    </button>
                 </div>
             )}
-        </div>
+        </>
     );
 }
