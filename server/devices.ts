@@ -9,7 +9,7 @@ import { Remotes } from "./remotes.js";
 import { heartbeat, probe, selfCheck } from "./checks.js";
 import { Fastboot } from "./fastboot.js";
 
-interface Entry extends DeviceView {
+interface Entry extends Omit<DeviceView, "occupants"> {
     transport?: number;
     bootId?: string;
     inspection?: AbortController;
@@ -86,7 +86,7 @@ export class Devices {
         }
         if (this.fastboot) void this.watchFastboot(this.fastboot);
     }
-    list(): DeviceView[] {
+    list(): Omit<DeviceView, "occupants">[] {
         return Array.from(
             this.entries.values(),
             ({
@@ -142,6 +142,24 @@ export class Devices {
         };
         this.entries.set(item.id, item);
         return item;
+    }
+    // Resolve a stored grant only to its original, pinned connection. A USB phone
+    // may not yet be enumerated when the service starts. TCP must still be registered.
+    restore(serial: string, hardware: string) {
+        if (
+            !validSerial(hardware) ||
+            typeof serial !== "string" ||
+            this.profiles.primary(hardware) !== hardware
+        )
+            throw Error("授权中的设备标识无效");
+        let entry = [...this.entries.values()].find(d => d.serial === serial);
+        if (!entry && serial === hardware) {
+            entry = this.register(serial, false);
+            entry.hardware = hardware;
+        }
+        if (!entry || entry.hardware !== hardware)
+            throw Error("授权与原设备身份不符，请检查远程登记和档案");
+        return entry.id;
     }
     addRemote(address: string) {
         this.register(this.remotes.add(address), true);

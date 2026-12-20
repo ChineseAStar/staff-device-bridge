@@ -34,16 +34,28 @@ export interface DeviceView {
     battery?: number;
     controlled?: boolean;
     occupant?: string;
+    occupants: string[];
+    exclusive?: string;
     alias?: string;
     note?: string;
 }
-export interface ClientView {
+export interface Grant {
+    devices: string[];
+    fastboot: string[];
+}
+export interface GroupView extends Grant {
+    name: string;
+    revision: string;
+}
+export interface ClientView extends Grant {
+    group?: string;
+    persistent: boolean;
+    approved: boolean;
+    saved?: boolean;
     id: string;
     name: string;
     address: string;
     online: boolean;
-    devices: string[];
-    fastboot: string[];
     extensions: Record<string, Extensions>;
 }
 export interface Activity {
@@ -92,6 +104,7 @@ export interface Dashboard {
     tools: ToolsView;
     devices: DeviceView[];
     clients: ClientView[];
+    groups: GroupView[];
     activity: Activity[];
     limited?: boolean;
 }
@@ -102,6 +115,17 @@ export type Action =
     | { op: "mobile"; listener: Listener | null }
     | { op: "invite"; device: string; control: boolean }
     | { op: "unpair"; id: string }
+    | {
+          op: "join";
+          client: string;
+          group: string;
+          revision: string | null;
+          devices?: string[];
+          fastboot?: string[];
+      }
+    | { op: "group"; group: string; revision: string; devices: string[]; fastboot: string[] }
+    | { op: "deleteGroup"; group: string; revision: string }
+    | { op: "exclusive"; device: string; client: string | null }
     | { op: "assign"; client: string; devices: string[]; fastboot?: string[] }
     | { op: "revoke"; client: string }
     | { op: "pause"; device: string; paused: boolean }

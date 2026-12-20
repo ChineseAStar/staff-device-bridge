@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { validGroup } from "../../../shared/client.js";
 import { execFile } from "node:child_process";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { sign } from "node:crypto";
 import { createServer, type Socket } from "node:net";
 import { connect, type TLSSocket } from "node:tls";
 import { parseArgs, promisify } from "node:util";
@@ -8,7 +9,7 @@ import { hostname } from "node:os";
 import { once } from "node:events";
 import pkg from "../package.json" with { type: "json" };
 import { adb, portNumber } from "../../../shared/adb.js";
-import { enableStop, rememberServer, requestStop } from "./local.js";
+import { clientIdentity, enableStop, rememberServer, requestStop } from "./local.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     fastbootPrefix,
@@ -30,6 +31,7 @@ function clientOptions() {
             server: { type: "string" },
             pin: { type: "string" },
             name: { type: "string" },
+            group: { type: "string" },
             "adb-port": { type: "string" },
             help: { type: "boolean", short: "h" },
             version: { type: "boolean", short: "v" },
@@ -41,7 +43,12 @@ function clientOptions() {
     }
     const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
     if (shutdown) {
-        if (values.server !== undefined || values.pin !== undefined || values.name !== undefined)
+        if (
+            values.server !== undefined ||
+            values.pin !== undefined ||
+            values.name !== undefined ||
+            values.group !== undefined
+        )
             throw Error("stop only accepts --adb-port");
         return { shutdown: true as const, adbPort };
     }
@@ -51,6 +58,10 @@ function clientOptions() {
     const name = values.name ?? hostname();
     if (!/^[-\w.]{1,64}$/.test(name))
         throw Error("Invalid --name (1-64 letters, digits, dots, hyphens or underscores)");
+    if (values.group !== undefined && !validGroup(values.group))
+        throw Error(
+            "Invalid --group (1-64 ASCII letters, digits, dots, hyphens or underscores; start with a letter or digit)",
+        );
     if (values.pin !== undefined && !/^[a-f\d]{64}$/i.test(values.pin))
         throw Error("Invalid --pin; use the SHA256 from staff-device-server --show-pin");
     return {
@@ -59,6 +70,7 @@ function clientOptions() {
         host: endpoint[1].toLowerCase(),
         port: portNumber(endpoint[2], 9528),
         name,
+        group: values.group,
         pin: values.pin?.toLowerCase(),
     };
 }
@@ -70,7 +82,8 @@ try {
     process.exit(1);
 }
 if (options.shutdown) process.exit(await requestStop(options.adbPort));
-const { host, port, adbPort, name } = options;
+const { host, port, adbPort, name, group } = options;
+const address = `${host}:${port}`;
 let serverPin = options.pin;
 const local = (...args: string[]) => adb(adbPort, ...args);
 const run = promisify(execFile);
@@ -81,9 +94,6 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
         env: { ...process.env, ANDROID_SERIAL: undefined, FASTBOOT_DEVICE: undefined },
     });
 }
-const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-const encoded = publicKey.export({ format: "der", type: "spki" });
-const key = encoded.toString("base64");
 const listeners = new Map<string, Endpoint>();
 let control: TLSSocket | undefined;
 let latest: Update | undefined;
@@ -101,7 +111,7 @@ function open(device: string | null, ready: (socket: TLSSocket) => void) {
         try {
             const received = fingerprint(socket.getPeerCertificate().raw);
             if (!serverPin) {
-                rememberServer(`${host}:${port}`, received);
+                rememberServer(address, received);
                 serverPin = received;
             }
             if (received !== serverPin)
@@ -113,8 +123,18 @@ function open(device: string | null, ready: (socket: TLSSocket) => void) {
             return;
         }
         socket.setTimeout(device ? 0 : 20000);
-        const signature = sign(null, proof(socket, name, device), privateKey).toString("base64");
-        writeMessage(socket, { v: protocolVersion, name, device, key, signature });
+        const signature = sign(null, proof(socket, name, device, group, true), privateKey).toString(
+            "base64",
+        );
+        writeMessage(socket, {
+            v: protocolVersion,
+            name,
+            group,
+            persistent: true,
+            device,
+            key,
+            signature,
+        });
         ready(socket);
     });
     socket.setTimeout(10000, () => socket.destroy());
@@ -342,6 +362,18 @@ await once(lock, "listening").catch(() => {
     console.error("Another client is using this ADB server");
     process.exit(1);
 });
+let identity;
+try {
+    identity = clientIdentity(address, adbPort, group);
+} catch {
+    console.error(
+        "Cannot load or save client identity. Check STAFF_DEVICE_HOME/client, key integrity and owner-only permissions.",
+    );
+    process.exit(1);
+}
+const { privateKey, publicKey } = identity;
+const encoded = publicKey.export({ format: "der", type: "spki" });
+const key = encoded.toString("base64");
 process.on("SIGTERM", () => void stop(0));
 process.on("SIGINT", () => void stop(0));
 await enableStop(adbPort, reply => void stop(0, reply)).catch(() => {
@@ -368,4 +400,5 @@ try {
 }
 console.error(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);
 console.error(`Client ${name} SHA256 ${fingerprint(encoded)}`);
+if (group !== undefined) console.error(`Requested permission group: ${group}`);
 dial();

@@ -198,19 +198,30 @@ jobs:
                       assert(client.output.includes('Access revoked') && !existsSync('endpoint'));
 
                       // A non-interactive client can enroll and stop, but never bypass approval.
-                      const unattended = start('client', 19537, '--server', `${host}:${tls}`);
+                      const groupArgs = ['--server', `${host}:${tls}`, '--group', 'ci'];
+                      const unattended = start('client', 19537, ...groupArgs);
                       const exit = once(unattended, 'close');
                       const request = await wait('pending without --pin', async () => {
                           const [candidate] = (await api()).clients;
                           return candidate?.online && unattended.output.includes('Waiting for approval') && candidate;
                       });
                       assert(!request.devices.length && !existsSync('endpoint'));
-                      await api({ ...lease, client: request.id, op: 'assign' });
+                      assert(request.persistent && !request.approved && request.group === 'ci');
+                      const created = await api({ ...lease, client: request.id, op: 'join', group: 'ci', revision: null });
+                      assert.equal(created.groups.length, 1);
                       await wait('approved without --pin', endpoint);
                       const stop = start('client', 19537, 'stop');
                       assert.equal((await once(stop, 'close'))[0], 0);
                       assert.equal((await exit)[0], 0);
-                      await wait('release on stop', async () => !(await api()).clients.length && !existsSync('endpoint'));
+                      await wait('saved on stop', async () => (await api()).clients[0]?.saved && !existsSync('endpoint'));
+                      const returning = start('client', 19537, ...groupArgs, '--name', 'renamed');
+                      const finished = once(returning, 'close');
+                      await wait('restore approval after restart', endpoint);
+                      const [member] = (await api()).clients;
+                      assert(member.id === request.id && member.online && member.approved && member.group === 'ci');
+                      const cleared = await api({ op: 'revoke', client: member.id });
+                      assert(!cleared.clients.length && cleared.groups.length === 1);
+                      assert.equal((await finished)[0], 0);
                   });
                   JS
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

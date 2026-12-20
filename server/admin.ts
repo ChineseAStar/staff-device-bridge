@@ -58,16 +58,21 @@ export function admin(
     });
     // A mobile controller must also acknowledge the current assignment, without
     // learning the client's identity, address, or any other devices.
-    function occupant(id: string, paired: boolean) {
-        const owner = sessions.physicalOwner(id)?.id;
-        return owner && paired ? fingerprint(Buffer.from(`${secret}:${owner}`)) : owner;
+    function occupant(id: string, paired: boolean, grants = sessions.allocations()) {
+        const serial = devices.entries.get(id)?.hardware;
+        const owners = serial && grants.get(serial);
+        if (!owners) return;
+        return fingerprint(Buffer.from(`${paired ? secret : ""}:${JSON.stringify(owners)}`));
     }
     function refresh() {
+        const grants = sessions.allocations();
         for (const d of devices.entries.values()) {
+            const owners = d.hardware ? grants.get(d.hardware) : undefined;
             const status = [
                 labels[d.state],
                 d.readiness && readinessLabels[d.readiness],
-                sessions.physicalOwner(d.id)?.name,
+                owners && `授权 ${owners.occupants.length} 个客户端`,
+                owners?.exclusive && `独占 ${owners.exclusive.slice(0, 8)}`,
                 d.paused ? "已暂停" : "",
             ]
                 .filter(Boolean)
@@ -119,7 +124,7 @@ export function admin(
                     data.device,
                     data.serial,
                     data.modes,
-                    id => !!sessions.owner(id) || sessions.controlled(id),
+                    id => !!sessions.assigned(id) || sessions.controlled(id),
                 );
                 log(data.device, data.modes ? "已确认多模式身份" : "已解除多模式关联");
                 return;
@@ -142,6 +147,23 @@ export function admin(
                 sessions.sync();
                 return;
             }
+            case "exclusive":
+                sessions.setExclusive(data.device, data.client);
+                log(
+                    data.device,
+                    data.client ? `临时独占 ${data.client.slice(0, 8)}` : "已解除独占",
+                );
+                return;
+            case "join":
+            case "group":
+            case "deleteGroup":
+                sessions.changeGroup(data);
+                log(
+                    "",
+                    { join: "批准入组", group: "更新权限组", deleteGroup: "删除权限组" }[data.op] +
+                        `：${data.group}`,
+                );
+                return;
             case "assign":
                 if (!Array.isArray(data.devices) || data.devices.some(d => typeof d !== "string"))
                     break;
@@ -158,7 +180,7 @@ export function admin(
                 if (typeof data.address === "string") return devices.addRemote(data.address);
                 break;
             case "forget": {
-                if (sessions.owner(data.device)) throw Error("请先撤销授权");
+                if (sessions.assigned(data.device)) throw Error("请先撤销授权");
                 if (!devices.entries.get(data.device)?.remote) break;
                 for (const pair of mobile.view?.pairs ?? [])
                     if (pair.device === data.device) mobile.revoke(pair.id);
@@ -253,6 +275,7 @@ export function admin(
                         return fail(400, "重新检测失败，请检查工具配置");
                     }
                 } else if (path !== "/api/state" || req.method !== "GET") return fail(404);
+                const grants = sessions.allocations();
                 const state: Dashboard = {
                     pin,
                     endpoint,
@@ -264,11 +287,18 @@ export function admin(
                     mirror: Boolean(tools.scrcpy),
                     tools: tools.view,
                     activity,
-                    devices: devices.list().map(d => ({
-                        ...d,
-                        controlled: sessions.controlled(d.id),
-                        occupant: occupant(d.id, false),
-                    })),
+                    devices: devices.list().map(d => {
+                        const serial = devices.entries.get(d.id)?.hardware;
+                        const row = serial ? grants.get(serial) : undefined;
+                        return {
+                            ...d,
+                            controlled: sessions.controlled(d.id),
+                            occupant: occupant(d.id, false, grants),
+                            occupants: row?.occupants ?? [],
+                            exclusive: row?.exclusive,
+                        };
+                    }),
+                    groups: sessions.groups(),
                     clients: sessions.list(),
                 };
                 return res

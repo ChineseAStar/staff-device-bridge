@@ -1,92 +1,14 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { Action, ClientView, Dashboard, DeviceView } from "../../shared/admin";
+import type { Action, Dashboard, DeviceView } from "../../shared/admin";
 import { clientCommand } from "../../shared/client";
+import Clients from "./Clients";
 import Device from "./Device";
 import { BatchKeepAlive } from "./KeepAlive";
 import Tools from "./Tools";
 import Network from "./Network";
 import Mobile from "./Mobile";
-type Submit = (action: Action) => Promise<boolean>;
-function Client({ client, data, submit }: { client: ClientView; data: Dashboard; submit: Submit }) {
-    const [selected, set] = useState(client.devices);
-    const [fastboot, setFastboot] = useState(client.fastboot);
-    const approved = client.devices.length > 0;
-    return (
-        <article className="client">
-            <div className="row">
-                <strong>{client.name}</strong>
-                <span className="tag">
-                    {!client.online ? "断线保留" : approved ? "已授权" : "申请接入"}
-                </span>
-            </div>
-            <small>来自 {client.address} · 核对客户端 SHA256</small>
-            <code>{client.id}</code>
-            {data.devices.map(d => {
-                const used = !!d.occupant && d.occupant !== client.id;
-                const checked = selected.includes(d.id);
-                const available = d.state === "device" || d.state === "fastboot";
-                return (
-                    <div key={d.id}>
-                        <label>
-                            <input
-                                type="checkbox"
-                                checked={checked}
-                                disabled={used || (!client.devices.includes(d.id) && !available)}
-                                onChange={e => {
-                                    set(
-                                        e.target.checked
-                                            ? [...selected, d.id]
-                                            : selected.filter(i => i !== d.id),
-                                    );
-                                    if (!e.target.checked)
-                                        setFastboot(fastboot.filter(i => i !== d.id));
-                                }}
-                            />
-                            {d.alias || d.model} {d.serial}
-                            {used ? " · 已占用" : ""}
-                        </label>
-                        {data.fastbootEnabled && checked && !d.remote && (
-                            <label>
-                                <input
-                                    type="checkbox"
-                                    checked={fastboot.includes(d.id)}
-                                    onChange={e =>
-                                        setFastboot(
-                                            e.target.checked
-                                                ? [...fastboot, d.id]
-                                                : fastboot.filter(i => i !== d.id),
-                                        )
-                                    }
-                                />
-                                另允许 Fastboot 查询和重启
-                            </label>
-                        )}
-                    </div>
-                );
-            })}
-            <div className="actions">
-                <button
-                    className="primary"
-                    disabled={!client.online || !selected.length}
-                    onClick={() =>
-                        submit({ op: "assign", client: client.id, devices: selected, fastboot })
-                    }
-                >
-                    {approved ? "更新分配" : "允许接入"}
-                </button>
-                <button
-                    onClick={() => {
-                        if (!approved || confirm("立即断开此客户端的所有设备？"))
-                            void submit({ op: "revoke", client: client.id });
-                    }}
-                >
-                    {approved ? "撤权" : "拒绝"}
-                </button>
-            </div>
-        </article>
-    );
-}
+
 const pages = ["设备管理", "客户端", "活动记录", "设置"] as const;
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
 type Filter = (typeof filters)[number];
@@ -125,6 +47,7 @@ function Admin() {
     const [localPackage, local] = useState(false);
     const [includePin, pin] = useState(false);
     const [target, choose] = useState("");
+    const [group, setGroup] = useState("");
     const [adding, add] = useState(false);
     const [data, set] = useState<Dashboard>();
     const [fault, error] = useState("");
@@ -183,7 +106,7 @@ function Admin() {
             clearTimeout(timer);
         };
     }, []);
-    const pending = data?.clients.filter(c => !c.devices.length && c.online).length;
+    const pending = data?.clients.filter(c => !c.approved && c.online).length;
     const list =
         data?.devices.filter(
             d =>
@@ -213,7 +136,12 @@ function Admin() {
         ? target
         : (hosts.find(h => h !== "127.0.0.1") ?? "127.0.0.1");
     const endpoint = wildcard ? data?.endpoint.replace("0.0.0.0", host) : data?.endpoint;
-    const args = clientCommand(endpoint ?? "", localPackage, includePin ? data?.pin : undefined);
+    const args = clientCommand(
+        endpoint ?? "",
+        localPackage,
+        includePin ? data?.pin : undefined,
+        group,
+    );
     return (
         <main>
             <header className="row">
@@ -380,8 +308,31 @@ function Admin() {
                                         />
                                         使用当前目录下已验证的本地安装包
                                     </label>
-                                    <code>{args}</code>
+                                    <label>
+                                        申请权限组（可选，--group）
+                                        <input
+                                            value={group}
+                                            placeholder="留空为独立客户端"
+                                            spellCheck={false}
+                                            autoCapitalize="none"
+                                            aria-invalid={!args}
+                                            onChange={e => {
+                                                setGroup(e.target.value);
+                                                setCopy("");
+                                            }}
+                                        />
+                                    </label>
+                                    <small>--name 仅用于显示。每个新身份都需单独审批。</small>
+                                    {args ? (
+                                        <code>{args}</code>
+                                    ) : (
+                                        <p role="alert">
+                                            组名须为 1–64 位英文字母、数字或
+                                            ._-，首位须为字母或数字。
+                                        </p>
+                                    )}
                                     <button
+                                        disabled={!args}
                                         onClick={async () => {
                                             try {
                                                 await navigator.clipboard.writeText(args);
@@ -399,24 +350,7 @@ function Admin() {
                                     </p>
                                 </details>
                             )}
-                            {!data.clients.length && (
-                                <p>
-                                    暂无接入申请。
-                                    {data.limited
-                                        ? "本次只开放指定的测试环境。"
-                                        : "启动 Staff Device Bridge Client 后，在这里批准设备访问。"}
-                                </p>
-                            )}
-                            <div className="grid">
-                                {data.clients.map(c => (
-                                    <Client
-                                        key={c.id + c.devices.join() + ":" + c.fastboot.join()}
-                                        data={data}
-                                        client={c}
-                                        submit={load}
-                                    />
-                                ))}
-                            </div>
+                            <Clients data={data} submit={load} />
                         </section>
                     )}
                     {page === "活动记录" && (

@@ -56,12 +56,15 @@ function Profile({ d, submit }: { d: DeviceView; submit: Submit }) {
         </form>
     );
 }
-function Permissions({ d, owner, data, submit }: Props & { owner?: ClientView }) {
-    const [id, choose] = useState(owner?.id ?? "");
-    const [boot, allow] = useState(!!owner?.fastboot.includes(d.id));
-    const client = owner ?? data.clients.find(c => c.id === id);
+function instance(client: ClientView) {
+    const group = client.group ? ` · 组 ${client.group}` : "";
+    return `${client.name} · ${client.id.slice(0, 8)}${group}`;
+}
+function Independent({ d, data, submit, client }: Props & { client: ClientView }) {
+    const assigned = client.devices.includes(d.id);
+    const [boot, allow] = useState(client.fastboot.includes(d.id));
+    const canBoot = !d.remote && data.fastbootEnabled;
     async function assign(remove: boolean) {
-        if (!client) return;
         const devices = client.devices.filter(key => key !== d.id);
         const fastboot = client.fastboot.filter(key => key !== d.id);
         if (remove) {
@@ -81,50 +84,140 @@ function Permissions({ d, owner, data, submit }: Props & { owner?: ClientView })
         await submit({ op: "assign", client: client.id, devices, fastboot });
     }
     return (
+        <>
+            <div>ADB · 已含设备操作权限</div>
+            {(canBoot || boot) && (
+                <label>
+                    <input type="checkbox" checked={boot} onChange={e => allow(e.target.checked)} />
+                    另允许 Fastboot 查询和重启
+                </label>
+            )}
+            <div className="actions">
+                <button disabled={!client.online} onClick={() => assign(false)}>
+                    {assigned ? "更新权限" : "授权此设备"}
+                </button>
+                {assigned && <button onClick={() => assign(true)}>撤销权限</button>}
+            </div>
+        </>
+    );
+}
+function Permissions({ d, data, submit, occupants }: Props & { occupants: ClientView[] }) {
+    const owner = occupants.find(c => c.devices.includes(d.id));
+    const [id, choose] = useState(owner?.id ?? "");
+    const locked = !!data.limited && !!owner;
+    const client = locked ? owner : data.clients.find(c => c.id === id);
+    const assigned = client && occupants.includes(client);
+    const here = client?.devices.includes(d.id);
+    function exclusive(target: ClientView) {
+        if (
+            confirm(
+                `让 ${instance(target)} 临时独占这台手机？所有入口的其他实例将暂停访问，不会撤销授权。`,
+            )
+        )
+            void submit({ op: "exclusive", device: d.id, client: target.id });
+    }
+    function revokeMember(target: ClientView) {
+        if (
+            confirm(
+                `撤销 ${instance(target)} 的全部设备权限？仅移除此成员，不影响组权限和其他成员。`,
+            )
+        )
+            void submit({ op: "revoke", client: target.id });
+    }
+    return (
         <section className="access">
             <strong>访问权限</strong>
+            {!data.limited && (
+                <>
+                    <small>设备默认共享。分组申请和组权限修改请前往「客户端」页。</small>
+                    {data.groups
+                        .filter(g => g.devices.includes(d.id))
+                        .map(g => (
+                            <small key={g.name}>
+                                已分配组 · {g.name}
+                                {g.fastboot.includes(d.id) && " · Fastboot"}
+                            </small>
+                        ))}
+                    {occupants.map(c => (
+                        <div className="event" key={c.id}>
+                            <small>
+                                {instance(c)} · {c.online ? "在线" : "离线"}
+                                {c.saved && " · 已保存"}
+                                {!c.devices.includes(d.id) && " · 其他入口"}
+                                {c.fastboot.includes(d.id) && " · Fastboot"}
+                                {d.exclusive === c.id && " · 独占中"}
+                                {d.exclusive && d.exclusive !== c.id && " · 独占期间暂停"}
+                            </small>
+                            {d.exclusive === c.id ? (
+                                <button
+                                    onClick={() =>
+                                        submit({ op: "exclusive", device: d.id, client: null })
+                                    }
+                                >
+                                    解除独占
+                                </button>
+                            ) : (
+                                c.online &&
+                                c.approved && <button onClick={() => exclusive(c)}>临时独占</button>
+                            )}
+                        </div>
+                    ))}
+                </>
+            )}
             {!data.clients.length ? (
                 <p>暂无客户端申请。启动 Client 后可在这里分配设备。</p>
             ) : (
+                <label>
+                    客户端
+                    <select
+                        value={client?.id ?? ""}
+                        disabled={locked}
+                        onChange={e => choose(e.target.value)}
+                    >
+                        <option value="">选择客户端</option>
+                        {data.clients.map(c => (
+                            <option
+                                key={c.id}
+                                value={c.id}
+                                disabled={!c.online && !occupants.includes(c)}
+                            >
+                                {data.limited ? c.name : instance(c)}
+                                {occupants.includes(c) && " · 已分配"}
+                                {!c.online && " · 已断开"}
+                            </option>
+                        ))}
+                    </select>
+                </label>
+            )}
+            {client && (
                 <>
-                    <label>
-                        客户端
-                        <select
-                            value={client?.id ?? ""}
-                            disabled={!!owner}
-                            onChange={e => choose(e.target.value)}
-                        >
-                            {!owner && <option value="">选择客户端</option>}
-                            {data.clients.map(c => (
-                                <option key={c.id} value={c.id} disabled={!c.online}>
-                                    {c.name}
-                                    {c.online ? "" : " · 已断开"}
-                                </option>
-                            ))}
-                        </select>
-                    </label>
-                    {client && (
-                        <>
-                            <small>{client.address} · 请核对 SHA256</small>
-                            <code>{client.id}</code>
-                            <div>ADB · 已含设备操作权限</div>
-                            {!d.remote && data.fastbootEnabled && (
-                                <label>
-                                    <input
-                                        type="checkbox"
-                                        checked={boot}
-                                        onChange={e => allow(e.target.checked)}
-                                    />
-                                    另允许 Fastboot 查询和重启
-                                </label>
-                            )}
-                            <div className="actions">
-                                <button disabled={!client.online} onClick={() => assign(false)}>
-                                    {owner ? "更新权限" : "授权此设备"}
-                                </button>
-                                {owner && <button onClick={() => assign(true)}>撤销权限</button>}
-                            </div>
-                        </>
+                    <small>{client.address} · 请核对 SHA256</small>
+                    <code>{client.id}</code>
+                    {client.group ? (
+                        !data.limited &&
+                        assigned &&
+                        client.approved && (
+                            <button onClick={() => revokeMember(client)}>撤销此成员权限</button>
+                        )
+                    ) : assigned && !here ? (
+                        <p>同一手机已通过其他入口分配，请在原入口管理授权。</p>
+                    ) : (
+                        <Independent
+                            key={`${client.id}:${here}:${client.fastboot.includes(d.id)}`}
+                            d={d}
+                            data={data}
+                            submit={submit}
+                            client={client}
+                        />
+                    )}
+                    {!data.limited && here && client.online && client.approved && (
+                        <Extensions
+                            key={`${client.id}:${client.fastboot.includes(d.id)}:${JSON.stringify(client.extensions?.[d.id])}`}
+                            d={d}
+                            owner={client}
+                            usbAvailable={data.usbAvailable && data.fastbootEnabled}
+                            submit={submit}
+                        />
                     )}
                 </>
             )}
@@ -133,28 +226,33 @@ function Permissions({ d, owner, data, submit }: Props & { owner?: ClientView })
 }
 type Selection = { ids: Set<string>; select: (ids: Set<string>) => void };
 export default function Device({ d, data, submit, batch }: Props & { batch?: Selection }) {
-    const owner = data.clients.find(c => c.devices.includes(d.id));
-    const occupant = owner ?? data.clients.find(c => c.id === d.occupant);
-    const props = { d, data, submit, owner, usbAvailable: data.usbAvailable };
-    const [view, setView] = useState<"view" | "control">();
+    // The same phone may be assigned through a different USB or remote entry.
+    const occupants = data.clients.filter(
+        c => d.occupants?.includes(c.id) ?? c.devices.includes(d.id),
+    );
+    const assigned = !!d.occupant || occupants.length > 0;
+    const exclusive = occupants.find(c => c.id === d.exclusive);
+    const [view, setView] = useState<{ mode: "view" | "control"; owner?: string }>();
     const [expanded, expand] = useState(false);
     const [editing, edit] = useState(false);
     const active = d.state === "device";
     const canMirror = data.mirror && active;
-    const control = view === "control";
+    const control = view?.mode === "control";
     const busy = d.controlled && !control;
-    const access = d.paused ? "已暂停远程访问" : occupant ? `已分配 · ${occupant.name}` : "未分配";
-    function open(mode?: typeof view) {
+    let access = assigned ? "已分配" : "未分配";
+    if (occupants.length === 1) access += ` · ${occupants[0].name}`;
+    if (occupants.length > 1) access = `共享 · ${occupants.length} 个实例`;
+    function open(mode?: "view" | "control") {
         if (
             mode === "control" &&
-            occupant &&
-            !d.paused &&
+            assigned &&
             !confirm(
-                `控制时将断开 ${occupant.name} 的设备通道，不会停止手机内部的测试。结束控制后允许重新接入。`,
+                `控制时将暂停这台手机所有入口上已分配实例的远程访问${occupants.length ? `（${occupants.map(instance).join("、")}）` : ""}。不会停止手机内的测试。结束控制后恢复原访问策略，手动暂停仍然有效。`,
             )
         )
             return;
-        setView(mode);
+        // Polling must not acknowledge a changed assignment on the controller's behalf.
+        setView(mode && { mode, owner: mode === "control" ? d.occupant : undefined });
         if (!mode) expand(false);
     }
     // Losing the transport must still close the mirror without discarding remote edits.
@@ -190,16 +288,18 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                     {d.android && <span>Android {d.android}</span>}
                     {d.battery !== undefined && <span>电量 {d.battery}%</span>}
                     <span>{access}</span>
+                    {exclusive && <span>临时独占 · {exclusive.name}</span>}
+                    {d.paused && <span>已暂停远程访问</span>}
                     {d.readiness && <span>{readinessLabels[d.readiness]}</span>}
                     {d.bootSerial && d.serial !== d.bootSerial && (
                         <span>当前序列号：{d.bootSerial}</span>
                     )}
-                    {owner?.fastboot.includes(d.id) && <span>已授权 Fastboot</span>}
+                    {occupants.some(c => c.fastboot.includes(d.id)) && <span>已授权 Fastboot</span>}
                 </div>
             )}
             {!expanded && d.note && <p>{d.note}</p>}
             <div className="actions">
-                {canMirror && view !== "view" && (
+                {canMirror && view?.mode !== "view" && (
                     <button onClick={() => open("view")}>
                         {control ? "切回只读" : "只读投屏"}
                     </button>
@@ -230,12 +330,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                             ? "控制模式 · 点击、滑动或长按画面"
                             : "只读模式 · 不会发送触摸操作"}
                     </div>
-                    <Mirror
-                        key={view}
-                        id={d.id}
-                        control={control}
-                        owner={control ? occupant?.id : undefined}
-                    />
+                    <Mirror key={view.mode} id={d.id} control={control} owner={view.owner} />
                 </div>
             )}
             {editing && !expanded && (
@@ -245,23 +340,20 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                         <>
                             {d.remote && <KeepAlive d={d} submit={submit} />}
                             <Compatibility d={d} submit={submit} />
-                            {!d.remote && <Identity key={JSON.stringify(d.modes)} {...props} />}
-                            <Extensions
-                                key={`${owner?.id}:${owner?.fastboot.includes(d.id)}:${JSON.stringify(owner?.extensions?.[d.id])}`}
-                                {...props}
-                            />
+                            {!d.remote && (
+                                <Identity
+                                    key={JSON.stringify(d.modes)}
+                                    d={d}
+                                    submit={submit}
+                                    assigned={assigned}
+                                />
+                            )}
                         </>
                     )}
-                    {occupant && !owner ? (
+                    {data.limited && assigned && !occupants.some(c => c.devices.includes(d.id)) ? (
                         <p>同一手机已通过其他入口分配，请在原入口管理授权。</p>
                     ) : (
-                        <Permissions
-                            key={(owner?.id ?? "") + owner?.fastboot.includes(d.id)}
-                            d={d}
-                            data={data}
-                            owner={owner}
-                            submit={submit}
-                        />
+                        <Permissions d={d} data={data} occupants={occupants} submit={submit} />
                     )}
                     <div className="actions">
                         <button
@@ -278,7 +370,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                         >
                             {d.paused ? "恢复远程访问" : "暂停远程访问"}
                         </button>
-                        {d.remote && !owner && (
+                        {d.remote && !assigned && (
                             <button onClick={() => submit({ op: "forget", device: d.id })}>
                                 移除登记
                             </button>

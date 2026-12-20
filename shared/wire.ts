@@ -6,6 +6,8 @@ export type Hello = {
     v: typeof protocolVersion;
     key: string;
     name: string;
+    group?: string;
+    persistent?: true;
     device: string | null;
     signature: string;
 };
@@ -22,8 +24,20 @@ export const fastbootPrefix = "fastboot:";
 // Early v1 servers omit v from control updates.
 export type Update = { v?: number; state: "pending" | "approved" | "revoked"; devices: Attached[] };
 export const fingerprint = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-export function proof(socket: TLSSocket, name: string, device: string | null) {
-    const context = Buffer.from(JSON.stringify([name, device]));
+export function proof(
+    socket: TLSSocket,
+    name: string,
+    device: string | null,
+    group?: string,
+    persistent = false,
+) {
+    // Only legacy sessions use the original context. Even an ungrouped persistent
+    // client must fail verification on a server that only understands sessions.
+    const fields =
+        !persistent && group === undefined
+            ? [name, device]
+            : [name, device, group ?? null, persistent];
+    const context = Buffer.from(JSON.stringify(fields));
     return socket.exportKeyingMaterial(32, `EXPORTER-staff-device-v${protocolVersion}`, context);
 }
 export function writeMessage(socket: TLSSocket, message: Hello | Update) {

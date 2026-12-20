@@ -229,7 +229,7 @@ async function readVersions({ adb, fastboot }: ToolsView["resolved"]) {
     ]);
 }
 
-export async function loadSettings(home: string, apply: (resolved: ToolsView["resolved"]) => void) {
+export async function loadSettings(home: string, apply: (view: ToolsView) => void) {
     const path = join(home, "settings.json");
     console.log(`本机设置: ${path}`);
     try {
@@ -284,7 +284,7 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
     let current = await resolveTools();
     const { resolved } = current.view;
     await readVersions(resolved);
-    apply(resolved);
+    apply(current.view);
     console.log(
         `ADB: ${resolved.adb.path || "未找到，请安装 Platform Tools 或在本机设置中指定 adb 路径"}`,
     );
@@ -307,7 +307,7 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
             // Only run committed paths. Revoke disabled tools before waiting for version probes.
             if (next) {
                 current = found;
-                apply(found.view.resolved);
+                apply(found.view);
             }
             await readVersions(found.view.resolved);
             return found.view;

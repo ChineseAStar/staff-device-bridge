@@ -45,12 +45,13 @@ const devices: Devices = new Devices(
     },
     home,
 );
-const sessions = new Sessions(devices);
-const tools = await loadSettings(home, ({ adb, fastboot }) => {
+const sessions = new Sessions(devices, home);
+const tools = await loadSettings(home, ({ config, resolved: { adb, fastboot } }) => {
     if (adb.path) process.env.ADB_PATH = adb.path;
     else delete process.env.ADB_PATH;
-    if (devices.fastboot && !fastboot.path) sessions.disableFastboot();
     devices.configure(Boolean(adb.path), fastboot.path);
+    // A missing executable blocks use but isn't a request to erase saved grants.
+    if (!fastboot.path) sessions.suspendFastboot(config.fastboot === false && !fastboot.locked);
 });
 const { host, port } = tools.network;
 if (port === web || port === adbPort) {

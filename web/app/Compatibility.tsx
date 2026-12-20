@@ -3,11 +3,9 @@ import type { Action, ClientView, DeviceView } from "../../shared/admin";
 
 type Props = {
     d: DeviceView;
-    owner?: ClientView;
-    usbAvailable: boolean;
     submit: (action: Action) => Promise<boolean>;
 };
-export function Compatibility({ d, submit }: Pick<Props, "d" | "submit">) {
+export function Compatibility({ d, submit }: Props) {
     const [busy, setBusy] = useState(false);
     return (
         <section className="access">
@@ -47,10 +45,10 @@ export function Compatibility({ d, submit }: Pick<Props, "d" | "submit">) {
         </section>
     );
 }
-export function Identity({ d, submit, owner }: Props) {
+export function Identity({ d, submit, assigned }: Props & { assigned: boolean }) {
     const [bootloader, setBoot] = useState(d.modes?.bootloader ?? "");
     const [fastbootd, setUserspace] = useState(d.modes?.fastbootd ?? "");
-    const blocked = !!owner || d.controlled || d.state !== "device";
+    const blocked = assigned || d.controlled || d.state !== "device";
     function bind(remove: boolean) {
         const modes = remove
             ? null
@@ -110,11 +108,15 @@ function lines(text: string) {
         .map(line => line.trim())
         .filter(Boolean);
 }
-export function Extensions({ d, owner, usbAvailable, submit }: Props) {
-    const assigned = owner?.extensions?.[d.id];
+export function Extensions({
+    d,
+    owner,
+    usbAvailable,
+    submit,
+}: Props & { owner: ClientView; usbAvailable: boolean }) {
+    const assigned = owner.extensions?.[d.id];
     const [adb, setAdb] = useState(assigned?.adb.join("\n") ?? "");
     const [boot, setBoot] = useState(assigned?.fastboot.join("\n") ?? "");
-    if (!owner?.online) return null;
     const enabled = owner.fastboot.includes(d.id) && usbAvailable;
     function grant(clear: boolean) {
         const rules = clear
@@ -123,17 +125,18 @@ export function Extensions({ d, owner, usbAvailable, submit }: Props) {
         if (
             !clear &&
             !confirm(
-                `仅允许 ${owner!.name} 在此设备上使用所列请求？厂商请求可能改变设备状态。变更会断开对应通道。`,
+                `仅允许 ${owner.name}（${owner.id.slice(0, 8)}） 在此设备上使用所列请求？厂商请求可能改变设备状态。变更会断开对应通道。`,
             )
         )
             return;
-        void submit({ op: "extensions", device: d.id, client: owner!.id, rules });
+        void submit({ op: "extensions", device: d.id, client: owner.id, rules });
     }
     return (
         <details className="access">
             <summary>厂商扩展 · {assigned ? "已单独授权" : "默认关闭"}</summary>
             <p>
-                授权给 {owner.name}。每行是一条已核实的完整协议请求，不是 Shell
+                仅授权给 {owner.name}（{owner.id.slice(0, 8)}
+                ），不与其他实例共享。每行是一条已核实的完整协议请求，不是 Shell
                 命令，不支持通配符。普通 adb shell 无需登记。
             </p>
             <label>

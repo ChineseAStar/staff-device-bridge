@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +8,27 @@ import { fingerprint } from "../../../shared/wire.js";
 import { lockPath } from "./status.js";
 
 const home = resolve(process.env.STAFF_DEVICE_HOME || join(homedir(), ".staff-device"), "client");
+
+// Display names can change. No group is a separate scope, not a default group name.
+export function clientIdentity(address: string, adbPort: number, group?: string) {
+    const scope = fingerprint(Buffer.from(JSON.stringify([address, adbPort, group ?? null])));
+    const file = join(home, `${scope}.key`);
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    if (!lstatSync(file, { throwIfNoEntry: false })) {
+        const { privateKey } = generateKeyPairSync("ed25519");
+        writeFileSync(file, privateKey.export({ format: "der", type: "pkcs8" }), {
+            mode: 0o600,
+            flag: "wx",
+            flush: true,
+        });
+    }
+    const info = lstatSync(file);
+    if (!info.isFile() || (process.platform !== "win32" && (info.mode & 0o077) !== 0))
+        throw Error("Expected a private client key file");
+    const privateKey = createPrivateKey({ key: readFileSync(file), format: "der", type: "pkcs8" });
+    if (privateKey.asymmetricKeyType !== "ed25519") throw Error("Expected an Ed25519 key");
+    return { privateKey, publicKey: createPublicKey(privateKey) };
+}
 
 // Trust on first use is scoped to HOST:PORT, never to a name supplied by the peer.
 // Install the first pin exclusively, even when two ADB ports connect at the same time.
