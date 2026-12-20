@@ -7,6 +7,7 @@ import {
     type DeviceView,
 } from "../../shared/admin";
 import Mirror from "./Mirror";
+import { KeepAlive } from "./KeepAlive";
 import { readinessLabels } from "../../shared/checks";
 import { Compatibility, Identity, Extensions } from "./Compatibility";
 
@@ -130,7 +131,8 @@ function Permissions({ d, owner, data, submit }: Props & { owner?: ClientView })
         </section>
     );
 }
-export default function Device({ d, data, submit }: Props) {
+type Selection = { ids: Set<string>; select: (ids: Set<string>) => void };
+export default function Device({ d, data, submit, batch }: Props & { batch?: Selection }) {
     const owner = data.clients.find(c => c.devices.includes(d.id));
     const occupant = owner ?? data.clients.find(c => c.id === d.occupant);
     const props = { d, data, submit, owner, usbAvailable: data.usbAvailable };
@@ -155,6 +157,8 @@ export default function Device({ d, data, submit }: Props) {
         setView(mode);
         if (!mode) expand(false);
     }
+    // Losing the transport must still close the mirror without discarding remote edits.
+    if (view && !canMirror) open();
     return (
         <article className={"phone" + (expanded ? " expanded" : "")}>
             <div className="row">
@@ -165,6 +169,22 @@ export default function Device({ d, data, submit }: Props) {
                 {d.alias && d.model ? d.model + " · " : ""}
                 {d.remote ? "远程 ADB" : "USB"} · {d.serial} · {d.id.slice(0, 8)}
             </small>
+            {batch && d.remote && !data.limited && !expanded && (
+                <label>
+                    <input
+                        type="checkbox"
+                        aria-label={`选择远程设备 ${d.serial}`}
+                        checked={batch.ids.has(d.id)}
+                        onChange={e => {
+                            const ids = new Set(batch.ids);
+                            if (e.target.checked) ids.add(d.id);
+                            else ids.delete(d.id);
+                            batch.select(ids);
+                        }}
+                    />
+                    加入批量保活设置
+                </label>
+            )}
             {!expanded && (
                 <div className="meta">
                     {d.android && <span>Android {d.android}</span>}
@@ -223,6 +243,7 @@ export default function Device({ d, data, submit }: Props) {
                     <Profile d={d} submit={submit} />
                     {!data.limited && (
                         <>
+                            {d.remote && <KeepAlive d={d} submit={submit} />}
                             <Compatibility d={d} submit={submit} />
                             {!d.remote && <Identity key={JSON.stringify(d.modes)} {...props} />}
                             <Extensions

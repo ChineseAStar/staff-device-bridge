@@ -207,6 +207,10 @@ export class Sessions {
         const lease = this.leases.get(id);
         if (!lease) return;
         this.leases.delete(id);
+        for (const key of lease.devices) {
+            const entry = this.devices.entries.get(key);
+            if (entry?.connection) this.devices.setAssigned(entry, false);
+        }
         for (const stream of lease.streams.values()) stream.close();
         if (lease.online) {
             writeMessage(lease.control, { v: protocolVersion, state: "revoked", devices: [] });
@@ -220,7 +224,11 @@ export class Sessions {
         return d.state === "device" ? d.readiness : d.state;
     }
     sync() {
+        const assigned = new Set(
+            Array.from(this.leases.values()).flatMap(l => (l.online ? l.devices : [])),
+        );
         for (const d of this.devices.entries.values()) {
+            if (d.connection) this.devices.setAssigned(d, assigned.has(d.id));
             d.paused = !!d.hardware && this.paused.has(d.hardware);
         }
         for (const lease of this.leases.values()) {
@@ -310,6 +318,7 @@ export class Sessions {
                             entry.features,
                             () => prior.fastboot.includes(key),
                             rules?.adb,
+                            this.devices.contact(key),
                         );
                     }
                     return;

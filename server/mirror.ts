@@ -99,6 +99,7 @@ export function mirror(
     transportId: number,
     control: boolean,
     jar: Buffer,
+    contact?: () => void,
 ): void {
     const session = new AbortController();
     const { signal } = session;
@@ -184,6 +185,7 @@ export function mirror(
         await video.stream.pipeTo(
             new WritableStream({
                 write(packet) {
+                    contact?.();
                     if (ws.readyState !== WebSocket.OPEN) return stop("预览已关闭");
                     if (ws.bufferedAmount > 2 * 1024 * 1024) return stop("预览连接拥堵");
                     // One H.264 packet per message: configuration (0), key frame (1), delta (2).

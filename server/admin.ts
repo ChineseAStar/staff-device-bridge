@@ -30,7 +30,7 @@ async function parseAction(req: IncomingMessage) {
     req.setEncoding("utf8");
     for await (const chunk of req) {
         body += chunk;
-        if (body.length > 8192) throw Error("请求过长");
+        if (body.length > 96 * 1024) throw Error("请求过长");
     }
     return JSON.parse(body) as Action;
 }
@@ -84,6 +84,15 @@ export function admin(
     }
     async function act(data: Action) {
         switch (data.op) {
+            case "connection":
+                devices.configureConnections(data.devices, data.policy);
+                log(
+                    data.devices.length === 1 ? data.devices[0] : "",
+                    `已设置 ${data.devices.length} 台远程设备的连接策略`,
+                );
+                return;
+            case "ping":
+                return devices.ping(data.device);
             case "network":
                 return tools.saveNetwork(data.listener);
             case "mobile":
@@ -338,7 +347,7 @@ export function admin(
                         log(id, "结束人工控制");
                     }
                 });
-                mirror(ws, devices.port, transport, control, scrcpy);
+                mirror(ws, devices.port, transport, control, scrcpy, devices.contact(id));
             });
         });
     }

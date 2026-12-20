@@ -3,10 +3,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { AdbServerClient } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { adb } from "../shared/adb.js";
-import type { DeviceView, ModeSerials } from "../shared/admin.js";
+import type { ConnectionInfo, ConnectionPolicy, DeviceView, ModeSerials } from "../shared/admin.js";
 import { Profiles, validSerial } from "./profiles.js";
 import { Remotes } from "./remotes.js";
-import { probe, selfCheck } from "./checks.js";
+import { heartbeat, probe, selfCheck } from "./checks.js";
 import { Fastboot } from "./fastboot.js";
 
 interface Entry extends DeviceView {
@@ -17,12 +17,28 @@ interface Entry extends DeviceView {
     features: string;
     hardware?: string;
     retry: number;
+    retryCount?: number;
+    assigned?: boolean;
+    nextProbe?: number;
+    nextPing?: number;
+    pending?: AbortSignal;
+    seenOnline?: boolean;
+    spread: number;
+}
+
+function probeDelay(state: Entry["readiness"]) {
+    if (state === "ready") return 60000;
+    if (state === "unconfirmed" || state === "locked") return 15000;
+    return 3000;
 }
 
 export class Devices {
     readonly profiles: Profiles;
     private readonly remotes: Remotes;
     private checking = new Set<string>();
+    private connecting = new Set<string>();
+    private maintaining = 0;
+    private identifying = 0;
     readonly entries = new Map<string, Entry>();
     online = false;
     fastboot?: Fastboot;
@@ -37,13 +53,16 @@ export class Devices {
     ) {
         this.profiles = new Profiles(home);
         this.remotes = new Remotes(home);
-        // Restore only the address and identity pin. Live IDs and leases are process-local.
-        for (const [address, hardware] of this.remotes.entries())
+        // Restore address, identity pin and policy. Statistics and leases stay process-local.
+        for (const [address, { hardware }] of this.remotes.entries())
             this.register(address, true).hardware = hardware ?? undefined;
         this.client = new AdbServerClient(
             new AdbServerNodeTcpConnector({ host: "127.0.0.1", port }),
         );
-        setInterval(() => this.retry(), 5000).unref();
+        setInterval(() => {
+            this.retry();
+            this.maintain();
+        }, 500).unref();
     }
     configure(adbAvailable: boolean, fastbootPath: string) {
         if (adbAvailable && !this.tracking) {
@@ -80,15 +99,22 @@ export class Devices {
                 android,
                 battery,
                 hardware,
+                assigned,
+                nextProbe,
                 bootSerial,
                 readiness,
+                connection,
                 report,
             }) => ({
                 alias: hardware && this.profiles.get(hardware)?.alias,
                 note: hardware && this.profiles.get(hardware)?.note,
                 modes: remote ? undefined : this.profiles.get(serial)?.modes,
                 bootSerial,
-                readiness,
+                readiness:
+                    connection && !assigned && nextProbe && nextProbe <= Date.now()
+                        ? undefined
+                        : readiness,
+                connection,
                 report,
                 id,
                 serial,
@@ -105,12 +131,14 @@ export class Devices {
         const item: Entry = {
             id: (!remote && this.profiles.get(serial)?.id) || randomUUID(),
             remote,
+            connection: remote ? { ...this.remotes.policy(serial), reconnects: 0 } : undefined,
             serial,
             state: "offline",
             features: "",
             model: "",
             paused: false,
             retry: 0,
+            spread: 0.9 + Math.random() * 0.1,
         };
         this.entries.set(item.id, item);
         return item;
@@ -120,13 +148,146 @@ export class Devices {
         // An already connected TCP transport may not trigger another track-devices event.
         this.refresh(this.latestList);
     }
-    private retry() {
-        if (!this.online) return;
-        for (const entry of this.entries.values()) {
-            if (entry.remote && entry.state === "offline" && Date.now() >= entry.retry) {
-                entry.retry = Date.now() + 15000;
-                void adb(this.port, "connect", entry.serial).catch(() => {});
+    configureConnections(ids: string[], patch: Partial<ConnectionPolicy>) {
+        if (
+            !Array.isArray(ids) ||
+            !ids.length ||
+            ids.length > 2048 ||
+            new Set(ids).size !== ids.length
+        )
+            throw Error("请选择 1 至 2048 台远程设备");
+        const entries = ids.map(id => {
+            const entry = this.entries.get(id);
+            if (!entry?.connection) throw Error("仅可设置已登记的远程设备");
+            return { entry, info: entry.connection };
+        });
+        this.remotes.configure(
+            entries.map(({ entry }) => entry.serial),
+            patch,
+        );
+        for (const { entry, info } of entries) {
+            if (patch.autoReconnect && !info.autoReconnect) {
+                entry.retry = 0;
+                entry.retryCount = 0;
             }
+            Object.assign(info, this.remotes.policy(entry.serial));
+            entry.nextPing = 0;
+        }
+        this.retry();
+    }
+    private retry() {
+        if (!this.online || this.connecting.size >= 8) return;
+        const now = Date.now();
+        // Serve the oldest deadlines first, so unreachable endpoints cannot starve new ones.
+        const due = Array.from(this.entries.values()).filter(
+            entry =>
+                entry.connection?.autoReconnect &&
+                entry.state === "offline" &&
+                entry.retry <= now &&
+                !this.connecting.has(entry.serial),
+        );
+        for (const entry of due
+            .sort((a, b) => a.retry - b.retry)
+            .slice(0, 8 - this.connecting.size)) {
+            const attempts = entry.retryCount ?? 0;
+            entry.retry =
+                Date.now() + Math.min(15000 * 2 ** attempts, 120000) + Math.random() * 2000;
+            entry.retryCount = Math.min(attempts + 1, 3);
+            this.connecting.add(entry.serial);
+            void adb(this.port, "connect", entry.serial)
+                .catch(() => {})
+                .finally(() => this.connecting.delete(entry.serial));
+        }
+    }
+    // A newly assigned remote must not report a cached idle snapshot as test-ready.
+    setAssigned(entry: Entry, assigned: boolean) {
+        if (!entry.connection || !!entry.assigned === assigned) return;
+        entry.assigned = assigned;
+        if (assigned && entry.state === "device") {
+            entry.readiness = "waiting";
+            entry.bootId = undefined;
+            entry.nextProbe = 0;
+        }
+    }
+    contact(id: string) {
+        const entry = this.entries.get(id);
+        const info = entry?.connection;
+        const signal = entry?.inspection?.signal;
+        if (!info || !signal) return;
+        return () => {
+            if (!signal.aborted) this.touch(info);
+        };
+    }
+    private touch(info: ConnectionInfo) {
+        info.lastContact = Date.now();
+        info.failed = false;
+    }
+    private maintain() {
+        const now = Date.now();
+        for (const entry of this.entries.values()) {
+            if (entry.remote && entry.state === "checking" && entry.transport && !entry.inspection)
+                this.identify(entry, entry.transport);
+            if (this.maintaining >= 16) continue;
+            const info = entry.connection;
+            if (!info || entry.state !== "device" || entry.pending || this.checking.has(entry.id))
+                continue;
+            const readyDue =
+                entry.nextProbe === 0 ||
+                (entry.assigned === true && (entry.nextProbe ?? Infinity) <= now);
+            // Spread heartbeats by up to 10% of the interval, never delay them by jitter.
+            const idle = now - (info.lastContact ?? 0);
+            if (
+                readyDue ||
+                (info.keepAlive &&
+                    now >= (entry.nextPing ?? 0) &&
+                    idle >= info.interval * 1000 * entry.spread)
+            )
+                void this.testRemote(entry, readyDue);
+        }
+    }
+    async ping(id: string) {
+        const entry = this.entries.get(id);
+        if (!entry?.connection || entry.state !== "device" || !entry.transport)
+            throw Error("仅可检测在线且身份已确认的远程设备");
+        if (entry.pending || this.checking.has(id) || this.maintaining >= 16)
+            throw Error("设备检测中，请稍后重试");
+        if (!(await this.testRemote(entry, false))) throw Error("保活请求未收到有效响应");
+    }
+    private async testRemote(entry: Entry, full: boolean) {
+        const info = entry.connection;
+        const signal = entry.inspection?.signal;
+        if (!info || !signal || !entry.transport) return false;
+        entry.pending = signal;
+        this.maintaining++;
+        const start = performance.now();
+        try {
+            const result = full ? await probe(this.port, entry.transport, signal) : undefined;
+            const ok = result
+                ? result.readiness !== "waiting"
+                : await heartbeat(this.port, entry.transport, signal);
+            if (signal.aborted) return false;
+            info.latency = Math.round(performance.now() - start);
+            info.failed = !ok;
+            if (ok) this.touch(info);
+            entry.nextPing = ok ? 0 : Date.now() + 15000;
+            if (result) {
+                entry.nextProbe = Date.now() + probeDelay(result.readiness);
+                this.acceptReadiness(entry, result);
+            }
+            return ok;
+        } catch {
+            if (!signal.aborted) {
+                info.failed = true;
+                entry.nextPing = Date.now() + 15000;
+                if (full) {
+                    entry.nextProbe = entry.nextPing;
+                    this.acceptReadiness(entry, { readiness: "waiting", bootId: undefined });
+                }
+            }
+            return false;
+        } finally {
+            if (entry.pending === signal) entry.pending = undefined;
+            this.maintaining--;
         }
     }
     forget(id: string) {
@@ -180,6 +341,13 @@ export class Devices {
         const rows = AdbServerClient.parseDeviceList(text, ["device", "offline", "unauthorized"]);
         const known = new Set(Array.from(this.entries.values(), d => d.serial));
         const primary = (serial: string) => this.profiles.primary(serial);
+        const byDevice = new Map<string, typeof rows>();
+        for (const row of rows) {
+            const key = primary(row.serial);
+            const group = byDevice.get(key);
+            if (group) group.push(row);
+            else byDevice.set(key, [row]);
+        }
         const boots = new Map<string, string[]>();
         for (const [serial, count] of this.bootDevices) {
             const root = primary(serial);
@@ -187,14 +355,14 @@ export class Devices {
             for (let i = 0; i < count; i++) found.push(serial);
             boots.set(root, found);
         }
-        for (const serial of [...rows.map(r => primary(r.serial)), ...boots.keys()]) {
+        for (const serial of [...byDevice.keys(), ...boots.keys()]) {
             if (validSerial(serial) && !known.has(serial)) {
                 this.register(serial, false);
                 known.add(serial);
             }
         }
         for (const entry of this.entries.values()) {
-            const matches = rows.filter(row => primary(row.serial) === entry.serial);
+            const matches = byDevice.get(entry.serial) ?? [];
             const row = matches[0];
             const transport = Number(row?.transportId);
             const boot = entry.remote ? [] : (boots.get(entry.serial) ?? []);
@@ -210,6 +378,10 @@ export class Devices {
             // All probes and results belong to one enumeration, not just the serial.
             entry.inspection?.abort();
             entry.inspection = undefined;
+            entry.pending = undefined;
+            entry.nextProbe = undefined;
+            entry.nextPing = undefined;
+            if (entry.connection) entry.connection.onlineSince = undefined;
             entry.readiness = undefined;
             entry.bootId = undefined;
             entry.report = undefined;
@@ -254,7 +426,7 @@ export class Devices {
             entry.transport = transport;
             entry.state = "checking";
             entry.model = row.model || "";
-            void this.inspect(entry, transport);
+            this.identify(entry, transport);
         }
         this.changed();
         this.retry();
@@ -281,6 +453,16 @@ export class Devices {
             await delay(15000, undefined, { signal, ref: false }).catch(() => {});
         }
     }
+    private identify(entry: Entry, transport: number) {
+        if (!entry.remote) {
+            void this.inspect(entry, transport);
+            return;
+        }
+        // ADB can report the entire fleet at once. Queue overflow for the next tick.
+        if (this.identifying >= 8) return;
+        this.identifying++;
+        void this.inspect(entry, transport).finally(() => this.identifying--);
+    }
     private async inspect(entry: Entry, transport: number) {
         const inspection = new AbortController();
         entry.inspection = inspection;
@@ -306,6 +488,15 @@ export class Devices {
                 if (entry.remote && !entry.hardware) this.remotes.confirm(entry.serial, hardware);
                 entry.hardware = hardware;
                 entry.state = "device";
+                if (entry.connection) {
+                    entry.retry = 0;
+                    entry.retryCount = 0;
+                    if (entry.seenOnline) entry.connection.reconnects++;
+                    entry.seenOnline = true;
+                    entry.connection.onlineSince = Date.now();
+                    this.touch(entry.connection);
+                    entry.nextProbe = 0;
+                }
                 entry.readiness = "waiting";
                 entry.features = features.split(/\s+/).join(",");
             }
@@ -313,13 +504,17 @@ export class Devices {
         } catch {
             if (current())
                 setTimeout(() => {
-                    if (current()) void this.inspect(entry, transport);
+                    if (current()) {
+                        entry.inspection = undefined;
+                        this.identify(entry, transport);
+                    }
                 }, 3000);
             return;
         }
         // Optional metadata must never gate identification or cause a retry loop.
         if (entry.state !== "device") return;
-        void this.monitorReady(entry, transport, inspection.signal);
+        if (!entry.remote) void this.monitorReady(entry, transport, inspection.signal);
+        else if (this.maintaining < 16) void this.testRemote(entry, true);
         const shell = (...args: string[]) =>
             adb(this.port, "-t", String(transport), "shell", ...args).catch(() => "");
         const [android, battery] = await Promise.all([
@@ -332,25 +527,28 @@ export class Devices {
         const scale = Number(/^\s*scale:\s*(\d+)\s*$/m.exec(battery)?.[1] ?? 100);
         if (scale > 0 && level <= scale) entry.battery = Math.round((level * 100) / scale);
     }
+    private acceptReadiness(
+        entry: Entry,
+        { readiness, bootId }: Awaited<ReturnType<typeof probe>>,
+    ) {
+        if (entry.readiness !== readiness || entry.bootId !== bootId) {
+            entry.readiness = readiness;
+            entry.bootId = bootId;
+            this.changed();
+        }
+    }
     private async monitorReady(entry: Entry, transport: number, signal: AbortSignal) {
-        // Keep adb available to diagnostics even when Android is not test-ready.
+        // USB transports retain continuous readiness monitoring.
         while (!signal.aborted) {
-            const { readiness: state, bootId } = await probe(this.port, transport, signal).catch(
-                () => ({ readiness: "unconfirmed" as const, bootId: undefined }),
-            );
+            const result = await probe(this.port, transport, signal).catch(() => ({
+                readiness: "unconfirmed" as const,
+                bootId: undefined,
+            }));
             if (signal.aborted || entry.inspection?.signal !== signal) return;
-            if (entry.readiness !== state || entry.bootId !== bootId) {
-                entry.readiness = state;
-                entry.bootId = bootId;
-                this.changed();
-            }
-            const ms =
-                state === "ready"
-                    ? 60000
-                    : state === "unconfirmed" || state === "locked"
-                      ? 15000
-                      : 3000;
-            await delay(ms, undefined, { signal, ref: false }).catch(() => {});
+            this.acceptReadiness(entry, result);
+            await delay(probeDelay(result.readiness), undefined, { signal, ref: false }).catch(
+                () => {},
+            );
         }
     }
     async check(id: string) {
@@ -368,6 +566,8 @@ export class Devices {
                   : undefined;
             if (signal.aborted || !report) throw Error("自检期间设备已切换，请重试");
             d.report = report;
+            if (d.connection && report.checks.some(check => check.state === "pass"))
+                this.touch(d.connection);
         } finally {
             this.checking.delete(id);
         }

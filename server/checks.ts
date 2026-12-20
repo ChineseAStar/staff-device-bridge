@@ -49,6 +49,11 @@ async function request(port: number, transport: number, signal: AbortSignal, ser
     }
 }
 
+// Separate short-lived service on the pinned transport, never an existing interactive shell.
+export async function heartbeat(port: number, transport: number, signal: AbortSignal) {
+    return (await request(port, transport, signal, "exec:echo ok")) === "ok";
+}
+
 // Keep the kernel boot UUID optional, even when Android isn't ready yet.
 const bootUuid = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
 

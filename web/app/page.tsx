@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Action, ClientView, Dashboard, DeviceView } from "../../shared/admin";
 import Device from "./Device";
+import { BatchKeepAlive } from "./KeepAlive";
 import Tools from "./Tools";
 import Network from "./Network";
 import Mobile from "./Mobile";
@@ -118,6 +119,7 @@ function Admin() {
     const [page, show] = useState<(typeof pages)[number]>("设备管理");
     const [filter, setFilter] = useState<Filter>("全部");
     const [query, search] = useState("");
+    const [batch, select] = useState<Set<string>>();
     const [copy, setCopy] = useState("");
     const [localPackage, local] = useState(true);
     const [adding, add] = useState(false);
@@ -196,6 +198,11 @@ function Admin() {
                     .toLowerCase()
                     .includes(query.trim().toLowerCase()),
         ) ?? [];
+    const remotes = list.filter(d => d.remote);
+    const selected = remotes.filter(d => batch?.has(d.id));
+    // A selection is a snapshot, not a rule for future matches. Drop hidden IDs permanently.
+    if (batch && (data?.limited || page !== "设备管理")) select(undefined);
+    else if (batch && selected.length !== batch.size) select(new Set(selected.map(d => d.id)));
     const command = localPackage
         ? "npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client"
         : "npx -y staff-device-client@0.1.0";
@@ -279,7 +286,18 @@ function Admin() {
                                         {f} {data.devices.filter(d => matches(f, d)).length}
                                     </button>
                                 ))}
+                                {!data.limited && !batch && remotes.length > 0 && (
+                                    <button onClick={() => select(new Set())}>批量设置保活</button>
+                                )}
                             </div>
+                            {!data.limited && batch && (
+                                <BatchKeepAlive
+                                    remotes={remotes}
+                                    selected={selected}
+                                    select={select}
+                                    submit={load}
+                                />
+                            )}
                             {!data.mirror && <p>投屏不可用，请在设置中检查 scrcpy-server。</p>}
                             <div className="grid">
                                 {!list.length && (
@@ -291,7 +309,12 @@ function Admin() {
                                 )}
                                 {list.map(d => (
                                     <Device
-                                        key={d.id + ":" + (d.state === "device" && data.mirror)}
+                                        key={
+                                            d.remote
+                                                ? d.id
+                                                : d.id + ":" + (d.state === "device" && data.mirror)
+                                        }
+                                        batch={batch && { ids: batch, select }}
                                         d={d}
                                         data={data}
                                         submit={load}

@@ -61,6 +61,7 @@ export function bridge(
     features: string,
     allowFastboot = () => false,
     extensions: readonly string[] = [],
+    contact?: () => void,
 ): void {
     if (
         !Number.isSafeInteger(transportId) ||
@@ -88,6 +89,7 @@ export function bridge(
             return;
         const data: Buffer | null = adb.read(Math.min(adb.readableLength, packets.maxPayload));
         if (!data) return;
+        contact?.();
         stream.waiting = true;
         packets.send("WRTE", local, remote, data);
     }
@@ -123,6 +125,7 @@ export function bridge(
                     adb.write(request(service));
                     return;
                 }
+                contact?.();
                 adb.setTimeout(0);
                 if (nextId > 0xffffffff) return socket.destroy();
                 stream.local = nextId++;

@@ -10,7 +10,16 @@ export interface Extensions {
     fastboot: string[];
 }
 
+export type ConnectionPolicy = { keepAlive: boolean; interval: number; autoReconnect: boolean };
+export type ConnectionInfo = ConnectionPolicy & {
+    lastContact?: number;
+    latency?: number;
+    onlineSince?: number;
+    reconnects: number;
+    failed?: boolean;
+};
 export interface DeviceView {
+    connection?: ConnectionInfo;
     id: string;
     serial: string;
     model: string;
@@ -87,6 +96,8 @@ export interface Dashboard {
     limited?: boolean;
 }
 export type Action =
+    | { op: "connection"; devices: string[]; policy: Partial<ConnectionPolicy> }
+    | { op: "ping"; device: string }
     | { op: "network"; listener: Listener }
     | { op: "mobile"; listener: Listener | null }
     | { op: "invite"; device: string; control: boolean }
