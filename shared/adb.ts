@@ -17,6 +17,7 @@ export async function adb(port: number, ...args: string[]) {
 export function portNumber(value: string | undefined, fallback: number) {
     if (value === undefined) return fallback;
     const port = Number(value);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid port");
+    if (!/^\d+$/.test(value) || port < 1 || port > 65535)
+        throw new Error("Invalid port (expected 1-65535)");
     return port;
 }

@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { Action, ClientView, Dashboard, DeviceView } from "../../shared/admin";
+import { clientCommand } from "../../shared/client";
 import Device from "./Device";
 import { BatchKeepAlive } from "./KeepAlive";
 import Tools from "./Tools";
@@ -121,7 +122,9 @@ function Admin() {
     const [query, search] = useState("");
     const [batch, select] = useState<Set<string>>();
     const [copy, setCopy] = useState("");
-    const [localPackage, local] = useState(true);
+    const [localPackage, local] = useState(false);
+    const [includePin, pin] = useState(false);
+    const [target, choose] = useState("");
     const [adding, add] = useState(false);
     const [data, set] = useState<Dashboard>();
     const [fault, error] = useState("");
@@ -203,10 +206,14 @@ function Admin() {
     // A selection is a snapshot, not a rule for future matches. Drop hidden IDs permanently.
     if (batch && (data?.limited || page !== "设备管理")) select(undefined);
     else if (batch && selected.length !== batch.size) select(new Set(selected.map(d => d.id)));
-    const command = localPackage
-        ? "npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client"
-        : "npx -y staff-device-client@0.1.0";
-    const args = `${command} --server ${data?.endpoint} --pin ${data?.pin}`;
+    // The active listener can differ from saved settings until the next restart.
+    const wildcard = data?.endpoint.startsWith("0.0.0.0:");
+    const hosts = data?.network.hosts ?? [];
+    const host = hosts.includes(target)
+        ? target
+        : (hosts.find(h => h !== "127.0.0.1") ?? "127.0.0.1");
+    const endpoint = wildcard ? data?.endpoint.replace("0.0.0.0", host) : data?.endpoint;
+    const args = clientCommand(endpoint ?? "", localPackage, includePin ? data?.pin : undefined);
     return (
         <main>
             <header className="row">
@@ -329,6 +336,39 @@ function Admin() {
                             {!data.limited && (
                                 <details>
                                     <summary>客户端接入信息 · {data.endpoint}</summary>
+                                    {wildcard && (
+                                        <label>
+                                            客户端连接地址
+                                            <select
+                                                value={host}
+                                                onChange={e => {
+                                                    choose(e.target.value);
+                                                    setCopy("");
+                                                }}
+                                            >
+                                                {hosts.map(h => (
+                                                    <option key={h}>{h}</option>
+                                                ))}
+                                            </select>
+                                        </label>
+                                    )}
+                                    {endpoint?.startsWith("127.") && (
+                                        <p>
+                                            回环地址仅适用于同一网络环境。远程 Docker
+                                            请改用客户端可达的内网 IP。
+                                        </p>
+                                    )}
+                                    <label>
+                                        <input
+                                            type="checkbox"
+                                            checked={includePin}
+                                            onChange={e => {
+                                                pin(e.target.checked);
+                                                setCopy("");
+                                            }}
+                                        />
+                                        预先指定服务端指纹（--pin）
+                                    </label>
                                     <label>
                                         <input
                                             type="checkbox"
@@ -354,8 +394,8 @@ function Admin() {
                                         {copy || "复制启动命令"}
                                     </button>
                                     <p>
-                                        运行前核实 npm 发布者和版本。同一环境的 Shell
-                                        用户都能使用已授权的手机。批准前请核对指纹。
+                                        默认首次连接自动记住服务端指纹，不弹确认框。首次连接不可信时请预先指定指纹。批准前核对客户端指纹，授权范围包括该环境的所有
+                                        Shell 用户。
                                     </p>
                                 </details>
                             )}

@@ -347,7 +347,10 @@ export class Sessions {
                     if (Date.now() - lastBeat > 20000) socket.destroy();
                 }, 5000);
                 socket.on("data", chunk => {
-                    if (!/^\n+$/.test(chunk.toString())) socket.destroy();
+                    // EOT is only valid on the authenticated control socket of this lease.
+                    if (this.leases.get(id) === lease && /^\n*\x04$/.test(chunk.toString()))
+                        this.revoke(id);
+                    else if (!/^\n+$/.test(chunk.toString())) socket.destroy();
                     else lastBeat = Date.now();
                 });
                 socket.once("close", () => {

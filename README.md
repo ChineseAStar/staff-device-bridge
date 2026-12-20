@@ -7,14 +7,37 @@
 两端需要 Node.js 24+ 和 Android Platform Tools。请先核实 npm 上的发布者和版本。**未发布时使用下方本地包或源码，不要安装未验证的同名包。** 首次使用 Server 时 npm 需能获取运行依赖。
 
 ```sh
-# 接入手机的电脑（Windows / Ubuntu）
-npx staff-device-server@0.1.0
+# 接手机的电脑（Windows / Ubuntu）：从列表选择 Docker 可达的本机 IPv4
+npx -y staff-device-server@0.1.1 --list-interfaces
+npx -y staff-device-server@0.1.1 --host 192.168.1.100 --port 9528 --web-port 9527
 
-# 独立的测试环境，用服务端输出的真实参数替换 HOST 和 HEX
-npx -y staff-device-client@0.1.0 --server HOST:9528 --pin HEX --name test-1
+# 独立测试环境：替换为实际地址；默认端口 9528 可省略
+npx -y staff-device-client@0.1.1 --server 192.168.1.100 --name test-1
 ```
 
-服务端默认仅监听本机。需要跨主机接入时，先按下文配置内网地址。**只分享 `Client:` 参数，不分享 `Admin:` 链接。** 在管理页核对指纹并授权后，在测试环境使用 `adb devices` 查看设备。两个命令均支持 `--help`、`--version`。
+服务端默认仅监听本机。**只分享 `Client:` 命令，不分享 `Admin:` 链接。** 客户端不会弹出确认框，仍需在本机管理页核对申请并批准，之后在测试环境使用 `adb devices` 查看设备。两端均支持 `--help` / `-h`、`--version` / `-v`。
+
+### Docker 初始化脚本
+
+如果容器还有其他主进程，启动脚本里只启动一次 Client，重定向标准流，不阻塞后续命令。`-y` 让 npx 无需安装确认。使用镜像内同一个运行账号，确保用户目录可写。
+
+```sh
+nohup npx -y staff-device-client@0.1.1 --server 192.168.1.100:9528 \
+  </dev/null >"$HOME/staff-device-client.log" 2>&1 &
+```
+
+```sh
+# 同一容器中查询或退出，不必传服务器地址
+npx -y staff-device-client@0.1.1 status --json
+npx -y staff-device-client@0.1.1 stop
+```
+
+如果指定了 `--adb-port`，查询和停止也要使用相同端口。`stop` 使用同一用户和 `STAFF_DEVICE_HOME` 下的本地停止凭据，不会终止整个 ADB Server。也可对实际 Client 进程发送 `SIGTERM` 或按 Ctrl+C；不要依赖 npx 包装进程的 PID。正常退出会清理本地登记，并通知在线的 0.1.1 服务端立即释放分配。强杀、掉线或旧版 Server 可能保留分配约两分钟。若初始化器会回收所有子进程，请改由容器的进程管理器托管前台命令。
+
+### 两种指纹的区别
+
+- **服务端指纹（可选 `--pin`）**：从 0.1.1 起，省略时首次连接自动记住该主机名或 IP 与端口的 TLS 证书指纹，保存在客户端 `STAFF_DEVICE_HOME/client`（默认 `~/.staff-device/client`）。再次接入拿到不同证书会退出，不覆盖记录。首次连接必须可信；容器重建若不持久化目录，将重新首次信任。首次网络不可信时，在宿主机执行 `staff-device-server --show-pin`（有自定义目录时附 `--home`），从可信渠道将完整指纹预置为 `--pin HEX`。显式参数仅对本次进程有效，不更新已有记录。合法换证后先核对新指纹，再处理报错中对应的旧 `.pin` 文件。
+- **客户端申请指纹**：用于让管理员确认哪个执行环境正在申请手机，仍需在服务端审批。记住服务器证书不等于保存客户端授权。
 
 ## 从源码运行
 
@@ -32,7 +55,8 @@ npm start
 
 - 服务端启动时打印实际使用的路径。默认从 `PATH`、Android SDK 的 `platform-tools` 目录（`ANDROID_HOME`、`ANDROID_SDK_ROOT`、用户默认 SDK 路径）查找 ADB 和 Fastboot，也在 ADB 同目录找 Fastboot。Windows 需 USB 驱动，Linux 需设备访问权限。缺少工具不会阻止管理页启动。
 - Server 包已内置管理页面和官方 `scrcpy-server-v3.3.3`，不需要安装桌面版 scrcpy、Java 或 Next.js。指定文件路径时仅使用通过固定 SHA256 校验的文件。自动模式优先使用内置文件，再检查个人设置目录、`tools`、`PATH` 和 Linux 常用安装目录；运行时不下载手机程序。
-- 首次运行生成 `~/.staff-device/settings.json`（具体路径见启动日志）。通常不用编辑。未识别时填入对应文件的完整路径，保存后重启服务即可；空字符串表示自动查找。`fastboot` 或 `scrcpy` 可设为 `false` 禁用。已有的 `ADB_PATH`、`FASTBOOT_PATH`、`SCRCPY_SERVER_PATH`、`DEVICE_HOST`、`DEVICE_PORT` 环境变量仍优先，不需要设置。
+- 首次运行生成 `~/.staff-device/settings.json`（具体路径见启动日志）。通常不用编辑。未识别时填入对应文件的完整路径，保存后重启服务即可；空字符串表示自动查找。`fastboot` 或 `scrcpy` 可设为 `false` 禁用。优先级为命令行参数 > 环境变量 > 保存的配置 > 默认值。命令行只覆盖当前进程，不修改保存的设置。
+- 支持 `--home`、`--host`、`--port`、`--web-port`、`--adb-port`、`--adb-path`、`--fastboot-path`、`--scrcpy-server-path`，分别对应 `STAFF_DEVICE_HOME`、`DEVICE_HOST`、`DEVICE_PORT`、`WEB_PORT`、`ANDROID_ADB_SERVER_PORT`、`ADB_PATH`、`FASTBOOT_PATH`、`SCRCPY_SERVER_PATH`。`--list-interfaces` 列出网卡与地址；`--show-pin` 仅读取现有身份，两者均不启动服务。
 
 ```json
 {
@@ -46,10 +70,10 @@ npm start
 
 ### 接入远程测试环境
 
-默认只在本机监听。远程 Docker 需要连接时，在「设置 → 网络与移动访问」选择办公电脑可达的**具体内网 IPv4** 和设备端口，保存并重启 Server。也可以修改 `settings.json` 的 `deviceHost`、`devicePort`。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528）。不开放 5037 或管理页。
+默认只在本机监听。远程 Docker 需要连接时，在「设置 → 网络与移动访问」选择办公电脑可达的**具体内网 IPv4** 和设备端口，保存并重启 Server。也可以修改 `settings.json` 的 `deviceHost`、`devicePort`。`--host 0.0.0.0` 可监听全部 IPv4 网卡，包括公网和虚拟网卡；它不是客户端连接地址。终端按网卡列出命令，选择容器可达的具体地址。Web 管理页仍仅限本机。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528）。不开放 5037 或管理页。
 
 1. 在本机打开控制台输出的 `Admin` 链接。它含本次进程的管理密钥，禁止分享、转发或公开日志。浏览器将密钥保存在当前标签页中。管理服务仅监听 `127.0.0.1`，`WEB_PORT` 默认 9527。
-2. 在「客户端 → 客户端接入信息」复制完整启动命令，默认使用本地包；核实 npm 发布者和版本后才切换为公开包命令。也可以将终端 `Client` 行中的 `--server` 和 `--pin` 通过可信途径提供给目标测试环境；证书保存在 `STAFF_DEVICE_HOME`（默认个人目录下 `.staff-device`），私钥仅限服务用户可读。更换证书需要重新核对指纹。
+2. 在「客户端 → 客户端接入信息」复制完整启动命令，默认使用固定版本 npm 包，无需手填指纹。可选择本地包或附加 `--pin`。服务端身份保存在 `STAFF_DEVICE_HOME/identity.json`，私钥仅限服务用户可读。
 3. 比对客户端在其终端显示的 SHA256 和本机页面上的申请，选择设备并批准。不要只凭名称或来源 IP 审批。设备卡片中的短编号与客户端日志中的本地地址对应。可修改分配或撤权。
 4. 远程 ADB 只登记明确授权、已完成调试配对、具有固定 IPv4:端口的端点。地址和首次核实的 `ro.serialno` 保存在本机 `remotes.json`。服务重启后会重试连接，但不会恢复授权。身份变化或不明时停止转发，若确实更换了手机，核实后先撤权、移除旧登记再重新添加。移除仅停止管理和自动重连，不会关闭共享主机的原版 ADB 连接。远端必须保持可达，手机重启后若不再监听，程序不能替它开启无线调试。
 
@@ -65,7 +89,7 @@ npm start
 - **查看和控制**：「只读投屏」不会向手机发送输入；「控制设备」在收到画面后支持单指点击、长按、滑动、鼠标、键盘及下方的安卓导航键。同一物理身份的 USB 与远程 ADB 入口共用独占分配、手动暂停和控制锁，每台手机只允许一个控制窗口。接管已分配的设备前会提示；控制期间暂停设备桥接，结束控制或控制连接断开后恢复原分配。已手动暂停的通道仍需手动恢复。暂停桥接不能停止手机内已运行的程序。
 - **客户端**：核对接入指纹、选择设备、独立勾选 Fastboot 权限。仅有一台设备的客户端被撤权后需要重新启动 Client 才能再次申请。
 - **活动记录**：仅保留本次进程内最近 100 条状态变化和控制事件，不记录投屏画面或输入内容。
-- **设置**：查看工具路径和版本，重新检测已保存配置，选择自动识别、手动指定可信工具的绝对路径，或禁用 Fastboot / 投屏。点击「保存并应用」后生效，无需重启管理服务。禁用 Fastboot 会清除现有授权，启用后需重新批准。工具路径指向运行服务端的电脑，启动环境变量覆盖的字段不可在页面修改。新增 PATH 项仍需重启进程以继承环境。
+- **设置**：查看工具路径和版本，重新检测已保存配置，选择自动识别、手动指定可信工具的绝对路径，或禁用 Fastboot / 投屏。点击「保存并应用」后生效，无需重启管理服务。禁用 Fastboot 会清除现有授权，启用后需重新批准。工具路径指向运行服务端的电脑，启动参数或环境变量覆盖的字段不可在页面修改。新增 PATH 项仍需重启进程以继承环境。
 
 ### 手机和平板访问（可选）
 
@@ -83,10 +107,10 @@ npm pack -w packages/server
 npm pack -w packages/client
 
 # 办公电脑
-npx -y --package ./staff-device-server-0.1.0.tgz staff-device-server
+npx -y --package ./staff-device-server-0.1.1.tgz staff-device-server
 
 # 测试环境
-npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
+npx --offline -y --package ./staff-device-client-0.1.1.tgz staff-device-client --server HOST:9528 --name test-1
 ```
 
 也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端身份只在内存，进程重建需重新审批。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。

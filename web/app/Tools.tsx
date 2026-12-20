@@ -80,7 +80,7 @@ export default function Tools({
                                     <strong>{name}</strong>
                                     <span className={path ? "tag ok" : "tag"}>
                                         {locked
-                                            ? "环境变量指定"
+                                            ? "启动参数或环境变量指定"
                                             : path
                                               ? "已检测"
                                               : tools.config[key] === false

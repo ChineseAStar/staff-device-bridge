@@ -5,15 +5,18 @@ Host for [Staff Device Bridge](https://github.com/ChineseAStar/staff-device-brid
 After checking the publisher and release, run on the computer connected to the phones:
 
 ```sh
-npx staff-device-server@0.1.0
+npx -y staff-device-server@0.1.1 --list-interfaces
+npx -y staff-device-server@0.1.1 --host 192.168.1.100 --port 9528 --web-port 9527
 ```
 
-Before public release, use `npx -y --package ./staff-device-server-0.1.0.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
+Replace the example with your local IPv4 address. By default both services bind to loopback. `--host 0.0.0.0` exposes the device service on all IPv4 interfaces; clients must use a real address. The Web console remains on loopback. Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` and `--show-pin` exit without starting any services.
+
+Before public release, use `npx -y --package ./staff-device-server-0.1.1.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
 
 1. Keep the server running. Open the **private** `Admin:` URL locally. Do not share the URL, startup logs or `~/.staff-device/identity.json`.
 2. Allow USB debugging on the test phones. Check the tools in Settings. Fastboot is optional. The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone and requires a browser with WebCodecs H.264 support.
 3. By default both listeners are loopback-only. For remote clients choose the reachable LAN IPv4 address and device port in Settings, save and restart. Allow only trusted test hosts to reach TCP 9528. Do not expose the admin or ADB server ports.
-4. Give the test operator only the `Client:` connection arguments over a trusted channel. Compare the pending fingerprint with the one printed by `staff-device-client` before granting devices. A grant gives the entire test environment broad ADB shell access. Client restarts and server restarts require fresh approval.
+4. Share only the `Client:` command. Version 0.1.1 clients trust and remember the first server certificate unless `--pin` is supplied. For untrusted first connections or ephemeral containers, provide the existing certificate fingerprint from `staff-device-server --show-pin` via a trusted channel. Compare the pending fingerprint with the one printed by `staff-device-client` before granting devices. A grant gives the entire test environment broad ADB shell access. Client restarts and server restarts require fresh approval.
 
 Explicitly registered remote ADB addresses and confirmed hardware serials survive restarts. A different phone at the same address is blocked until the operator verifies and re-registers it. Client grants do not persist. Manual pauses and control sessions apply across USB and remote ADB connections with the same physical identity.
 

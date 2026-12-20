@@ -4,11 +4,28 @@ import { parseArgs } from "node:util";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client --server HOST:PORT --pin SHA256_HEX [--name NAME] [--adb-port 5037]
-       staff-device-client status [--device ID|ADB_ADDRESS] [--json] [--adb-port 5037]
-       staff-device-client wait-ready [--timeout 180] [--device ID|ADB_ADDRESS] [--after-boot OLD_BOOT_ID] [--json] [--adb-port 5037]
-Query the running client on the same ADB port. Timeout is in seconds.
-With multiple devices, specify one for wait-ready. Use --after-boot to require a different boot ID.`;
+export const usage = `Usage: staff-device-client --server HOST[:PORT] [--name NAME] [--pin SHA256_HEX] [--adb-port PORT]
+       staff-device-client stop [--adb-port PORT]
+       staff-device-client status [--device ID|ADB_ADDRESS] [--json] [--adb-port PORT]
+       staff-device-client wait-ready [--timeout 180] [--device ID|ADB_ADDRESS] [--after-boot OLD_BOOT_ID] [--json] [--adb-port PORT]
+
+  --server HOST[:PORT]  Device service, default port 9528. Use a reachable address, not 0.0.0.0.
+  --name NAME           Client label (default: hostname)
+  --pin SHA256_HEX      Optional server certificate from staff-device-server --show-pin.
+                        If omitted, trust first contact and remember the certificate for this
+                        address in STAFF_DEVICE_HOME/client (default ~/.staff-device/client).
+  --adb-port PORT       Dedicated local ADB daemon (ANDROID_ADB_SERVER_PORT, default 5037)
+  --device ID|ADDRESS   Device ID, unique ID prefix (8+ characters) or loopback ADB address
+  --timeout SECONDS     wait-ready deadline (default 180). Select one device if there are several.
+  --after-boot ID       Require a different boot ID from the one recorded before reboot
+  --json                Machine-readable status or wait-ready result
+  -h, --help            Show this help
+  -v, --version         Show version
+
+Example (Windows or Linux): staff-device-client --server 192.168.1.100 --name test-1
+No prompts. Approve on the host. Use --pin on an untrusted network or in disposable containers.
+Use ADB_PATH and FASTBOOT_PATH to override tool paths. Start with an empty local ADB server.
+Run once per container. Use stop from the same account and ADB port, Ctrl+C or SIGTERM to exit.`;
 
 export function lockPath(port: number) {
     const name = "staff-device-adb-" + port;
@@ -120,7 +137,7 @@ function options(wait: boolean) {
             timeout: { type: "string" },
             "after-boot": { type: "string" },
             json: { type: "boolean" },
-            help: { type: "boolean" },
+            help: { type: "boolean", short: "h" },
         },
     });
     const { device, timeout, "after-boot": after } = values;
@@ -214,7 +231,7 @@ export async function query(command: "status" | "wait-ready") {
         // Keep argument errors machine-readable without echoing arbitrary input.
     }
     if (args?.help) {
-        console.error(usage);
+        console.log(usage);
         return 0;
     }
     const view = args ? await poll(args) : result(unavailable, "invalid-arguments");

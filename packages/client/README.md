@@ -5,22 +5,40 @@ A standalone Node.js 24+ client for [Staff Device Bridge](https://github.com/Chi
 After checking the publisher and release, run in a dedicated environment:
 
 ```sh
-npx -y staff-device-client@0.1.0 --server HOST:9528 --pin CERTIFICATE_SHA256_HEX --name test-1
+npx -y staff-device-client@0.1.1 --server HOST:9528 --name test-1
 ```
 
-Before public release, replace `npx -y staff-device-client@0.1.0` with `npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client` using a verified tarball. Use `--help` or `--version` without starting ADB.
+Before public release, replace `npx -y staff-device-client@0.1.1` with `npx --offline -y --package ./staff-device-client-0.1.1.tgz staff-device-client` using a verified tarball. Use `--help` / `-h` or `--version` / `-v` without starting ADB.
 
-Get the host and certificate pin from the operator over a trusted channel. Compare the **client** fingerprint printed to stderr with the pending request in the local management page before approving. Leave this process running. After approval, use `adb devices` and `adb -s 127.0.0.1:PORT shell`. Each authorized device has a separate loopback address. No private keys are installed, and a new process needs new approval.
+The default device port is 9528. No prompt or manual PIN is required. By default the first TLS connection is trusted and its certificate fingerprint saved per host and port under `STAFF_DEVICE_HOME/client` (default `~/.staff-device/client`). A changed certificate stops the client. **First contact must be trusted.** For untrusted networks or ephemeral containers, preconfigure `--pin SHA256_HEX` using the host operator's `staff-device-server --show-pin` output from a trusted channel. An explicit pin applies only to this run and does not overwrite the saved record.
+
+Compare the **client** fingerprint printed to stderr with the pending request in the local management page before approving. Leave this process running. After approval, use `adb devices` and `adb -s 127.0.0.1:PORT shell`. Each authorized device has a separate loopback address. No private keys are installed, and a new process needs new approval.
 
 Use one client per ADB server (`--adb-port` or `ANDROID_ADB_SERVER_PORT`, default 5037). Do not use a shared ADB server, a public template with untrusted users, or the host ADB server that manages the physical devices. Anyone with shell access to this execution environment can operate the approved phones. The client does not block other network paths or remove existing devices.
+
+## Non-interactive container startup and stop
+
+Start once at container initialization, not on every shell invocation. If your runtime keeps background processes alive:
+
+```sh
+nohup npx -y staff-device-client@0.1.1 --server 192.168.1.100 </dev/null >"$HOME/staff-device-client.log" 2>&1 &
+```
+
+Otherwise supervise the foreground client. To stop it from another shell, use the same account, writable `STAFF_DEVICE_HOME` and ADB port:
+
+```sh
+npx -y staff-device-client@0.1.1 stop
+```
+
+`stop` uses a per-process private local credential. Ctrl+C and SIGTERM to the actual client process also shut down gracefully. This removes the client's registrations but does not kill ADB. An online 0.1.1 host releases the grant on graceful shutdown. A network loss or forced termination can retain the old grant for about two minutes. A fresh client still requires approval.
 
 ## Check status or wait for Android
 
 In a second shell in the **same environment**, use the same ADB port as the running client. Do not pass `--server` or `--pin`. These commands only read the local client lock (Linux abstract socket or Windows named pipe) and the existing local ADB device list. They do not start ADB or request a new approval. Other local users may see device metadata through the lock; it never returns connection credentials.
 
 ```sh
-npx -y staff-device-client@0.1.0 status --json
-npx -y staff-device-client@0.1.0 wait-ready --timeout 180 --device 127.0.0.1:PORT --json
+npx -y staff-device-client@0.1.1 status --json
+npx -y staff-device-client@0.1.1 wait-ready --timeout 180 --device 127.0.0.1:PORT --json
 ```
 
 - `status` lists the current assignments. `--device` selects a full device ID, a unique ID prefix (at least eight characters) or an exact loopback ADB address. With multiple assignments `wait-ready` requires a unique selector. It will not switch to a different device while waiting.

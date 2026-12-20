@@ -18,7 +18,7 @@ export default function Network({
         host: form.hostAddress.value,
         port: Number(form.portNumber.value),
     });
-    const hosts = Array.from(new Set([network.host, ...network.hosts]));
+    const hosts = Array.from(new Set([network.host, ...network.hosts, "0.0.0.0"]));
     return (
         <>
             <h2>网络与移动访问</h2>
@@ -27,7 +27,7 @@ export default function Network({
                     <strong>客户端设备通道</strong>
                     <p>
                         当前监听 {data.endpoint}
-                        。只向可信测试机开放端口。环境变量指定的字段不可修改。
+                        。只向可信测试机开放端口。启动参数或环境变量指定的字段不可修改。
                     </p>
                     <form
                         key={`${network.host}:${network.port}`}
@@ -50,10 +50,15 @@ export default function Network({
                                 defaultValue={network.host}
                             >
                                 {hosts.map(host => (
-                                    <option key={host}>{host}</option>
+                                    <option key={host} value={host}>
+                                        {host === "0.0.0.0" ? "0.0.0.0 · 所有 IPv4 网卡" : host}
+                                    </option>
                                 ))}
                             </select>
                         </label>
+                        <small>
+                            所有网卡包括公网和虚拟网卡。请用防火墙限制来源。管理页始终仅本机可用。
+                        </small>
                         <label>
                             设备通道端口
                             <input

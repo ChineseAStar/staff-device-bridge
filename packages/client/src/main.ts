@@ -8,6 +8,7 @@ import { hostname } from "node:os";
 import { once } from "node:events";
 import pkg from "../package.json" with { type: "json" };
 import { adb, portNumber } from "../../../shared/adb.js";
+import { enableStop, rememberServer, requestStop } from "./local.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     fastbootPrefix,
@@ -21,31 +22,56 @@ import {
 
 const command = process.argv[2];
 if (command === "status" || command === "wait-ready") process.exit(await query(command));
-const { values } = parseArgs({
-    options: {
-        server: { type: "string" },
-        pin: { type: "string" },
-        name: { type: "string", default: hostname() },
-        "adb-port": { type: "string" },
-        help: { type: "boolean" },
-        version: { type: "boolean" },
-    },
-});
-if (values.version) {
-    console.log(pkg.version);
-    process.exit(0);
+function clientOptions() {
+    const shutdown = command === "stop";
+    const { values } = parseArgs({
+        args: process.argv.slice(shutdown ? 3 : 2),
+        options: {
+            server: { type: "string" },
+            pin: { type: "string" },
+            name: { type: "string" },
+            "adb-port": { type: "string" },
+            help: { type: "boolean", short: "h" },
+            version: { type: "boolean", short: "v" },
+        },
+    });
+    if (values.help || values.version) {
+        console.log(values.help ? usage : pkg.version);
+        process.exit(0);
+    }
+    const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
+    if (shutdown) {
+        if (values.server !== undefined || values.pin !== undefined || values.name !== undefined)
+            throw Error("stop only accepts --adb-port");
+        return { shutdown: true as const, adbPort };
+    }
+    const endpoint = /^([\w.-]+)(?::(\d+))?$/.exec(values.server ?? "");
+    if (!endpoint || endpoint[1] === "0.0.0.0")
+        throw Error("Specify --server HOST[:PORT] with a reachable host address");
+    const name = values.name ?? hostname();
+    if (!/^[-\w.]{1,64}$/.test(name))
+        throw Error("Invalid --name (1-64 letters, digits, dots, hyphens or underscores)");
+    if (values.pin !== undefined && !/^[a-f\d]{64}$/i.test(values.pin))
+        throw Error("Invalid --pin; use the SHA256 from staff-device-server --show-pin");
+    return {
+        shutdown: false as const,
+        adbPort,
+        host: endpoint[1].toLowerCase(),
+        port: portNumber(endpoint[2], 9528),
+        name,
+        pin: values.pin?.toLowerCase(),
+    };
 }
-if (values.help || !values.server || !values.pin) {
-    console.error(usage);
-    process.exit(values.help ? 0 : 1);
+let options;
+try {
+    options = clientOptions();
+} catch (error) {
+    console.error(`staff-device-client: ${(error as Error).message}. Use --help for usage.`);
+    process.exit(1);
 }
-const { name, pin } = values;
-const endpoint = /^([\w.-]+):(\d+)$/.exec(values.server);
-if (!endpoint || !/^[-\w.]{1,64}$/.test(name) || !/^[a-f\d]{64}$/i.test(pin))
-    throw Error("Invalid server, name or fingerprint");
-const host = endpoint[1];
-const port = portNumber(endpoint[2], 9528);
-const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
+if (options.shutdown) process.exit(await requestStop(options.adbPort));
+const { host, port, adbPort, name } = options;
+let serverPin = options.pin;
 const local = (...args: string[]) => adb(adbPort, ...args);
 const run = promisify(execFile);
 async function fastboot(action: "connect" | "disconnect", target: string) {
@@ -72,9 +98,17 @@ function report(message: string) {
 function open(device: string | null, ready: (socket: TLSSocket) => void) {
     // A self-signed server is authenticated by its exact pinned certificate, before any application data.
     const socket = connect({ host, port, minVersion: "TLSv1.3", rejectUnauthorized: false }, () => {
-        if (fingerprint(socket.getPeerCertificate().raw) !== pin!.toLowerCase()) {
+        try {
+            const received = fingerprint(socket.getPeerCertificate().raw);
+            if (!serverPin) {
+                rememberServer(`${host}:${port}`, received);
+                serverPin = received;
+            }
+            if (received !== serverPin)
+                throw Error("Certificate mismatch. Verify --pin on the host.");
+        } catch (error) {
             socket.destroy();
-            report("Certificate mismatch. Verify --pin on the host.");
+            report((error as Error).message);
             void stop(1);
             return;
         }
@@ -186,6 +220,7 @@ class Endpoint {
     }
 }
 function update(input: unknown) {
+    if (stopping) return;
     const { v = 1, state, devices } = input as Update;
     if (v !== protocolVersion) {
         report(`Incompatible server protocol. Expected v${protocolVersion}.`);
@@ -237,6 +272,7 @@ function dial() {
         lastUpdate = Date.now();
         messages(stream, update);
         const beat = setInterval(() => {
+            if (stopping) return;
             if (Date.now() - lastUpdate > 20000) stream.destroy();
             else stream.write("\n");
         }, 5000);
@@ -251,11 +287,25 @@ function dial() {
         setTimeout(dial, 3000);
     });
 }
-async function stop(code: number) {
-    if (stopping) return;
+async function stop(code: number, reply?: Socket) {
+    if (stopping) return reply?.destroy();
     stopping = true;
-    control?.destroy();
-    await Promise.all([...listeners.values()].map(e => e.close()));
+    const current = control;
+    // EOT distinguishes a deliberate shutdown from a reconnectable network drop.
+    const closing = [...listeners.values()].map(e => e.close());
+    if (code === 0 && current?.writable && latest) {
+        current.setTimeout(1500, () => current.destroy());
+        closing.push(
+            once(current, "close").then(
+                () => {},
+                () => {},
+            ),
+        );
+        current.end("\x04");
+    } else current?.destroy();
+    await Promise.all(closing);
+    if (reply && !reply.destroyed)
+        await new Promise<void>(resolve => reply.end("stopped", resolve));
     process.exit(code);
 }
 // The lock can be reached by other local users. Never send credentials, the
@@ -294,6 +344,11 @@ await once(lock, "listening").catch(() => {
 });
 process.on("SIGTERM", () => void stop(0));
 process.on("SIGINT", () => void stop(0));
+await enableStop(adbPort, reply => void stop(0, reply)).catch(() => {
+    console.error(
+        "Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions or use SIGTERM.",
+    );
+});
 try {
     await local("start-server");
     if (

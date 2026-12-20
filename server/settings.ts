@@ -37,20 +37,29 @@ export interface ToolSettings {
     detect(): Promise<ToolsView>;
 }
 
-function addresses() {
-    const addresses = new Set(["127.0.0.1"]);
-    for (const info of Object.values(networkInterfaces()).flat()) {
-        if (
-            info?.family === "IPv4" &&
-            /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(info.address)
-        )
-            addresses.add(info.address);
+export function ipv4Interfaces() {
+    const interfaces = new Map<string, string>();
+    for (const [name, records] of Object.entries(networkInterfaces())) {
+        for (const info of records ?? []) {
+            if (info.family === "IPv4" && info.address !== "0.0.0.0")
+                interfaces.set(info.address, name);
+        }
     }
-    return Array.from(addresses);
+    if (!interfaces.has("127.0.0.1")) interfaces.set("127.0.0.1", "loopback");
+    return Array.from(interfaces, ([host, name]) => ({ host, name }));
 }
-export function validateListener(listener: Listener) {
+function addresses() {
+    return ipv4Interfaces()
+        .map(i => i.host)
+        .filter(
+            host =>
+                host === "127.0.0.1" || /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(host),
+        );
+}
+export function validateListener(listener: Listener, allowWildcard = false) {
     if (
-        !addresses().includes(listener?.host) ||
+        (!addresses().includes(listener?.host) &&
+            !(allowWildcard && listener?.host === "0.0.0.0")) ||
         !Number.isInteger(listener.port) ||
         listener.port < 1024 ||
         listener.port > 65535
@@ -89,8 +98,8 @@ async function readSettings(path: string) {
     if (!data || typeof data !== "object" || Array.isArray(data))
         throw Error(`配置应为 JSON 对象: ${path}`);
     const { deviceHost, devicePort, ...config } = { ...defaults, ...data };
-    if (typeof deviceHost !== "string" || !isIPv4(deviceHost) || deviceHost === "0.0.0.0")
-        throw Error(`请在 ${path} 中指定具体的本机 IPv4`);
+    if (typeof deviceHost !== "string" || !isIPv4(deviceHost))
+        throw Error(`请在 ${path} 中指定有效的监听 IPv4`);
     if (!Number.isInteger(devicePort) || devicePort < 1 || devicePort > 65535)
         throw Error("无效的设备端口");
     return { deviceHost, devicePort, config: toolConfig(config) };
@@ -242,7 +251,7 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
         const config = next ?? saved.config;
         for (const name of names) {
             if (env[name] && config[name] !== saved.config[name])
-                throw Error(`${name} 已由环境变量指定`);
+                throw Error(`${name} 已由启动参数或环境变量指定`);
         }
         const adb = await executable("adb", config.adb, env.adb);
         const fastboot = await executable("fastboot", config.fastboot, env.fastboot, adb);
@@ -316,13 +325,13 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
         },
         saveNetwork(listener) {
             return serialize(async () => {
-                validateListener(listener);
+                validateListener(listener, true);
                 const { host, port, hostLocked, portLocked } = tools.network;
                 if (
                     (hostLocked && listener.host !== host) ||
                     (portLocked && listener.port !== port)
                 )
-                    throw Error("监听地址或端口由环境变量指定");
+                    throw Error("监听地址或端口由启动参数或环境变量指定");
                 const saved = await readSettings(path);
                 const nextHost = hostLocked ? saved.deviceHost : listener.host;
                 const nextPort = portLocked ? saved.devicePort : listener.port;
