@@ -168,8 +168,8 @@ staff-device-client wait-ready --device DEVICE_ID --timeout 180 --json
 两个软件版本独立，控制协议均为 v1。服务端拒绝不匹配的握手，客户端兼容未返回版本字段的早期 v1 服务端。更改协议时需验证兼容性，不按软件版本号强制两端一致。
 
 - 分支和 PR 在 Ubuntu、Windows 上检查类型、格式、实际 npm 包文件、仓库外的 npx 启动，并在隔离环境中用打包后的程序验证 Web、内置投屏文件、审批、断线重连和撤权，不连接真机。普通提交不发布。
-- 首次开通由 npm 包所有者确认名称、版本并单独执行。分别为两个包配置 `ChineseAStar/staff-device-bridge` 的 Trusted Publisher，工作流为 `publish-server.yml` / `publish-client.yml`，环境为 `npm-server` / `npm-client`，只允许暂存发布。保护发布标签和对应 GitHub 环境，不在仓库保存 npm Token。
-- 发布前同步目标工作区版本、锁文件和示例。只在明确批准后给 `codex-cloud` 已包含的提交打对应标签：`server-vX.Y.Z` 或 `client-vX.Y.Z` 走 `latest`，带 `-beta.N` 后缀走 `beta`。工作流验证标签和两种系统上的打包结果，使用 OIDC 将已测试的 Ubuntu tarball 提交至 npm 待审批区，由包所有者复核后批准。不会自动审批。
+- 两个包在 npm 的 Trusted Publisher 中分别授权 `ChineseAStar/staff-device-bridge` 的 `publish-server.yml`（环境 `npm-server`）和 `publish-client.yml`（环境 `npm-client`）。两者都要允许 `npm publish`，仅允许暂存不足以直接发版。无需长期 npm Token 或单独的 `npm dist-tag` 权限。限制发布标签的创建权限，发布环境不设人工审批。
+- 发布前同步目标工作区版本、锁文件和示例。只给 `codex-cloud` 已包含的提交打对应版本标签：`server-vX.Y.Z` 或 `client-vX.Y.Z` 走 `latest`，带 `-beta.N` 后缀走 `beta`。**推送标签即触发公开发布**：标签和双平台验证通过后，工作流通过 OIDC 直接发布已验证的 Ubuntu 安装包，并核对 npm 公开版本的完整性。无需再到 npm 点击审批。若发布后的核对失败，先检查公开版本，不要重复发布。
 
 ## 许可
 
