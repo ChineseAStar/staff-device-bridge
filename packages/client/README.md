@@ -1,12 +1,14 @@
 # staff-device-client
 
-A standalone Node.js 24+ client for Staff Device. Requires Android Platform Tools (`adb` in PATH or `ADB_PATH`). No Chat AI or MCP dependency. Intended for a dedicated Linux container or Windows test environment.
+A standalone Node.js 24+ client for [Staff Device Bridge](https://github.com/ChineseAStar/staff-device-bridge). Requires Android Platform Tools (`adb` in PATH or `ADB_PATH`). No runtime npm dependencies. Intended for a dedicated Linux container or Windows test environment.
 
-Use a verified local package from the operator. Only after an official release and publisher verification, the equivalent pinned command starts with `npx staff-device-client@0.3.0` instead.
+After checking the publisher and release, run in a dedicated environment:
 
 ```sh
-npx --offline -y --package ./staff-device-client-0.3.0.tgz staff-device-client --server HOST:9528 --pin CERTIFICATE_SHA256_HEX --name test-1
+npx -y staff-device-client@0.4.0 --server HOST:9528 --pin CERTIFICATE_SHA256_HEX --name test-1
 ```
+
+Before public release, replace `npx -y staff-device-client@0.4.0` with `npx --offline -y --package ./staff-device-client-0.4.0.tgz staff-device-client` using a verified tarball. Use `--help` or `--version` without starting ADB.
 
 Get the host and certificate pin from the operator over a trusted channel. Compare the **client** fingerprint printed to stderr with the pending request in the local management page before approving. Leave this process running. After approval, use `adb devices` and `adb -s 127.0.0.1:PORT shell`. Each authorized device has a separate loopback address. No private keys are installed, and a new process needs new approval.
 

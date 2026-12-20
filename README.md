@@ -1,8 +1,22 @@
-# Staff Device
+# Staff Device Bridge
 
-将办公电脑上已授权的 Android 手机接入独立测试环境。不需要 Chat AI、Staff MCP、SSH 转发或 USB/IP。服务端运行本机管理页和独立 TLS 端口；一个 Client 进程只为批准的设备创建本地 ADB 入口。两端都使用原版 Platform Tools。
+将办公电脑上已授权的 Android 设备接入远程 Docker、开发或自动化测试环境。使用原版 ADB 和 Fastboot，不需要将 USB 或整台电脑的 ADB Server 暴露给客户端。服务端提供本机 Web 控制台、独立投屏、设备分配和重启就绪检测。一个客户端进程只为批准的设备创建本地入口。
 
-## 先在本机看手机
+## 快速开始
+
+两端需要 Node.js 24+ 和 Android Platform Tools。请先核实 npm 上的发布者和版本。**未发布时使用下方本地包或源码，不要安装未验证的同名包。** 首次使用 Server 时 npm 需能获取运行依赖。
+
+```sh
+# 接入手机的电脑（Windows / Ubuntu）
+npx staff-device-server@0.4.0
+
+# 独立的测试环境，用服务端输出的真实参数替换 HOST 和 HEX
+npx -y staff-device-client@0.4.0 --server HOST:9528 --pin HEX --name test-1
+```
+
+服务端默认仅监听本机。需要跨主机接入时，先按下文配置内网地址。**只分享 `Client:` 参数，不分享 `Admin:` 链接。** 在管理页核对指纹并授权后，在测试环境使用 `adb devices` 查看设备。两个命令均支持 `--help`、`--version`。
+
+## 从源码运行
 
 在接手机的电脑上，进入有 `package.json` 的项目根目录。已经装好依赖、构建完成的副本只需 `npm start`。全新源码使用 Node.js 24 和 npm，第一次先执行：
 
@@ -17,7 +31,7 @@ npm start
 ### 工具发现与一次性设置
 
 - 服务端启动时打印实际使用的路径。默认从 `PATH`、Android SDK 的 `platform-tools` 目录（`ANDROID_HOME`、`ANDROID_SDK_ROOT`、用户默认 SDK 路径）查找 ADB 和 Fastboot，也在 ADB 同目录找 Fastboot。Windows 需 USB 驱动，Linux 需设备访问权限。缺少工具不会阻止管理页启动。
-- 可选投屏使用官方 `scrcpy-server-v3.3.3`，不是桌面端 `scrcpy`。可直接放在 `tools/scrcpy-server-v3.3.3` 或个人设置目录下，也会检查 `PATH` 和 Linux 常用安装目录中的 `scrcpy-server`。程序只使用与固定版本校验值一致的文件，不自动下载或执行未知文件。
+- Server 包已内置管理页面和官方 `scrcpy-server-v3.3.3`，不需要安装桌面版 scrcpy、Java 或 Next.js。指定文件路径时仅使用通过固定 SHA256 校验的文件。自动模式优先使用内置文件，再检查个人设置目录、`tools`、`PATH` 和 Linux 常用安装目录；运行时不下载手机程序。
 - 首次运行生成 `~/.staff-device/settings.json`（具体路径见启动日志）。通常不用编辑。未识别时填入对应文件的完整路径，保存后重启服务即可；空字符串表示自动查找。`fastboot` 或 `scrcpy` 可设为 `false` 禁用。已有的 `ADB_PATH`、`FASTBOOT_PATH`、`SCRCPY_SERVER_PATH`、`DEVICE_HOST` 环境变量仍优先，不需要设置。
 
 ```json
@@ -48,10 +62,17 @@ npm start
 
 ## 在测试环境运行 Client
 
-Client 的独立 npm 工作区是 `packages/client`，没有运行时 npm 依赖。未发布前在仓库根执行 `npm pack -w packages/client`，将生成的 `.tgz` 传给测试环境。**不要在未核对包名和发布者时从公共 npm 安装同名包。**
+Client 没有运行时 npm 依赖。未发布时，在已执行 `npm ci` 的仓库根目录运行以下打包命令。将对应 `.tgz` 交给各自的运行环境。
 
 ```sh
-npx --offline -y --package ./staff-device-client-0.3.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
+npm pack -w packages/server
+npm pack -w packages/client
+
+# 办公电脑
+npx -y --package ./staff-device-server-0.4.0.tgz staff-device-server
+
+# 测试环境
+npx --offline -y --package ./staff-device-client-0.4.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
 ```
 
 也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端身份只在内存，进程重建需重新审批。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
@@ -88,12 +109,18 @@ npx --offline -y --package ./staff-device-client-0.3.0.tgz staff-device-client -
 - Fastboot：先批准基础 Fastboot 权限，再按需批准 `oem `、`odm:`、`vendor:` 开头的诊断请求，例如 `oem get-version`。仅这些扩展经服务端可选的 `usb` 模块访问标准 Fastboot bulk 接口，支持 `INFO`、`TEXT`、`OKAY`、`FAIL` 响应，不支持 `DATA` 阶段、私有 USB 协议或任意透传。基础查询、重启仍使用宿主机 Fastboot 工具，不依赖此模块。模块加载成功不代表系统驱动或 USB 权限允许访问。
 - 修改或清除扩展会断开受影响的协议通道，包括其上的普通会话；基础权限仍在时可重连。撤销设备分配会清除对应扩展；撤销基础 Fastboot 权限或禁用工具也会清除 Fastboot 扩展，重新启用不会恢复。已发给设备的请求不能撤回。
 
-验证范围：三星 SM-S9260 真机验证过普通 ADB 重启恢复和 Android 只读自检。Bootloader/Fastbootd 往返及厂商请求使用原版工具和模拟设备验证，不能据此认定真实 USB 引导模式、Windows 驱动或某厂商定制版工具兼容。
+验证范围：Android 真机验证过普通 ADB 重启恢复和 Android 只读自检。Bootloader/Fastbootd 往返及厂商请求使用原版工具和模拟设备验证，不能据此认定真实 USB 引导模式、Windows 驱动或某厂商定制版工具兼容。
 
 ## 开发和发布
 
-`server` 是 Node 服务，`web` 是 Next.js App Router 静态导出，`shared` 是管理类型、ADB 调用和通信协议。`npm run typecheck`、`npm run format:check`、`npm run build` 在根目录执行。构建产物不提交。修改 Web 后重新构建；生产不需要额外 Next.js 进程。
+根包私有。`server/` 和 `packages/client/src/` 为两个入口，`shared/` 由构建脚本分别打入两个包。`packages/server` 还包含 `web/` 的 Next.js 静态导出和 scrcpy-server。只构建单端可执行 `npm run build:server` 或 `npm run build:client`。Server 构建时优先使用仓库内 `tools/scrcpy-server-v3.3.3`，否则从官方 GitHub Release 获取，校验不符则构建失败。内网构建可事先准备该文件。构建产物、用户配置和证书不提交。
 
-根包为私有。只有 `packages/client` 预留公开发布，`prepack` 将共享代码打进一个带 shebang 的 JS。发布前确认 npm 包名归属、首次发布权限、GitHub 环境 `npm-client` 的审批与 tag 保护，以及 npm Trusted Publisher 的仓库和工作流 `publish-client.yml`。不要提交 npm Token。若尚未建立 npm 包或信任关系，需由所有者先完成首次开通。
+两个软件版本独立，控制协议均为 v1。服务端拒绝不匹配的握手，客户端兼容未返回版本字段的早期 v1 服务端。更改协议时需验证兼容性，不按软件版本号强制两端一致。
 
-仅在明确授权发布后更新客户端版本和根锁文件、同步示例，提交至 `codex-cloud`。推送 `client-vX.Y.Z` 标签会触发 `.github/workflows/publish-client.yml`：检查提交归属及版本、打包、核对文件清单、离线 npx 冒烟，再经独立 OIDC job 发布同一 tarball。普通分支提交、服务端构建不会发布。成功后按客户端 README 固定版本使用。
+- 分支和 PR 在 Ubuntu、Windows 上检查类型、格式、实际 npm 包文件和仓库外的 npx 启动，不连接真机。普通提交不发布。
+- 首次开通由 npm 包所有者确认名称、版本并单独执行。分别为两个包配置 `ChineseAStar/staff-device-bridge` 的 Trusted Publisher，工作流为 `publish-server.yml` / `publish-client.yml`，环境为 `npm-server` / `npm-client`，只允许暂存发布。保护发布标签和对应 GitHub 环境，不在仓库保存 npm Token。
+- 发布前同步目标工作区版本、锁文件和示例。只在明确批准后给 `codex-cloud` 已包含的提交打对应标签：`server-vX.Y.Z` 或 `client-vX.Y.Z` 走 `latest`，带 `-beta.N` 后缀走 `beta`。工作流验证标签和两种系统上的打包结果，使用 OIDC 将已测试的 Ubuntu tarball 提交至 npm 待审批区，由包所有者复核后批准。不会自动审批。
+
+## 许可
+
+本项目使用 Apache-2.0，见 [LICENSE](LICENSE)。内置的官方 scrcpy-server 未经修改，版权及许可见 [scrcpy-LICENSE.txt](packages/server/scrcpy-LICENSE.txt)。Web 所用第三方组件的许可随 Server 包分发。

@@ -1,0 +1,41 @@
+{
+    "name": "staff-device-server",
+    "version": "0.4.0",
+    "type": "module",
+    "description": "Staff Device Bridge host for sharing Android devices with ADB, Fastboot and a local Web console",
+    "license": "Apache-2.0",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/ChineseAStar/staff-device-bridge.git",
+        "directory": "packages/server"
+    },
+    "bin": {
+        "staff-device-server": "dist/main.js"
+    },
+    "engines": {
+        "node": ">=24"
+    },
+    "files": [
+        "dist/main.js",
+        "dist/web",
+        "dist/assets",
+        "dist/THIRD-PARTY-NOTICES.txt",
+        "scrcpy-LICENSE.txt"
+    ],
+    "scripts": {
+        "build": "cd ../.. && next build web --webpack && node scripts/build.mjs server",
+        "prepack": "npm run build"
+    },
+    "dependencies": {
+        "@yume-chan/adb": "2.6.4",
+        "@yume-chan/adb-scrcpy": "2.3.2",
+        "@yume-chan/adb-server-node-tcp": "2.5.2",
+        "@yume-chan/scrcpy": "2.3.0",
+        "@yume-chan/stream-extra": "2.6.1",
+        "selfsigned": "5.5.0",
+        "ws": "8.23.4"
+    },
+    "optionalDependencies": {
+        "usb": "2.19.2"
+    }
+}

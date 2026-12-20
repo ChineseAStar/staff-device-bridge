@@ -8,3 +8,4 @@ out/
 .env*
 web/next-env.d.ts
 /tools/scrcpy-server-v*
+/packages/*/LICENSE

@@ -1,3 +1,6 @@
+#!/usr/bin/env node
+import { parseArgs } from "node:util";
+import pkg from "../packages/server/package.json" with { type: "json" };
 import { createServer } from "node:tls";
 import { X509Certificate, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -8,10 +11,27 @@ import { loadSettings } from "./settings.js";
 import { Devices } from "./devices.js";
 import { Sessions } from "./session.js";
 import { portNumber } from "../shared/adb.js";
-import { fingerprint } from "../shared/wire.js";
+import { fingerprint, protocolVersion } from "../shared/wire.js";
 import { usbAvailable } from "./fastboot-usb.js";
 import { admin } from "./admin.js";
 
+const { values } = parseArgs({
+    options: { help: { type: "boolean" }, version: { type: "boolean" } },
+});
+if (values.version) {
+    console.log(pkg.version);
+    process.exit(0);
+}
+if (values.help) {
+    console.log(`Usage: staff-device-server [--help] [--version]
+
+Start Staff Device Bridge and open the private Admin URL on this computer.
+Settings: STAFF_DEVICE_HOME (default ~/.staff-device)
+Listeners: WEB_PORT (loopback, 9527), DEVICE_HOST (127.0.0.1), DEVICE_PORT (9528)
+Optional tool overrides: ADB_PATH, FASTBOOT_PATH, SCRCPY_SERVER_PATH`);
+    process.exit(0);
+}
+console.log(`Staff Device Bridge Server ${pkg.version} (protocol v${protocolVersion})`);
 const home = resolve(process.env.STAFF_DEVICE_HOME || resolve(homedir(), ".staff-device"));
 async function identity() {
     await mkdir(home, { recursive: true, mode: 0o700 });
@@ -21,7 +41,7 @@ async function identity() {
     } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
-    const pems = await generate([{ name: "commonName", value: "Staff Device" }], {
+    const pems = await generate([{ name: "commonName", value: "Staff Device Bridge" }], {
         keyType: "ec",
         algorithm: "sha256",
         notAfterDate: new Date(Date.now() + 3650 * 86400000),

@@ -1,62 +1,35 @@
-name: Publish Staff Device client
+name: Stage Staff Device Bridge client
 on:
     push:
         tags: ["client-v*"]
 permissions:
     contents: read
 concurrency:
-    group: publish-${{ github.ref }}
+    group: stage-${{ github.ref }}
     cancel-in-progress: false
 jobs:
-    pack:
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@v4
-              with:
-                  fetch-depth: 0
-                  persist-credentials: false
-            - uses: actions/setup-node@v4
-              with:
-                  node-version: "24"
-            - name: Check branch, package and tag
-              run: |
-                  git merge-base --is-ancestor "$GITHUB_SHA" origin/codex-cloud
-                  node --input-type=commonjs <<'JS'
-                  const assert = require('node:assert/strict');
-                  const pkg = require('./packages/client/package.json');
-                  const locked = require('./package-lock.json').packages['packages/client'];
-                  assert.equal(pkg.name,'staff-device-client');
-                  assert.match(pkg.version,/^\d+\.\d+\.\d+$/);
-                  assert.equal(locked.version,pkg.version);
-                  assert.equal(process.env.GITHUB_REF_NAME,'client-v'+pkg.version);
-                  JS
-            - run: npm ci
-            - run: npm run typecheck && npm run format:check
-            - name: Pack and verify the actual artifact
-              run: |
-                  npm pack --workspace packages/client --pack-destination "$RUNNER_TEMP"
-                  cd "$RUNNER_TEMP"
-                  mv staff-device-client-*.tgz client.tgz
-                  diff <(printf '%s\n' package/README.md package/dist/main.js package/package.json) <(tar tzf client.tgz | LC_ALL=C sort)
-                  npx --offline -y --package "$PWD/client.tgz" staff-device-client --help
-            - uses: actions/upload-artifact@v4
-              with:
-                  name: client
-                  path: ${{ runner.temp }}/client.tgz
-                  if-no-files-found: error
-    publish:
-        needs: pack
+    verify:
+        uses: ./.github/workflows/ci.yml
+        with:
+            package: client
+    stage:
+        if: github.repository == 'ChineseAStar/staff-device-bridge'
+        needs: verify
         runs-on: ubuntu-latest
         environment: npm-client
         permissions:
             contents: read
             id-token: write
         steps:
-            - uses: actions/download-artifact@v4
-              with:
-                  name: client
-            - uses: actions/setup-node@v4
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
               with:
                   node-version: "24"
-                  registry-url: https://registry.npmjs.org/
-            - run: npm publish ./client.tgz --access public --provenance --ignore-scripts
+                  package-manager-cache: false
+            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: client
+            - name: Stage the verified tarball for owner approval on npm
+              run: |
+                  tag=latest
+                  if [[ "$GITHUB_REF_NAME" == *-beta.* ]]; then tag=beta; fi
+                  npm stage publish ./client.tgz --access public --tag "$tag" --provenance --ignore-scripts

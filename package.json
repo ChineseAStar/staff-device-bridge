@@ -1,32 +1,25 @@
 {
-    "name": "staff-device",
+    "name": "staff-device-bridge",
     "private": true,
     "type": "module",
     "engines": {
         "node": ">=24"
     },
     "workspaces": [
-        "packages/client"
+        "packages/client",
+        "packages/server"
     ],
     "scripts": {
-        "build": "npm run build:client && tsc -p tsconfig.json && next build web --webpack",
+        "build": "npm run typecheck && npm run build:client && npm run build:server",
+        "build:server": "npm run build -w packages/server",
         "build:client": "npm run build -w packages/client",
-        "start": "node dist/server/main.js",
+        "start": "node packages/server/dist/main.js",
         "typecheck": "tsc --noEmit && tsc --noEmit -p web && tsc --noEmit -p packages/client",
         "format": "prettier --write .",
         "format:check": "prettier --check ."
     },
-    "dependencies": {
-        "@yume-chan/adb": "2.6.4",
-        "@yume-chan/adb-scrcpy": "2.3.2",
-        "@yume-chan/adb-server-node-tcp": "2.5.2",
-        "@yume-chan/scrcpy": "2.3.0",
-        "@yume-chan/scrcpy-decoder-webcodecs": "2.5.3",
-        "@yume-chan/stream-extra": "2.6.1",
-        "selfsigned": "5.5.0",
-        "ws": "8.23.4"
-    },
     "devDependencies": {
+        "@yume-chan/scrcpy-decoder-webcodecs": "2.5.3",
         "@types/node": "24.19.5",
         "@types/react": "19.3.4",
         "@types/react-dom": "19.3.0",
@@ -38,7 +31,5 @@
         "react-dom": "19.3.1",
         "typescript": "5.9.3"
     },
-    "optionalDependencies": {
-        "usb": "2.19.2"
-    }
+    "license": "Apache-2.0"
 }

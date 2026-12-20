@@ -5,6 +5,7 @@ import {
     fastbootPrefix,
     fingerprint,
     proof,
+    protocolVersion,
     messages,
     writeMessage,
 } from "../shared/wire.js";
@@ -27,7 +28,7 @@ function clearBootExtensions(lease: Lease, device: string) {
 function authenticate(socket: TLSSocket, input: unknown) {
     const h = input as Hello;
     if (
-        h?.v !== 1 ||
+        h?.v !== protocolVersion ||
         typeof h.key !== "string" ||
         typeof h.signature !== "string" ||
         typeof h.name !== "string" ||
@@ -178,7 +179,7 @@ export class Sessions {
         this.leases.delete(id);
         for (const stream of lease.streams.values()) stream.close();
         if (lease.online) {
-            writeMessage(lease.control, { state: "revoked", devices: [] });
+            writeMessage(lease.control, { v: protocolVersion, state: "revoked", devices: [] });
             lease.control.end();
         }
     }
@@ -199,6 +200,7 @@ export class Sessions {
             }
             if (!lease.online) continue;
             writeMessage(lease.control, {
+                v: protocolVersion,
                 state: lease.devices.length ? "approved" : "pending",
                 devices: lease.devices.map(id => {
                     const transport = this.transport(lease, id);

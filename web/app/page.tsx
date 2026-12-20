@@ -191,7 +191,7 @@ export default function Home() {
     return (
         <main>
             <header className="row">
-                <h1>Staff Device</h1>
+                <h1>Staff Device Bridge</h1>
                 <span className={data?.adbOnline && !fault ? "tag ok" : "tag"}>
                     {fault
                         ? "管理连接异常"
@@ -318,7 +318,7 @@ export default function Home() {
                                     暂无接入申请。
                                     {data.limited
                                         ? "本次只开放指定的测试环境。"
-                                        : "启动 Staff Device Client 后，在这里批准设备访问。"}
+                                        : "启动 Staff Device Bridge Client 后，在这里批准设备访问。"}
                                 </p>
                             )}
                             <div className="grid">

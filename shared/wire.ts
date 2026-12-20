@@ -1,15 +1,23 @@
 import { createHash } from "node:crypto";
 import type { TLSSocket } from "node:tls";
 
-export type Hello = { v: 1; key: string; name: string; device: string | null; signature: string };
+export const protocolVersion = 1;
+export type Hello = {
+    v: typeof protocolVersion;
+    key: string;
+    name: string;
+    device: string | null;
+    signature: string;
+};
 export type Attached = { id: string; online: boolean; fastboot?: boolean; status?: string };
 // Fastboot uses its own signed channel name. Older clients see ADB offline.
 export const fastbootPrefix = "fastboot:";
-export type Update = { state: "pending" | "approved" | "revoked"; devices: Attached[] };
+// Early v1 servers omit v from control updates.
+export type Update = { v?: number; state: "pending" | "approved" | "revoked"; devices: Attached[] };
 export const fingerprint = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 export function proof(socket: TLSSocket, name: string, device: string | null) {
     const context = Buffer.from(JSON.stringify([name, device]));
-    return socket.exportKeyingMaterial(32, "EXPORTER-staff-device-v1", context);
+    return socket.exportKeyingMaterial(32, `EXPORTER-staff-device-v${protocolVersion}`, context);
 }
 export function writeMessage(socket: TLSSocket, message: Hello | Update) {
     socket.write(JSON.stringify(message) + "\n");

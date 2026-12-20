@@ -6,11 +6,13 @@ import { connect, type TLSSocket } from "node:tls";
 import { parseArgs, promisify } from "node:util";
 import { hostname } from "node:os";
 import { once } from "node:events";
+import pkg from "../package.json" with { type: "json" };
 import { adb, portNumber } from "../../../shared/adb.js";
 import {
     fastbootPrefix,
     fingerprint,
     proof,
+    protocolVersion,
     messages,
     writeMessage,
     type Update,
@@ -23,8 +25,13 @@ const { values } = parseArgs({
         name: { type: "string", default: hostname() },
         "adb-port": { type: "string" },
         help: { type: "boolean" },
+        version: { type: "boolean" },
     },
 });
+if (values.version) {
+    console.log(pkg.version);
+    process.exit(0);
+}
 if (values.help || !values.server || !values.pin) {
     console.error(
         "Usage: staff-device-client --server HOST:PORT --pin SHA256_HEX [--name NAME] [--adb-port 5037]",
@@ -70,7 +77,7 @@ function open(device: string | null, ready: (socket: TLSSocket) => void) {
         }
         socket.setTimeout(device ? 0 : 20000);
         const signature = sign(null, proof(socket, name, device), privateKey).toString("base64");
-        writeMessage(socket, { v: 1, name, device, key, signature });
+        writeMessage(socket, { v: protocolVersion, name, device, key, signature });
         ready(socket);
     });
     socket.setTimeout(10000, () => socket.destroy());
@@ -169,7 +176,12 @@ class Endpoint {
     }
 }
 function update(input: unknown) {
-    const { state, devices } = input as Update;
+    const { v = 1, state, devices } = input as Update;
+    if (v !== protocolVersion) {
+        report(`Incompatible server protocol. Expected v${protocolVersion}.`);
+        void stop(1);
+        return;
+    }
     if (state === "revoked") {
         report("Access revoked");
         void stop(0);
@@ -273,5 +285,6 @@ try {
     console.error("Cannot start local adb. Check Platform Tools, ADB_PATH and --adb-port.");
     process.exit(1);
 }
+console.error(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);
 console.error(`Client ${name} SHA256 ${fingerprint(encoded)}`);
 dial();

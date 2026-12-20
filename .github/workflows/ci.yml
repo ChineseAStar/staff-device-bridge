@@ -1,0 +1,81 @@
+name: Verify Staff Device Bridge
+on:
+    push:
+        branches: ["**"]
+    pull_request:
+    workflow_call:
+        inputs:
+            package:
+                type: string
+                required: true
+permissions:
+    contents: read
+jobs:
+    verify:
+        strategy:
+            matrix:
+                os: [ubuntu-latest, windows-latest]
+        runs-on: ${{ matrix.os }}
+        env:
+            NEXT_TELEMETRY_DISABLED: "1"
+            TARGET: ${{ inputs.package }}
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: "24"
+                  package-manager-cache: false
+            - name: Check release branch and version
+              if: inputs.package != ''
+              run: |
+                  git merge-base --is-ancestor "$GITHUB_SHA" origin/codex-cloud
+                  node --input-type=commonjs <<'JS'
+                  const assert = require('node:assert/strict');
+                  const target = process.env.TARGET;
+                  assert(['client', 'server'].includes(target));
+                  const dir = `packages/${target}`;
+                  const pkg = require(`./${dir}/package.json`);
+                  assert.equal(pkg.name, `staff-device-${target}`);
+                  assert.match(pkg.version, /^\d+\.\d+\.\d+(-beta\.\d+)?$/);
+                  assert.equal(require('./package-lock.json').packages[dir].version, pkg.version);
+                  assert.equal(process.env.GITHUB_REF, `refs/tags/${target}-v${pkg.version}`);
+                  JS
+            - run: npm ci
+            - run: npm run typecheck && npm run format:check
+            - name: Build and run each package outside the checkout
+              run: |
+                  for part in ${TARGET:-client server}; do
+                      name="staff-device-$part"
+                      version=$(node -p "require('./packages/$part/package.json').version")
+                      npm pack --workspace "packages/$part" --pack-destination "$RUNNER_TEMP"
+                      (
+                          cd "$RUNNER_TEMP"
+                          mv "$name-$version.tgz" "$part.tgz"
+                          tar -tzf "$part.tgz" > "$part.list"
+                          printf '%s\n' package/LICENSE package/README.md package/package.json package/dist/main.js > expected
+                          if [[ $part == client ]]; then
+                              diff <(LC_ALL=C sort expected) <(LC_ALL=C sort "$part.list")
+                          else
+                              printf '%s\n' package/scrcpy-LICENSE.txt package/dist/THIRD-PARTY-NOTICES.txt package/dist/web/index.html >> expected
+                              grep -Ex 'package/dist/assets/scrcpy-server-v[0-9.]+' "$part.list"
+                              grep -E 'package/dist/web/_next/static/.+\.js$' "$part.list"
+                              grep -Fvx -f expected "$part.list" | grep -Ev '^package/dist/(assets/scrcpy-server-v[0-9.]+|web/_next/static/[A-Za-z0-9_./-]+\.(js|css))$' > extra || true
+                              test ! -s extra
+                              while read -r file; do grep -Fxq "$file" "$part.list"; done < expected
+                          fi
+                          npx -y --package "./$part.tgz" "$name" --help
+                          test "$(npx --offline -y --package "./$part.tgz" "$name" --version)" = "$version"
+                      )
+                  done
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              if: inputs.package != '' && runner.os == 'Linux'
+              with:
+                  name: ${{ inputs.package }}
+                  path: ${{ runner.temp }}/${{ inputs.package }}.tgz
+                  if-no-files-found: error

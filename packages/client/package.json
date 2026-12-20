@@ -1,8 +1,14 @@
 {
     "name": "staff-device-client",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "type": "module",
-    "description": "Attach approved Staff Device transports to a local Android Debug Bridge server",
+    "description": "Connect approved Staff Device Bridge devices to local Android Platform Tools",
+    "license": "Apache-2.0",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/ChineseAStar/staff-device-bridge.git",
+        "directory": "packages/client"
+    },
     "bin": {
         "staff-device-client": "dist/main.js"
     },
@@ -13,7 +19,7 @@
         "dist/main.js"
     ],
     "scripts": {
-        "build": "esbuild src/main.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/main.js",
+        "build": "node ../../scripts/build.mjs client",
         "prepack": "npm run build"
     }
 }

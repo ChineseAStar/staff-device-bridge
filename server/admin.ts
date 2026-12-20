@@ -38,7 +38,7 @@ export function admin(
 ) {
     const host = `127.0.0.1:${port}`;
     const origin = `http://${host}`;
-    const web = resolve("web/out");
+    const web = resolve(import.meta.dirname, "web");
     const activity: Activity[] = [];
     const previous = new Map<string, string>();
     function log(device: string, message: string) {

@@ -138,7 +138,7 @@ export default function Tools({
                                         ? "服务端使用此工具发现和连接手机。"
                                         : key === "fastboot"
                                           ? "仅支持 USB 设备，需单独授权。禁用将清除已有 Fastboot 授权。"
-                                          : "投屏需要官方 3.3.3 服务端文件。"}
+                                          : "默认使用内置的 scrcpy-server 3.3.3。"}
                                 </small>
                             </article>
                         );

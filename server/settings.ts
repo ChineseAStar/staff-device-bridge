@@ -16,11 +16,10 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:pa
 import { promisify } from "node:util";
 import type { ToolConfig, ToolName, ToolsView } from "../shared/tools.js";
 import { fingerprint } from "../shared/wire.js";
+import scrcpyRelease from "./scrcpy.json" with { type: "json" };
 
-// Keep the discovery version in sync with the scrcpy protocol used by mirror.ts.
-const serverVersion = "3.3.3";
+const { version: serverVersion, sha256: serverDigest } = scrcpyRelease;
 const serverFile = `scrcpy-server-v${serverVersion}`;
-const serverDigest = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0";
 const windows = process.platform === "win32";
 const paths = (process.env.PATH || "").split(delimiter).filter(isAbsolute);
 const run = promisify(execFile);
@@ -128,6 +127,7 @@ async function scrcpyServer(home: string, value: string | false, env?: string) {
     const candidates = override
         ? [override]
         : [
+              resolve(import.meta.dirname, "assets", serverFile),
               join(home, serverFile),
               resolve("tools", serverFile),
               ...paths.map(dir => join(dir, "scrcpy-server")),
