@@ -19,14 +19,15 @@
         "format:check": "prettier --check ."
     },
     "devDependencies": {
-        "@yume-chan/scrcpy-decoder-webcodecs": "2.5.3",
         "@types/node": "24.19.5",
         "@types/react": "19.3.4",
         "@types/react-dom": "19.3.0",
         "@types/ws": "8.18.2",
+        "@yume-chan/scrcpy-decoder-webcodecs": "2.5.3",
         "esbuild": "0.28.2",
         "next": "16.5.3",
         "prettier": "3.10.3",
+        "qrcode.react": "4.2.0",
         "react": "19.3.1",
         "react-dom": "19.3.1",
         "typescript": "5.9.3"

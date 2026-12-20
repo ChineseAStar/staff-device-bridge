@@ -132,6 +132,7 @@ function Permissions({ d, owner, data, submit }: Props & { owner?: ClientView })
 }
 export default function Device({ d, data, submit }: Props) {
     const owner = data.clients.find(c => c.devices.includes(d.id));
+    const occupant = owner ?? data.clients.find(c => c.id === d.occupant);
     const props = { d, data, submit, owner, usbAvailable: data.usbAvailable };
     const [view, setView] = useState<"view" | "control">();
     const [expanded, expand] = useState(false);
@@ -140,14 +141,14 @@ export default function Device({ d, data, submit }: Props) {
     const canMirror = data.mirror && active;
     const control = view === "control";
     const busy = d.controlled && !control;
-    const access = d.paused ? "已暂停远程访问" : owner ? `已分配 · ${owner.name}` : "未分配";
+    const access = d.paused ? "已暂停远程访问" : occupant ? `已分配 · ${occupant.name}` : "未分配";
     function open(mode?: typeof view) {
         if (
             mode === "control" &&
-            owner &&
+            occupant &&
             !d.paused &&
             !confirm(
-                `控制时将断开 ${owner.name} 的设备通道，不会停止手机内部的测试。结束控制后允许重新接入。`,
+                `控制时将断开 ${occupant.name} 的设备通道，不会停止手机内部的测试。结束控制后允许重新接入。`,
             )
         )
             return;
@@ -213,7 +214,7 @@ export default function Device({ d, data, submit }: Props) {
                         key={view}
                         id={d.id}
                         control={control}
-                        owner={control ? owner?.id : undefined}
+                        owner={control ? occupant?.id : undefined}
                     />
                 </div>
             )}
@@ -230,19 +231,25 @@ export default function Device({ d, data, submit }: Props) {
                             />
                         </>
                     )}
-                    <Permissions
-                        key={(owner?.id ?? "") + owner?.fastboot.includes(d.id)}
-                        d={d}
-                        data={data}
-                        owner={owner}
-                        submit={submit}
-                    />
+                    {occupant && !owner ? (
+                        <p>同一手机已通过其他入口分配，请在原入口管理授权。</p>
+                    ) : (
+                        <Permissions
+                            key={(owner?.id ?? "") + owner?.fastboot.includes(d.id)}
+                            d={d}
+                            data={data}
+                            owner={owner}
+                            submit={submit}
+                        />
+                    )}
                     <div className="actions">
                         <button
                             onClick={() => {
                                 if (
                                     !d.paused &&
-                                    !confirm("暂停远程访问？手机内已运行的测试不会自动停止。")
+                                    !confirm(
+                                        "暂停此手机所有入口的远程访问？手机内已运行的测试不会自动停止。",
+                                    )
                                 )
                                     return;
                                 void submit({ op: "pause", device: d.id, paused: !d.paused });

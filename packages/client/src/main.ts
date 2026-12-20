@@ -8,6 +8,7 @@ import { hostname } from "node:os";
 import { once } from "node:events";
 import pkg from "../package.json" with { type: "json" };
 import { adb, portNumber } from "../../../shared/adb.js";
+import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     fastbootPrefix,
     fingerprint,
@@ -18,6 +19,8 @@ import {
     type Update,
 } from "../../../shared/wire.js";
 
+const command = process.argv[2];
+if (command === "status" || command === "wait-ready") process.exit(await query(command));
 const { values } = parseArgs({
     options: {
         server: { type: "string" },
@@ -33,9 +36,7 @@ if (values.version) {
     process.exit(0);
 }
 if (values.help || !values.server || !values.pin) {
-    console.error(
-        "Usage: staff-device-client --server HOST:PORT --pin SHA256_HEX [--name NAME] [--adb-port 5037]",
-    );
+    console.error(usage);
     process.exit(values.help ? 0 : 1);
 }
 const { name, pin } = values;
@@ -59,6 +60,8 @@ const encoded = publicKey.export({ format: "der", type: "spki" });
 const key = encoded.toString("base64");
 const listeners = new Map<string, Endpoint>();
 let control: TLSSocket | undefined;
+let latest: Update | undefined;
+let lastUpdate = 0;
 let stopping = false;
 let status = "";
 function report(message: string) {
@@ -108,6 +111,13 @@ class Endpoint {
             console.error(`${label} endpoint ${this.target} [${key.slice(0, 8)}]`);
             if (this.online) this.ensure();
         });
+    }
+    get address() {
+        return this.target;
+    }
+    get connected() {
+        // A listener (or even an accepted socket) is not a live ADB transport.
+        return this.online && [...this.active].some(s => !s.destroyed && s.bytesWritten > 0);
     }
     private attach(socket: Socket) {
         if (!this.online) {
@@ -189,20 +199,12 @@ function update(input: unknown) {
     }
     if (
         !["pending", "approved"].includes(state) ||
-        !Array.isArray(devices) ||
-        devices.length > 32 ||
-        devices.some(
-            d =>
-                typeof d.id !== "string" ||
-                !/^[0-9a-f-]{36}$/.test(d.id) ||
-                typeof d.online !== "boolean" ||
-                (d.status !== undefined &&
-                    (typeof d.status !== "string" || !/^[a-z]{1,24}$/.test(d.status))) ||
-                (d.fastboot !== undefined && typeof d.fastboot !== "boolean") ||
-                (d.online && d.fastboot),
-        )
+        !validDevices(devices) ||
+        (state === "pending" && devices.length)
     )
         throw Error("Invalid server state");
+    latest = { state, devices };
+    lastUpdate = Date.now();
     const online = devices.filter(d => d.online || d.fastboot).length;
     const statuses = devices.filter(d => d.status).map(d => `[${d.id.slice(0, 8)}] ${d.status}`);
     report(
@@ -232,11 +234,8 @@ function update(input: unknown) {
 function dial() {
     if (stopping) return;
     const socket = open(null, stream => {
-        let lastUpdate = Date.now();
-        messages(stream, input => {
-            lastUpdate = Date.now();
-            update(input);
-        });
+        lastUpdate = Date.now();
+        messages(stream, update);
         const beat = setInterval(() => {
             if (Date.now() - lastUpdate > 20000) stream.destroy();
             else stream.write("\n");
@@ -245,6 +244,7 @@ function dial() {
     });
     control = socket;
     socket.once("close", () => {
+        latest = undefined;
         if (stopping) return;
         for (const endpoint of listeners.values()) endpoint.setOnline(false);
         report("Server disconnected, retrying");
@@ -258,10 +258,36 @@ async function stop(code: number) {
     await Promise.all([...listeners.values()].map(e => e.close()));
     process.exit(code);
 }
-// A named pipe / Linux abstract socket lives exactly as long as this process.
-const lock = createServer(s => s.destroy());
-const lockName = "staff-device-adb-" + adbPort;
-lock.listen(process.platform === "win32" ? "\\\\.\\pipe\\" + lockName : "\0" + lockName);
+// The lock can be reached by other local users. Never send credentials, the
+// connection settings or raw control messages, and never accept commands.
+function snapshot(): Snapshot {
+    const age = Date.now() - lastUpdate;
+    if (stopping || !control?.readable || !latest || age < 0 || age > 10000)
+        return { state: "disconnected", devices: [] };
+    if (latest.state !== "approved") return { state: "pending", devices: [] };
+    return {
+        state: "approved",
+        devices: latest.devices.map(({ id, online, fastboot, status, model, bootId }) => {
+            const endpoint = listeners.get(id)!;
+            return {
+                id,
+                online,
+                fastboot: fastboot ?? false,
+                status: status ?? "unknown",
+                model: model ?? "",
+                bootId: online ? (bootId ?? "") : "",
+                adb: endpoint.address,
+                active: endpoint.connected,
+            };
+        }),
+    };
+}
+const lock = createServer(socket => {
+    socket.on("error", () => socket.destroy());
+    socket.setTimeout(2000, () => socket.destroy());
+    socket.end(JSON.stringify(snapshot()));
+});
+lock.listen(lockPath(adbPort));
 await once(lock, "listening").catch(() => {
     console.error("Another client is using this ADB server");
     process.exit(1);

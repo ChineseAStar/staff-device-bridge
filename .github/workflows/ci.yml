@@ -73,6 +73,131 @@ jobs:
                           test "$(npx --offline -y --package "./$part.tgz" "$name" --version)" = "$version"
                       )
                   done
+            - name: Exercise the packed bridge on loopback
+              if: inputs.package == ''
+              timeout-minutes: 3
+              run: |
+                  cd "$RUNNER_TEMP"
+                  smoke=$(mktemp -d "$PWD/bridge.XXXXXX")
+                  trap 'cd "$RUNNER_TEMP"; rm -rf "$smoke"' EXIT
+                  cd "$smoke"
+                  npm install --no-save --ignore-scripts --omit=optional --no-audit --prefer-offline ../{client,server}.tgz
+
+                  # execFile needs a native executable on Windows. Only simulate connect/disconnect.
+                  gcc -x c -o adb.exe - <<'C'
+                  #include <stdio.h>
+                  #include <string.h>
+                  int main(int n, char **args) {
+                      if (n != 5) return 0;
+                      if (!strcmp(args[3], "disconnect")) return remove("endpoint");
+                      if (strcmp(args[3], "connect")) return 1;
+                      printf("connected to %s\n", args[4]);
+                      if (!freopen("endpoint", "w", stdout)) return 1;
+                      printf("%s", args[4]);
+                  }
+                  C
+                  node --input-type=module <<'JS'
+                  import assert from 'node:assert/strict';
+                  import { spawn } from 'node:child_process';
+                  import { once } from 'node:events';
+                  import { existsSync, readFileSync } from 'node:fs';
+                  import { connect, createServer } from 'node:net';
+                  import { resolve } from 'node:path';
+                  import { test } from 'node:test';
+
+                  test('Web, bundled scrcpy, approval, reconnect and revocation', { timeout: 45000 }, async t => {
+                      const host = '127.0.0.1', home = process.cwd(), web = 19527, tls = 19528;
+                      const wait = (label, check) => t.waitFor(async () => (await check()) || assert.fail(label), {
+                          timeout: 15000,
+                      });
+                      async function listen(handler) {
+                          const server = createServer(handler).listen(0, host);
+                          await once(server, 'listening');
+                          t.after(() => server.close());
+                          return server.address().port;
+                      }
+                      function start(part, port, ...args) {
+                          const env = { HOME: home, USERPROFILE: home, STAFF_DEVICE_HOME: home, PATH: home,
+                              ADB_PATH: resolve('adb.exe'), FASTBOOT_PATH: resolve('disabled.exe'),
+                              ANDROID_ADB_SERVER_PORT: port, DEVICE_HOST: host, DEVICE_PORT: tls, WEB_PORT: web };
+                          const main = `node_modules/staff-device-${part}/dist/main.js`;
+                          const child = spawn(process.execPath, [main, ...args], { env });
+                          t.after(() => child.kill('SIGKILL'));
+                          // Keep the Admin URL and fingerprints out of CI logs, including on failure.
+                          child.output = '';
+                          (part === 'server' ? child.stdout : child.stderr).on('data', b => child.output += b);
+                          return child;
+                      }
+
+                      // Only serve the ADB device tracker. Never run a device command.
+                      const adb = await listen(socket => {
+                          let request = '';
+                          socket.on('error', () => socket.destroy());
+                          socket.on('data', chunk => {
+                              request += chunk;
+                              if (request.length < 4 || request.length < 4 + parseInt(request.slice(0, 4), 16)) return;
+                              if (request.slice(4) !== 'host:track-devices-l') return socket.end('FAIL0000');
+                              const row = 'CI123 device model:Mock transport_id:1\n';
+                              socket.write('OKAY' + row.length.toString(16).padStart(4, '0') + row);
+                          });
+                      });
+                      const server = start('server', adb);
+                      const origin = `http://${host}:${web}`;
+                      const [, secret] = await wait('Admin URL', () => server.output.match(/Admin: \S+\/#([a-f0-9]{64})/));
+                      async function api(action) {
+                          const res = await fetch(origin + (action ? '/api/action' : '/api/state'), {
+                              method: action ? 'POST' : 'GET', body: JSON.stringify(action), redirect: 'error',
+                              headers: { origin, authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+                          });
+                          assert.equal(res.status, 200, action?.op ?? 'state');
+                          return res.json();
+                      }
+                      const page = await fetch(origin, { redirect: 'error' });
+                      const html = await page.text();
+                      assert(page.ok && html.includes('Staff Device Bridge'), 'Missing Web page');
+                      const script = html.match(/src="(\/_next\/static\/[\w./-]+\.js)"/);
+                      assert(script && (await fetch(origin + script[1], { redirect: 'error' })).ok, 'Missing Web bundle');
+                      assert.equal((await fetch(origin + '/api/state', { redirect: 'error' })).status, 401);
+                      const state = await api();
+                      assert.equal(state.endpoint, `${host}:${tls}`);
+                      const scrcpy = state.tools.resolved.scrcpy;
+                      assert(state.mirror && !state.fastbootEnabled);
+                      assert.equal(scrcpy.path, resolve(`node_modules/staff-device-server/dist/assets/scrcpy-server-v${scrcpy.version}`));
+
+                      // A TCP relay lets us drop the control channel without terminating TLS or either process.
+                      let control;
+                      const relay = await listen(socket => {
+                          const upstream = connect(tls, host);
+                          control = socket;
+                          socket.pipe(upstream).pipe(socket);
+                          socket.on('error', () => socket.destroy()).on('close', () => upstream.destroy());
+                          upstream.on('error', () => socket.destroy());
+                      });
+                      const client = start('client', 19537, '--server', `${host}:${relay}`, '--pin', state.pin, '--name', 'ci');
+                      const closed = once(client, 'close');
+                      const pending = await wait('pending client and mock device', async () => {
+                          const s = await api();
+                          return client.output.includes('Waiting for approval') && s.clients[0]?.online &&
+                              s.devices[0]?.state === 'device' && s;
+                      });
+                      const [peer] = pending.clients, [device] = pending.devices;
+                      assert(peer.name === 'ci' && !peer.devices.length && device.serial === 'CI123' && !existsSync('endpoint'));
+                      const lease = { client: peer.id, devices: [device.id] };
+                      assert.deepEqual((await api({ op: 'assign', ...lease })).clients[0].devices, lease.devices);
+                      const endpoint = () => readFileSync('endpoint', 'utf8');
+                      const address = await wait('ADB registration', endpoint);
+                      assert.match(address, /^127\.0\.0\.1:\d+$/);
+                      control.destroy();
+                      await wait('disconnect', async () => !existsSync('endpoint') && (await api()).clients[0]?.online === false);
+                      await wait('reconnect', () => endpoint() === address);
+                      const [resumed] = (await api()).clients;
+                      assert(resumed.online && resumed.id === peer.id);
+                      assert.deepEqual(resumed.devices, lease.devices);
+                      assert.equal((await api({ op: 'revoke', client: peer.id })).clients.length, 0);
+                      assert.equal((await closed)[0], 0);
+                      assert(client.output.includes('Access revoked') && !existsSync('endpoint'));
+                  });
+                  JS
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               if: inputs.package != '' && runner.os == 'Linux'
               with:

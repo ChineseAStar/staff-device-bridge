@@ -11,9 +11,11 @@ import {
     writeFile,
 } from "node:fs/promises";
 import { isIPv4 } from "node:net";
-import { homedir } from "node:os";
+import { homedir, networkInterfaces } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import type { Listener, NetworkSettings } from "../shared/admin.js";
+import { portNumber } from "../shared/adb.js";
 import type { ToolConfig, ToolName, ToolsView } from "../shared/tools.js";
 import { fingerprint } from "../shared/wire.js";
 import scrcpyRelease from "./scrcpy.json" with { type: "json" };
@@ -23,14 +25,44 @@ const serverFile = `scrcpy-server-v${serverVersion}`;
 const windows = process.platform === "win32";
 const paths = (process.env.PATH || "").split(delimiter).filter(isAbsolute);
 const run = promisify(execFile);
-const defaults = { adb: "", fastboot: "", scrcpy: "", deviceHost: "127.0.0.1" };
+const defaults = { adb: "", fastboot: "", scrcpy: "", deviceHost: "127.0.0.1", devicePort: 9528 };
 const names: ToolName[] = ["adb", "fastboot", "scrcpy"];
 
 export interface ToolSettings {
     readonly view: ToolsView;
+    readonly network: NetworkSettings;
+    saveNetwork(listener: Listener): Promise<void>;
     readonly scrcpy: Buffer | undefined;
     save(config: unknown): Promise<void>;
     detect(): Promise<ToolsView>;
+}
+
+function addresses() {
+    const addresses = new Set(["127.0.0.1"]);
+    for (const info of Object.values(networkInterfaces()).flat()) {
+        if (
+            info?.family === "IPv4" &&
+            /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(info.address)
+        )
+            addresses.add(info.address);
+    }
+    return Array.from(addresses);
+}
+export function validateListener(listener: Listener) {
+    if (
+        !addresses().includes(listener?.host) ||
+        !Number.isInteger(listener.port) ||
+        listener.port < 1024 ||
+        listener.port > 65535
+    )
+        throw Error("请选择本机内网 IPv4 或回环地址，以及 1024 至 65535 之间的端口");
+    if (
+        [
+            portNumber(process.env.WEB_PORT, 9527),
+            portNumber(process.env.ANDROID_ADB_SERVER_PORT, 5037),
+        ].includes(listener.port)
+    )
+        throw Error("请避开管理页和 ADB 端口");
 }
 
 function toolConfig(input: unknown): ToolConfig {
@@ -56,20 +88,31 @@ async function readSettings(path: string) {
     const data: unknown = JSON.parse(await readFile(path, "utf8"));
     if (!data || typeof data !== "object" || Array.isArray(data))
         throw Error(`配置应为 JSON 对象: ${path}`);
-    const { deviceHost, ...config } = { ...defaults, ...data };
+    const { deviceHost, devicePort, ...config } = { ...defaults, ...data };
     if (typeof deviceHost !== "string" || !isIPv4(deviceHost) || deviceHost === "0.0.0.0")
         throw Error(`请在 ${path} 中指定具体的本机 IPv4`);
-    return { deviceHost, config: toolConfig(config) };
+    if (!Number.isInteger(devicePort) || devicePort < 1 || devicePort > 65535)
+        throw Error("无效的设备端口");
+    return { deviceHost, devicePort, config: toolConfig(config) };
 }
 
-async function saveSettings(path: string, config: ToolConfig, deviceHost: string) {
+async function saveSettings(
+    path: string,
+    config: ToolConfig,
+    deviceHost: string,
+    devicePort: number,
+) {
     const temp = `${path}.${randomUUID()}.tmp`;
     try {
-        await writeFile(temp, JSON.stringify({ ...config, deviceHost }, null, 2) + "\n", {
-            flag: "wx",
-            mode: 0o600,
-            flush: true,
-        });
+        await writeFile(
+            temp,
+            JSON.stringify({ ...config, deviceHost, devicePort }, null, 2) + "\n",
+            {
+                flag: "wx",
+                mode: 0o600,
+                flush: true,
+            },
+        );
         await rename(temp, path);
     } catch (error) {
         await unlink(temp).catch(() => {});
@@ -220,9 +263,14 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
                     throw Error(`请指定可执行文件 ${name}${windows ? ".exe" : ""} 的绝对路径`);
                 }
             }
-            await saveSettings(path, next, saved.deviceHost);
+            await saveSettings(path, next, saved.deviceHost, saved.devicePort);
         }
-        return { view: { config, resolved }, jar: scrcpy?.jar, host: saved.deviceHost };
+        return {
+            view: { config, resolved },
+            jar: scrcpy?.jar,
+            host: saved.deviceHost,
+            port: saved.devicePort,
+        };
     }
     let current = await resolveTools();
     const { resolved } = current.view;
@@ -236,8 +284,16 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
 
     // Serialize detection and saving, including the application of each result.
     let pending = Promise.resolve();
+    function serialize<T>(fn: () => Promise<T>) {
+        const result = pending.then(fn);
+        pending = result.then(
+            () => {},
+            () => {},
+        );
+        return result;
+    }
     function update(next?: ToolConfig) {
-        const result = pending.then(async () => {
+        return serialize(async () => {
             const found = await resolveTools(next);
             // Only run committed paths. Revoke disabled tools before waiting for version probes.
             if (next) {
@@ -247,13 +303,34 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
             await readVersions(found.view.resolved);
             return found.view;
         });
-        pending = result.then(
-            () => {},
-            () => {},
-        );
-        return result;
     }
     const tools: ToolSettings = {
+        get network() {
+            return {
+                hosts: addresses(),
+                host: process.env.DEVICE_HOST || current.host,
+                port: portNumber(process.env.DEVICE_PORT, current.port),
+                hostLocked: !!process.env.DEVICE_HOST,
+                portLocked: process.env.DEVICE_PORT !== undefined,
+            };
+        },
+        saveNetwork(listener) {
+            return serialize(async () => {
+                validateListener(listener);
+                const { host, port, hostLocked, portLocked } = tools.network;
+                if (
+                    (hostLocked && listener.host !== host) ||
+                    (portLocked && listener.port !== port)
+                )
+                    throw Error("监听地址或端口由环境变量指定");
+                const saved = await readSettings(path);
+                const nextHost = hostLocked ? saved.deviceHost : listener.host;
+                const nextPort = portLocked ? saved.devicePort : listener.port;
+                await saveSettings(path, saved.config, nextHost, nextPort);
+                current.host = nextHost;
+                current.port = nextPort;
+            });
+        },
         get view() {
             return current.view;
         },
@@ -265,5 +342,5 @@ export async function loadSettings(home: string, apply: (resolved: ToolsView["re
         },
         detect: () => update(),
     };
-    return { tools, host: process.env.DEVICE_HOST || current.host };
+    return tools;
 }

@@ -9,7 +9,14 @@ export type Hello = {
     device: string | null;
     signature: string;
 };
-export type Attached = { id: string; online: boolean; fastboot?: boolean; status?: string };
+export type Attached = {
+    id: string;
+    online: boolean;
+    fastboot?: boolean;
+    status?: string;
+    bootId?: string;
+    model?: string;
+};
 // Fastboot uses its own signed channel name. Older clients see ADB offline.
 export const fastbootPrefix = "fastboot:";
 // Early v1 servers omit v from control updates.
@@ -29,7 +36,8 @@ export function messages(socket: TLSSocket, receive: (value: unknown) => void, o
         buffer = Buffer.concat([buffer, chunk]);
         while (buffer.length) {
             const pos = buffer.indexOf(10);
-            if (pos > 8192 || (pos < 0 && buffer.length > 8192)) {
+            const limit = once ? 8192 : 32768;
+            if (pos > limit || (pos < 0 && buffer.length > limit)) {
                 socket.destroy();
                 return;
             }

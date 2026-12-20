@@ -1,16 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { AdbServerClient } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { adb } from "../shared/adb.js";
 import type { DeviceView, ModeSerials } from "../shared/admin.js";
 import { Profiles, validSerial } from "./profiles.js";
+import { Remotes } from "./remotes.js";
 import { probe, selfCheck } from "./checks.js";
 import { Fastboot } from "./fastboot.js";
 
 interface Entry extends DeviceView {
     transport?: number;
+    bootId?: string;
     inspection?: AbortController;
     adbSeen?: boolean;
     features: string;
@@ -20,6 +21,7 @@ interface Entry extends DeviceView {
 
 export class Devices {
     readonly profiles: Profiles;
+    private readonly remotes: Remotes;
     private checking = new Set<string>();
     readonly entries = new Map<string, Entry>();
     online = false;
@@ -34,6 +36,10 @@ export class Devices {
         private readonly home: string,
     ) {
         this.profiles = new Profiles(home);
+        this.remotes = new Remotes(home);
+        // Restore only the address and identity pin. Live IDs and leases are process-local.
+        for (const [address, hardware] of this.remotes.entries())
+            this.register(address, true).hardware = hardware ?? undefined;
         this.client = new AdbServerClient(
             new AdbServerNodeTcpConnector({ host: "127.0.0.1", port }),
         );
@@ -110,23 +116,9 @@ export class Devices {
         return item;
     }
     addRemote(address: string) {
-        const [host, port, ...extra] = address.split(":");
-        if (
-            extra.length ||
-            !isIPv4(host) ||
-            host.startsWith("127.") ||
-            host === "0.0.0.0" ||
-            !/^\d{1,5}$/.test(port) ||
-            Number(port) < 1 ||
-            Number(port) > 65535
-        )
-            throw Error("请指定已授权的远程 ADB IPv4:端口");
-        const serial = `${host}:${Number(port)}`;
-        if ([...this.entries.values()].some(d => d.serial === serial)) throw Error("设备已登记");
-        this.register(serial, true);
+        this.register(this.remotes.add(address), true);
         // An already connected TCP transport may not trigger another track-devices event.
         this.refresh(this.latestList);
-        this.retry();
     }
     private retry() {
         if (!this.online) return;
@@ -140,6 +132,7 @@ export class Devices {
     forget(id: string) {
         const d = this.entries.get(id);
         if (!d?.remote) throw Error("仅可移除远程地址");
+        this.remotes.forget(d.serial);
         d.inspection?.abort();
         this.entries.delete(id);
     }
@@ -218,6 +211,7 @@ export class Devices {
             entry.inspection?.abort();
             entry.inspection = undefined;
             entry.readiness = undefined;
+            entry.bootId = undefined;
             entry.report = undefined;
             entry.android = undefined;
             entry.battery = undefined;
@@ -263,6 +257,7 @@ export class Devices {
             void this.inspect(entry, transport);
         }
         this.changed();
+        this.retry();
     }
     // Distinct mode serials are not interchangeable. Keep the channel closed if
     // this bootloader cannot confirm which side of the mapping is active.
@@ -308,6 +303,7 @@ export class Devices {
             ) {
                 entry.state = "changed";
             } else {
+                if (entry.remote && !entry.hardware) this.remotes.confirm(entry.serial, hardware);
                 entry.hardware = hardware;
                 entry.state = "device";
                 entry.readiness = "waiting";
@@ -339,12 +335,13 @@ export class Devices {
     private async monitorReady(entry: Entry, transport: number, signal: AbortSignal) {
         // Keep adb available to diagnostics even when Android is not test-ready.
         while (!signal.aborted) {
-            const state = await probe(this.port, transport, signal).catch(
-                () => "unconfirmed" as const,
+            const { readiness: state, bootId } = await probe(this.port, transport, signal).catch(
+                () => ({ readiness: "unconfirmed" as const, bootId: undefined }),
             );
-            if (signal.aborted) return;
-            if (entry.readiness !== state) {
+            if (signal.aborted || entry.inspection?.signal !== signal) return;
+            if (entry.readiness !== state || entry.bootId !== bootId) {
                 entry.readiness = state;
+                entry.bootId = bootId;
                 this.changed();
             }
             const ms =

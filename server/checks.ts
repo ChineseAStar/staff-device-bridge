@@ -49,11 +49,15 @@ async function request(port: number, transport: number, signal: AbortSignal, ser
     }
 }
 
-// A routine probe stops at the first unmet prerequisite. Only send fixed markers back.
+// Keep the kernel boot UUID optional, even when Android isn't ready yet.
+const bootUuid = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
+
+// A routine probe stops at the first unmet prerequisite.
 async function inspect(port: number, transport: number, signal: AbortSignal, full: boolean) {
     const failed = full ? "echo no" : "exit";
     const script = `exec:exec 2>/dev/null
 echo shell
+IFS= read -r id < /proc/sys/kernel/random/boot_id && printf 'boot_id:%s\\n' "$id"
 boot=$(getprop sys.boot_completed) && [ "$boot" = 1 ] && echo boot || ${failed}
 path=$(pm path android) || path=
 case "$path" in package:/?*.apk) echo package;; *) ${failed};; esac
@@ -63,26 +67,27 @@ state=$(cmd activity get-started-user-state "$user") || exit
 current=$(cmd activity get-current-user) && [ "$current" = "$user" ] || exit
 case "$state" in RUNNING_UNLOCKED|RUNNING_LOCKED) echo "$state";; esac`;
     const result = await request(port, transport, signal, script);
-    const [shell, boot, pm, state, extra] = result?.split("\n") ?? [];
-    if (shell !== "shell") return { shell: false };
+    const lines = result?.split("\n") ?? [];
+    if (lines.shift() !== "shell") return { shell: false };
+    const id = lines[0]?.startsWith("boot_id:") ? lines.shift()?.slice(8) : undefined;
+    const bootId = id && bootUuid.test(id) ? id.toLowerCase() : undefined;
+    const [boot, pm, state, extra] = lines;
     let unlocked: boolean | undefined;
     if (extra === undefined && (state === "RUNNING_UNLOCKED" || state === "RUNNING_LOCKED"))
         unlocked = state === "RUNNING_UNLOCKED";
-    return { shell: true, boot: boot === "boot", pm: pm === "package", unlocked };
+    return { shell: true, boot: boot === "boot", pm: pm === "package", unlocked, bootId };
 }
 
-export async function probe(
-    port: number,
-    transport: number,
-    signal: AbortSignal,
-): Promise<Readiness> {
-    const { shell, boot, pm, unlocked } = await inspect(port, transport, signal, false);
+export async function probe(port: number, transport: number, signal: AbortSignal) {
+    const { shell, boot, pm, unlocked, bootId } = await inspect(port, transport, signal, false);
     signal.throwIfAborted();
-    if (!shell) return "waiting";
-    if (!boot) return "booting";
-    if (!pm) return "package";
-    if (unlocked === undefined) return "unconfirmed";
-    return unlocked ? "ready" : "locked";
+    let readiness: Readiness;
+    if (!shell) readiness = "waiting";
+    else if (!boot) readiness = "booting";
+    else if (!pm) readiness = "package";
+    else if (unlocked === undefined) readiness = "unconfirmed";
+    else readiness = unlocked ? "ready" : "locked";
+    return { readiness, bootId };
 }
 
 function check(name: string, passed: boolean | undefined, yes: string, no: string): Check {

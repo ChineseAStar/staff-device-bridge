@@ -5,14 +5,54 @@ A standalone Node.js 24+ client for [Staff Device Bridge](https://github.com/Chi
 After checking the publisher and release, run in a dedicated environment:
 
 ```sh
-npx -y staff-device-client@0.4.0 --server HOST:9528 --pin CERTIFICATE_SHA256_HEX --name test-1
+npx -y staff-device-client@0.1.0 --server HOST:9528 --pin CERTIFICATE_SHA256_HEX --name test-1
 ```
 
-Before public release, replace `npx -y staff-device-client@0.4.0` with `npx --offline -y --package ./staff-device-client-0.4.0.tgz staff-device-client` using a verified tarball. Use `--help` or `--version` without starting ADB.
+Before public release, replace `npx -y staff-device-client@0.1.0` with `npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client` using a verified tarball. Use `--help` or `--version` without starting ADB.
 
 Get the host and certificate pin from the operator over a trusted channel. Compare the **client** fingerprint printed to stderr with the pending request in the local management page before approving. Leave this process running. After approval, use `adb devices` and `adb -s 127.0.0.1:PORT shell`. Each authorized device has a separate loopback address. No private keys are installed, and a new process needs new approval.
 
 Use one client per ADB server (`--adb-port` or `ANDROID_ADB_SERVER_PORT`, default 5037). Do not use a shared ADB server, a public template with untrusted users, or the host ADB server that manages the physical devices. Anyone with shell access to this execution environment can operate the approved phones. The client does not block other network paths or remove existing devices.
+
+## Check status or wait for Android
+
+In a second shell in the **same environment**, use the same ADB port as the running client. Do not pass `--server` or `--pin`. These commands only read the local client lock (Linux abstract socket or Windows named pipe) and the existing local ADB device list. They do not start ADB or request a new approval. Other local users may see device metadata through the lock; it never returns connection credentials.
+
+```sh
+npx -y staff-device-client@0.1.0 status --json
+npx -y staff-device-client@0.1.0 wait-ready --timeout 180 --device 127.0.0.1:PORT --json
+```
+
+- `status` lists the current assignments. `--device` selects a full device ID, a unique ID prefix (at least eight characters) or an exact loopback ADB address. With multiple assignments `wait-ready` requires a unique selector. It will not switch to a different device while waiting.
+- `status` exits 0 for a successful query, even if Android is not ready. `wait-ready` exits 0 only for an approved, online device with a fresh `ready` report, a live bridge and an exact `device` entry in local ADB. A missing client or device can appear during the wait. Timeout (default 180 seconds, positive integer), ambiguity and invalid arguments give a nonzero exit.
+- **For reboots**, save the device's nonempty `bootId` from `status --device ID --json` **before** rebooting. After requesting the reboot, run `wait-ready --device ID --after-boot OLD_BOOT_ID --timeout 180`. This also requires a different, nonempty Android boot UUID. Without the flag, the pre-reboot state can satisfy the wait. If the phone or an older server does not supply a boot ID, the flag cannot confirm a reboot and the wait times out.
+
+`--json` writes one object to stdout, including on timeout. `state` is `approved`, `pending`, `disconnected` (including stale control data) or `unavailable`. `error` is `null` on success, otherwise `invalid-arguments`, `client-unavailable`, `device-not-found`, `ambiguous-device` or `timeout`. Top-level `ready` requires at least one match and all selected devices ready, including any requested boot change.
+
+```json
+{
+    "state": "approved",
+    "ready": true,
+    "devices": [
+        {
+            "id": "26fa3d83-3b30-4332-b412-3206249e8072",
+            "model": "Test_phone",
+            "adb": "127.0.0.1:41001",
+            "online": true,
+            "adbOnline": true,
+            "fastboot": false,
+            "status": "ready",
+            "bootId": "2d141c17-7278-44bb-8c9d-0ea166b0cea5",
+            "ready": true
+        }
+    ],
+    "error": null
+}
+```
+
+`online` and `status` come from the server; `adbOnline` confirms the local bridge and ADB. Per-device `ready` describes current readiness independent of `--after-boot`. Missing `model`, `adb` or `bootId` is an empty string; missing `status` is `unknown`.
+
+## Device modes and extensions
 
 Optional Fastboot recovery requires separate approval per USB phone and `fastboot` with TCP registration support (PATH or `FASTBOOT_PATH`). Use `fastboot devices`, then `fastboot -s tcp:127.0.0.1:PORT getvar product`. The bridge supports `getvar`, `reboot`, and `reboot bootloader`, not flashing. Registration uses the local user profile, not the ADB server port. Do not share this profile between test environments.
 

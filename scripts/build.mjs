@@ -42,6 +42,7 @@ async function bundleWeb() {
     const licenses = new Map();
     for (const name of [
         "next",
+        "qrcode.react",
         "react",
         "react-dom",
         "styled-jsx",
@@ -64,6 +65,11 @@ async function bundleWeb() {
         if (!licenses.has(text)) licenses.set(text, []);
         licenses.get(text).push(name);
     }
+    // qrcode.react includes the MIT-licensed TypeScript QR generator in its bundle.
+    const react = await readFile(resolve(root, "node_modules/react/LICENSE"), "utf8");
+    notices.push(
+        `QR Code generator library (TypeScript)\n\n${react.replace(/^Copyright .*$/m, "Copyright (c) Project Nayuki.").trim()}`,
+    );
     for (const [text, names] of licenses) notices.push(`${names.join(", ")}\n\n${text}`);
     await writeFile(resolve(out, "THIRD-PARTY-NOTICES.txt"), notices.join("\n\n---\n\n") + "\n");
 }

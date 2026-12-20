@@ -8,10 +8,10 @@
 
 ```sh
 # 接入手机的电脑（Windows / Ubuntu）
-npx staff-device-server@0.4.0
+npx staff-device-server@0.1.0
 
 # 独立的测试环境，用服务端输出的真实参数替换 HOST 和 HEX
-npx -y staff-device-client@0.4.0 --server HOST:9528 --pin HEX --name test-1
+npx -y staff-device-client@0.1.0 --server HOST:9528 --pin HEX --name test-1
 ```
 
 服务端默认仅监听本机。需要跨主机接入时，先按下文配置内网地址。**只分享 `Client:` 参数，不分享 `Admin:` 链接。** 在管理页核对指纹并授权后，在测试环境使用 `adb devices` 查看设备。两个命令均支持 `--help`、`--version`。
@@ -32,33 +32,41 @@ npm start
 
 - 服务端启动时打印实际使用的路径。默认从 `PATH`、Android SDK 的 `platform-tools` 目录（`ANDROID_HOME`、`ANDROID_SDK_ROOT`、用户默认 SDK 路径）查找 ADB 和 Fastboot，也在 ADB 同目录找 Fastboot。Windows 需 USB 驱动，Linux 需设备访问权限。缺少工具不会阻止管理页启动。
 - Server 包已内置管理页面和官方 `scrcpy-server-v3.3.3`，不需要安装桌面版 scrcpy、Java 或 Next.js。指定文件路径时仅使用通过固定 SHA256 校验的文件。自动模式优先使用内置文件，再检查个人设置目录、`tools`、`PATH` 和 Linux 常用安装目录；运行时不下载手机程序。
-- 首次运行生成 `~/.staff-device/settings.json`（具体路径见启动日志）。通常不用编辑。未识别时填入对应文件的完整路径，保存后重启服务即可；空字符串表示自动查找。`fastboot` 或 `scrcpy` 可设为 `false` 禁用。已有的 `ADB_PATH`、`FASTBOOT_PATH`、`SCRCPY_SERVER_PATH`、`DEVICE_HOST` 环境变量仍优先，不需要设置。
+- 首次运行生成 `~/.staff-device/settings.json`（具体路径见启动日志）。通常不用编辑。未识别时填入对应文件的完整路径，保存后重启服务即可；空字符串表示自动查找。`fastboot` 或 `scrcpy` 可设为 `false` 禁用。已有的 `ADB_PATH`、`FASTBOOT_PATH`、`SCRCPY_SERVER_PATH`、`DEVICE_HOST`、`DEVICE_PORT` 环境变量仍优先，不需要设置。
 
 ```json
 {
     "adb": "",
     "fastboot": "",
     "scrcpy": "",
-    "deviceHost": "127.0.0.1"
+    "deviceHost": "127.0.0.1",
+    "devicePort": 9528
 }
 ```
 
 ### 接入远程测试环境
 
-默认只在本机监听。远程 Docker 需要连接时，把上面 `deviceHost` 改成办公电脑可达的**具体内网 IPv4**，保存并重启。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528）。不开放 5037 或管理页。
+默认只在本机监听。远程 Docker 需要连接时，在「设置 → 网络与移动访问」选择办公电脑可达的**具体内网 IPv4** 和设备端口，保存并重启 Server。也可以修改 `settings.json` 的 `deviceHost`、`devicePort`。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528）。不开放 5037 或管理页。
 
 1. 在本机打开控制台输出的 `Admin` 链接。它含本次进程的管理密钥，禁止分享、转发或公开日志。浏览器将密钥保存在当前标签页中。管理服务仅监听 `127.0.0.1`，`WEB_PORT` 默认 9527。
-2. 将 `Client` 行中的 `--server` 和 `--pin` 通过可信途径提供给目标测试环境；证书保存在 `STAFF_DEVICE_HOME`（默认个人目录下 `.staff-device`），私钥仅限服务用户可读。更换证书需要重新核对指纹。
+2. 在「客户端 → 客户端接入信息」复制完整启动命令，默认使用本地包；核实 npm 发布者和版本后才切换为公开包命令。也可以将终端 `Client` 行中的 `--server` 和 `--pin` 通过可信途径提供给目标测试环境；证书保存在 `STAFF_DEVICE_HOME`（默认个人目录下 `.staff-device`），私钥仅限服务用户可读。更换证书需要重新核对指纹。
 3. 比对客户端在其终端显示的 SHA256 和本机页面上的申请，选择设备并批准。不要只凭名称或来源 IP 审批。设备卡片中的短编号与客户端日志中的本地地址对应。可修改分配或撤权。
-4. 远程 ADB 只登记明确授权、已完成调试配对、具有固定 IPv4:端口的端点。连接时读取 `ro.serialno`，发生变化或身份不明则停止转发。移除仅停止管理和自动重连，不会关闭共享主机的原版 ADB 连接。远端必须保持可达，手机重启后若不再监听，程序不能替它开启无线调试。
+4. 远程 ADB 只登记明确授权、已完成调试配对、具有固定 IPv4:端口的端点。地址和首次核实的 `ro.serialno` 保存在本机 `remotes.json`。服务重启后会重试连接，但不会恢复授权。身份变化或不明时停止转发，若确实更换了手机，核实后先撤权、移除旧登记再重新添加。移除仅停止管理和自动重连，不会关闭共享主机的原版 ADB 连接。远端必须保持可达，手机重启后若不再监听，程序不能替它开启无线调试。
 
 ## Web 工作台
 
 - **设备管理**：按名称、备注、型号或各模式序列号搜索，筛选连接方式、在线及占用状态。Android 版本、电量在上线时读取。点击「管理」为已确认身份的手机保存名称和备注（保存在本机设置目录的 `profiles.json`，不依据 IP 匹配）、分配或撤销客户端权限。
-- **查看和控制**：「只读投屏」不会向手机发送输入；「控制设备」在收到画面后支持单指点击、长按、滑动、鼠标、键盘及下方的安卓导航键。每台手机只允许一个控制窗口。接管已分配的设备前会提示；控制期间暂停设备桥接，结束控制或控制连接断开后恢复原分配。已手动暂停的通道仍需手动恢复。暂停桥接不能停止手机内已运行的程序。
+- **查看和控制**：「只读投屏」不会向手机发送输入；「控制设备」在收到画面后支持单指点击、长按、滑动、鼠标、键盘及下方的安卓导航键。同一物理身份的 USB 与远程 ADB 入口共用独占分配、手动暂停和控制锁，每台手机只允许一个控制窗口。接管已分配的设备前会提示；控制期间暂停设备桥接，结束控制或控制连接断开后恢复原分配。已手动暂停的通道仍需手动恢复。暂停桥接不能停止手机内已运行的程序。
 - **客户端**：核对接入指纹、选择设备、独立勾选 Fastboot 权限。仅有一台设备的客户端被撤权后需要重新启动 Client 才能再次申请。
 - **活动记录**：仅保留本次进程内最近 100 条状态变化和控制事件，不记录投屏画面或输入内容。
 - **设置**：查看工具路径和版本，重新检测已保存配置，选择自动识别、手动指定可信工具的绝对路径，或禁用 Fastboot / 投屏。点击「保存并应用」后生效，无需重启管理服务。禁用 Fastboot 会清除现有授权，启用后需重新批准。工具路径指向运行服务端的电脑，启动环境变量覆盖的字段不可在页面修改。新增 PATH 项仍需重启进程以继承环境。
+
+### 手机和平板访问（可选）
+
+1. 本机打开「设置 → 网络与移动访问」，选择本机内网 IPv4 和独立 HTTPS 端口（默认 9529）。`127.0.0.1` 仅用于本机验证。手动开启后仅在可信内网放行该端口；不要公开本机管理端口。服务重启不会自动开启此入口。
+2. **先建立证书信任，再扫码**。建议在 `STAFF_DEVICE_HOME` 放置移动端已信任的内网证书链 `mobile.crt`（PEM，SAN 包含所选 IP）和匹配的 `mobile.key`，私钥仅限服务用户读取。没有这两个文件时，系统为该 IP 单独生成自签名证书并保存在 `mobile-IP.json`。可在本机下载公钥证书并核对 SHA256；不支持信任自签名叶证书的浏览器需使用内网签发的证书。不要跳过安全警告，不要分发含私钥的文件。
+3. 选择一台在线设备，默认只读，控制需另行勾选。二维码由本机生成，任何持码人均能领取该权限，勿转发。邀请两分钟有效，限用一次；重新生成会使上一张未领取的码失效。移动浏览器只可查看这台设备及使用已批准的投屏功能，不能管理客户端、工具、网络或其他手机。
+4. 配对会话保存在浏览器当前标签页，最长 8 小时，可在本机逐一撤销或关闭入口全部撤销，已建立的投屏也会中断。移动控制和本机控制使用同一把控制锁。浏览器自检只确认安全上下文、H.264 解码配置和画布可用性，不保证每款设备都能正常编码或允许输入注入。
 
 ## 在测试环境运行 Client
 
@@ -69,10 +77,10 @@ npm pack -w packages/server
 npm pack -w packages/client
 
 # 办公电脑
-npx -y --package ./staff-device-server-0.4.0.tgz staff-device-server
+npx -y --package ./staff-device-server-0.1.0.tgz staff-device-server
 
 # 测试环境
-npx --offline -y --package ./staff-device-client-0.4.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
+npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client --server HOST:9528 --pin HEX --name test-1
 ```
 
 也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端身份只在内存，进程重建需重新审批。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
@@ -80,8 +88,8 @@ npx --offline -y --package ./staff-device-client-0.4.0.tgz staff-device-client -
 两端均支持 `ADB_PATH` 和 `ANDROID_ADB_SERVER_PORT`；Client 可用 `--adb-port` 覆盖。测试程序也必须用同一客户端 ADB Server（默认 5037）。使用独立、初始无设备的环境，不与办公电脑的 ADB Server 共用；启动发现既有设备时客户端会拒绝接入。审批后直接运行 `adb devices`、`adb shell`，多设备请使用 `adb -s 127.0.0.1:端口 …`。
 
 - 本机管理员授权的是**整个执行环境**，包含有权访问其回环地址的 SSH 和 Shell 使用者。程序不隔离整个网络，不阻止执行环境另行连接其它地址。批准 ADB 代表允许广泛设备操作，包括 Shell、文件读写和重启，请用专用测试机。
-- 只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持 `adb reverse`、任意 USB 透传。不是所有原版命令和测试框架都已验证。
-- 分配和远程地址只保留在本次服务进程内。未审批申请约 5 分钟失效，客户端掉线保留授权约 2 分钟；手机掉线而 Client 仍在线时不释放分配。恢复依赖稳定且唯一的设备序列号，不能防止伪造序列号。USB 重枚举时重建桥接，不自动重放中断的业务命令。`adb wait-for-device` 不保证系统就绪或已解锁。
+- 只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持任意 USB 透传。`adb reverse` 保持禁用：直接转发给办公电脑 ADB Server 不能保证端口回到原容器，也无法保证断线时只清理本会话的映射。不是所有原版命令和测试框架都已验证。
+- 分配和客户端审批只保留在本次服务进程内。未审批申请约 5 分钟失效，客户端掉线保留授权约 2 分钟；手机掉线而 Client 仍在线时不释放分配。恢复依赖稳定且唯一的设备序列号，不能防止伪造序列号。USB 重枚举时重建桥接，不自动重放中断的业务命令。`adb wait-for-device` 不保证系统就绪或已解锁。
 - 投屏可选。使用支持 WebCodecs H.264 的浏览器。在卡片按需启动，只读模式不会转发输入。投屏会向设备临时推送并运行 scrcpy-server；不要在禁止临时程序的设备上使用。人工接管会暂停远程通道，但不能停止手机里已运行的测试。键盘仅支持基础功能键和可打印 ASCII。关闭页面不结束授权或解除手动暂停。
 
 ## 重启恢复和只读自检
@@ -89,6 +97,18 @@ npx --offline -y --package ./staff-device-client-0.4.0.tgz staff-device-client -
 - **ADB 在线不等于可以开始测试**。重新枚举后，服务端核对设备、重新选择 transport，Client 在同一进程和分配下复用原 ADB 地址。Web 卡片和 Client 日志按设备短编号显示状态：`waiting` 等待 Shell、`booting` 等待 `sys.boot_completed=1`、`package` 等待包管理器、`locked` 等待当前用户首次解锁、`unconfirmed` 无法确认解锁状态、`ready` 基础就绪。就绪前仍可用已授权的 ADB 诊断。状态为周期采样，不代表屏幕未锁或目标应用已恢复。
 - 本机「管理 → 只读自检」只检查当前模式。Android 检查上述四项，另查询 `/system/bin/sh` 文件属性和 `logcat -g` 缓冲区信息，不读取日志正文；Fastboot 查询 `product` 与 `is-userspace`。切换设备连接后清除旧结果。自检不切换模式、不代替刷机工具或应用测试。
 - 手机仍须信任办公电脑的 ADB 密钥。普通重启后若手机保留授权，可自动重连；出现 `unauthorized` 需在手机上确认，首次解锁也可能需人工完成。设备离线时不会自行重启、解锁或重试中断的业务命令。
+
+### 自动化查询和等待
+
+在 Client 所在执行环境的另一个 Shell 中，使用相同的 `--adb-port`（默认 5037）。以下以已经安装的命令为例，也可以用上面的本地 `npx ... staff-device-client` 前缀。无需传服务器地址或指纹，不会启动第二个客户端。
+
+```sh
+staff-device-client status --json
+staff-device-client wait-ready --device DEVICE_ID --timeout 180 --json
+```
+
+- `status` 成功查询不等于设备就绪。`wait-ready` 要求审批仍有效、Client 和桥接在线、本地 ADB 确认为 `device`、Android 报告 `ready`；超时、目标不唯一或参数错误返回非零。多设备用 `--device` 指定完整 ID、唯一短 ID（至少八位）或回环 ADB 地址。状态查询只读，本机同一执行环境中的其他用户也可能读到设备状态。
+- **重启场景**：先用 `status --device DEVICE_ID --json` 记录非空的 `devices[0].bootId`，发出重启命令后执行 `staff-device-client wait-ready --device DEVICE_ID --after-boot OLD_BOOT_ID --timeout 180`。此时必须观测到不同的启动 ID；手机不提供时会超时。不加 `--after-boot` 只检查当前就绪，可能读到重启前的状态。完整字段见 [Client 文档](packages/client/README.md)。
 
 ## 可选：Fastboot 故障恢复
 
@@ -117,7 +137,7 @@ npx --offline -y --package ./staff-device-client-0.4.0.tgz staff-device-client -
 
 两个软件版本独立，控制协议均为 v1。服务端拒绝不匹配的握手，客户端兼容未返回版本字段的早期 v1 服务端。更改协议时需验证兼容性，不按软件版本号强制两端一致。
 
-- 分支和 PR 在 Ubuntu、Windows 上检查类型、格式、实际 npm 包文件和仓库外的 npx 启动，不连接真机。普通提交不发布。
+- 分支和 PR 在 Ubuntu、Windows 上检查类型、格式、实际 npm 包文件、仓库外的 npx 启动，并在隔离环境中用打包后的程序验证 Web、内置投屏文件、审批、断线重连和撤权，不连接真机。普通提交不发布。
 - 首次开通由 npm 包所有者确认名称、版本并单独执行。分别为两个包配置 `ChineseAStar/staff-device-bridge` 的 Trusted Publisher，工作流为 `publish-server.yml` / `publish-client.yml`，环境为 `npm-server` / `npm-client`，只允许暂存发布。保护发布标签和对应 GitHub 环境，不在仓库保存 npm Token。
 - 发布前同步目标工作区版本、锁文件和示例。只在明确批准后给 `codex-cloud` 已包含的提交打对应标签：`server-vX.Y.Z` 或 `client-vX.Y.Z` 走 `latest`，带 `-beta.N` 后缀走 `beta`。工作流验证标签和两种系统上的打包结果，使用 OIDC 将已测试的 Ubuntu tarball 提交至 npm 待审批区，由包所有者复核后批准。不会自动审批。
 

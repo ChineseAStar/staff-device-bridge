@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import type { Action, ClientView, Dashboard, DeviceView } from "../../shared/admin";
 import Device from "./Device";
 import Tools from "./Tools";
+import Network from "./Network";
+import Mobile from "./Mobile";
 type Submit = (action: Action) => Promise<boolean>;
 function Client({ client, data, submit }: { client: ClientView; data: Dashboard; submit: Submit }) {
     const [selected, set] = useState(client.devices);
@@ -19,7 +21,7 @@ function Client({ client, data, submit }: { client: ClientView; data: Dashboard;
             <small>来自 {client.address} · 核对客户端 SHA256</small>
             <code>{client.id}</code>
             {data.devices.map(d => {
-                const used = data.clients.some(c => c.id !== client.id && c.devices.includes(d.id));
+                const used = !!d.occupant && d.occupant !== client.id;
                 const checked = selected.includes(d.id);
                 const available = d.state === "device" || d.state === "fastboot";
                 return (
@@ -86,8 +88,8 @@ function Client({ client, data, submit }: { client: ClientView; data: Dashboard;
 const pages = ["设备管理", "客户端", "活动记录", "设置"] as const;
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
 type Filter = (typeof filters)[number];
-function matches(filter: Filter, d: DeviceView, data: Dashboard) {
-    const used = d.controlled || data.clients.some(c => c.devices.includes(d.id));
+function matches(filter: Filter, d: DeviceView) {
+    const used = d.controlled || !!d.occupant;
     const online = d.state === "device" || d.state === "fastboot";
     switch (filter) {
         case "在线":
@@ -107,10 +109,17 @@ function matches(filter: Filter, d: DeviceView, data: Dashboard) {
     }
 }
 export default function Home() {
+    const [mobile, set] = useState<boolean>();
+    useEffect(() => set(location.protocol === "https:"), []);
+    if (mobile === undefined) return null;
+    return mobile ? <Mobile /> : <Admin />;
+}
+function Admin() {
     const [page, show] = useState<(typeof pages)[number]>("设备管理");
     const [filter, setFilter] = useState<Filter>("全部");
     const [query, search] = useState("");
     const [copy, setCopy] = useState("");
+    const [localPackage, local] = useState(true);
     const [adding, add] = useState(false);
     const [data, set] = useState<Dashboard>();
     const [fault, error] = useState("");
@@ -173,7 +182,7 @@ export default function Home() {
     const list =
         data?.devices.filter(
             d =>
-                matches(filter, d, data) &&
+                matches(filter, d) &&
                 [
                     d.alias,
                     d.model,
@@ -187,7 +196,10 @@ export default function Home() {
                     .toLowerCase()
                     .includes(query.trim().toLowerCase()),
         ) ?? [];
-    const args = `--server ${data?.endpoint} --pin ${data?.pin}`;
+    const command = localPackage
+        ? "npx --offline -y --package ./staff-device-client-0.1.0.tgz staff-device-client"
+        : "npx -y staff-device-client@0.1.0";
+    const args = `${command} --server ${data?.endpoint} --pin ${data?.pin}`;
     return (
         <main>
             <header className="row">
@@ -264,7 +276,7 @@ export default function Home() {
                                         aria-pressed={f === filter}
                                         onClick={() => setFilter(f)}
                                     >
-                                        {f} {data.devices.filter(d => matches(f, d, data)).length}
+                                        {f} {data.devices.filter(d => matches(f, d)).length}
                                     </button>
                                 ))}
                             </div>
@@ -294,6 +306,17 @@ export default function Home() {
                             {!data.limited && (
                                 <details>
                                     <summary>客户端接入信息 · {data.endpoint}</summary>
+                                    <label>
+                                        <input
+                                            type="checkbox"
+                                            checked={localPackage}
+                                            onChange={event => {
+                                                local(event.target.checked);
+                                                setCopy("");
+                                            }}
+                                        />
+                                        使用当前目录下已验证的本地安装包
+                                    </label>
                                     <code>{args}</code>
                                     <button
                                         onClick={async () => {
@@ -301,14 +324,14 @@ export default function Home() {
                                                 await navigator.clipboard.writeText(args);
                                                 setCopy("已复制");
                                             } catch {
-                                                setCopy("请手动复制上方参数");
+                                                setCopy("请手动复制上方命令");
                                             }
                                         }}
                                     >
-                                        {copy || "复制接入参数"}
+                                        {copy || "复制启动命令"}
                                     </button>
                                     <p>
-                                        同一环境的 Shell
+                                        运行前核实 npm 发布者和版本。同一环境的 Shell
                                         用户都能使用已授权的手机。批准前请核对指纹。
                                     </p>
                                 </details>
@@ -362,11 +385,14 @@ export default function Home() {
                         </section>
                     )}
                     {page === "设置" && (
-                        <Tools
-                            tools={data.tools}
-                            limited={!!data.limited}
-                            save={config => load({ op: "configure", config })}
-                        />
+                        <section>
+                            <Tools
+                                tools={data.tools}
+                                limited={!!data.limited}
+                                save={config => load({ op: "configure", config })}
+                            />
+                            {!data.limited && <Network data={data} submit={load} />}
+                        </section>
                     )}
                 </div>
             )}

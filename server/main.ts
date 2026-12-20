@@ -53,7 +53,6 @@ async function identity() {
 const { key, cert } = await identity();
 const nativeUsb = await usbAvailable();
 const pin = fingerprint(new X509Certificate(cert).raw);
-const port = portNumber(process.env.DEVICE_PORT, 9528);
 const web = portNumber(process.env.WEB_PORT, 9527);
 const secret = randomBytes(32).toString("hex");
 const devices: Devices = new Devices(
@@ -65,13 +64,14 @@ const devices: Devices = new Devices(
     home,
 );
 const sessions = new Sessions(devices);
-const { host, tools } = await loadSettings(home, ({ adb, fastboot }) => {
+const tools = await loadSettings(home, ({ adb, fastboot }) => {
     if (adb.path) process.env.ADB_PATH = adb.path;
     else delete process.env.ADB_PATH;
     if (devices.fastboot && !fastboot.path) sessions.disableFastboot();
     devices.configure(Boolean(adb.path), fastboot.path);
 });
-const webUI = admin(devices, sessions, web, secret, pin, `${host}:${port}`, tools, nativeUsb);
+const { host, port } = tools.network;
+const webUI = admin(devices, sessions, web, secret, pin, `${host}:${port}`, tools, nativeUsb, home);
 const tls = createServer({ key, cert, minVersion: "TLSv1.3", handshakeTimeout: 8000 }, socket =>
     sessions.accept(socket),
 );

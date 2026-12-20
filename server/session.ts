@@ -47,7 +47,9 @@ function authenticate(socket: TLSSocket, input: unknown) {
     return { id: fingerprint(raw), name: h.name, device: h.device };
 }
 export class Sessions {
-    readonly controlling = new Set<string>();
+    // Record IDs identify individual connections; a physical phone can have both USB and TCP.
+    private readonly controlling = new Set<string>();
+    private readonly paused = new Set<string>();
     private leases = new Map<string, Lease>();
     constructor(readonly devices: Devices) {
         setInterval(() => this.sync(), 5000).unref();
@@ -69,6 +71,34 @@ export class Sessions {
     owner(device: string) {
         return [...this.leases.values()].find(l => l.devices.includes(device));
     }
+    physicalOwner(id: string) {
+        const serial = this.devices.entries.get(id)?.hardware;
+        if (!serial) return;
+        return [...this.leases.values()].find(l =>
+            l.devices.some(key => this.devices.entries.get(key)?.hardware === serial),
+        );
+    }
+    controlled(id: string) {
+        const serial = this.devices.entries.get(id)?.hardware;
+        return !!serial && this.controlling.has(serial);
+    }
+    startControl(id: string) {
+        const serial = this.devices.entries.get(id)?.hardware;
+        if (!serial || this.controlling.has(serial)) throw Error("设备已有控制会话或身份未确认");
+        this.controlling.add(serial);
+        this.sync();
+        return () => {
+            this.controlling.delete(serial);
+            this.sync();
+        };
+    }
+    pause(id: string, paused: boolean) {
+        const serial = this.devices.entries.get(id)?.hardware;
+        if (!serial) throw Error("设备身份未确认");
+        if (paused) this.paused.add(serial);
+        else this.paused.delete(serial);
+        this.sync();
+    }
     private transport(lease: Lease, id: string) {
         const entry = this.devices.entries.get(id);
         if (
@@ -76,7 +106,7 @@ export class Sessions {
             !lease.devices.includes(id) ||
             !entry ||
             entry.paused ||
-            this.controlling.has(id)
+            this.controlled(id)
         )
             return;
         if (entry.state === "device") return entry.transport;
@@ -186,10 +216,13 @@ export class Sessions {
     private status(id: string) {
         const d = this.devices.entries.get(id);
         if (!d) return "offline";
-        if (d.paused || this.controlling.has(id)) return "paused";
+        if (d.paused || this.controlled(id)) return "paused";
         return d.state === "device" ? d.readiness : d.state;
     }
     sync() {
+        for (const d of this.devices.entries.values()) {
+            d.paused = !!d.hardware && this.paused.has(d.hardware);
+        }
         for (const lease of this.leases.values()) {
             if (Date.now() >= lease.expires) {
                 this.revoke(lease.id);
@@ -204,11 +237,14 @@ export class Sessions {
                 state: lease.devices.length ? "approved" : "pending",
                 devices: lease.devices.map(id => {
                     const transport = this.transport(lease, id);
+                    const entry = this.devices.entries.get(id);
                     return {
                         id,
                         online: typeof transport === "number",
                         fastboot: typeof transport === "string",
                         status: this.status(id),
+                        model: entry?.model.replace(/\p{Cc}/gu, "").slice(0, 80),
+                        bootId: typeof transport === "number" ? entry?.bootId : undefined,
                     };
                 }),
             });

@@ -1,8 +1,16 @@
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type Server, type IncomingMessage } from "node:http";
+import { Mobile } from "./mobile.js";
+import { fingerprint } from "../shared/wire.js";
 import { extname, resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { WebSocketServer, type WebSocket } from "ws";
-import { labels, type Action, type Dashboard, type Activity } from "../shared/admin.js";
+import {
+    labels,
+    type Action,
+    type Dashboard,
+    type Activity,
+    type MobileView,
+} from "../shared/admin.js";
 import type { Devices } from "./devices.js";
 import type { Sessions } from "./session.js";
 import type { ToolSettings } from "./settings.js";
@@ -35,9 +43,8 @@ export function admin(
     endpoint: string,
     tools: ToolSettings,
     usbAvailable: boolean,
+    home: string,
 ) {
-    const host = `127.0.0.1:${port}`;
-    const origin = `http://${host}`;
     const web = resolve(import.meta.dirname, "web");
     const activity: Activity[] = [];
     const previous = new Map<string, string>();
@@ -45,13 +52,22 @@ export function admin(
         activity.unshift({ time: Date.now(), device, message });
         if (activity.length > 100) activity.pop();
     }
-    const viewers = new Map<WebSocket, { id: string; transport: number }>();
+    const viewers = new Map<WebSocket, { id: string; transport: number; pair?: string }>();
+    const mobile = new Mobile(home, pair => {
+        for (const [ws, viewer] of viewers) if (viewer.pair === pair) ws.terminate();
+    });
+    // A mobile controller must also acknowledge the current assignment, without
+    // learning the client's identity, address, or any other devices.
+    function occupant(id: string, paired: boolean) {
+        const owner = sessions.physicalOwner(id)?.id;
+        return owner && paired ? fingerprint(Buffer.from(`${secret}:${owner}`)) : owner;
+    }
     function refresh() {
         for (const d of devices.entries.values()) {
             const status = [
                 labels[d.state],
                 d.readiness && readinessLabels[d.readiness],
-                sessions.owner(d.id)?.name,
+                sessions.physicalOwner(d.id)?.name,
                 d.paused ? "已暂停" : "",
             ]
                 .filter(Boolean)
@@ -68,6 +84,21 @@ export function admin(
     }
     async function act(data: Action) {
         switch (data.op) {
+            case "network":
+                return tools.saveNetwork(data.listener);
+            case "mobile":
+                return mobile.listen(data.listener, (server, address) =>
+                    attach(server, address, true),
+                );
+            case "invite":
+                if (!tools.scrcpy || devices.entries.get(data.device)?.state !== "device")
+                    throw Error("请选择可投屏的在线设备");
+                mobile.invite(data.device, data.control);
+                log(data.device, data.control ? "生成移动控制邀请" : "生成只读投屏邀请");
+                return;
+            case "unpair":
+                mobile.revoke(data.id);
+                return;
             case "profile": {
                 const entry = devices.entries.get(data.device);
                 if (!entry?.hardware || entry.state === "changed" || entry.state === "conflict")
@@ -79,7 +110,7 @@ export function admin(
                     data.device,
                     data.serial,
                     data.modes,
-                    id => !!sessions.owner(id) || sessions.controlling.has(id),
+                    id => !!sessions.owner(id) || sessions.controlled(id),
                 );
                 log(data.device, data.modes ? "已确认多模式身份" : "已解除多模式关联");
                 return;
@@ -120,6 +151,8 @@ export function admin(
             case "forget": {
                 if (sessions.owner(data.device)) throw Error("请先撤销授权");
                 if (!devices.entries.get(data.device)?.remote) break;
+                for (const pair of mobile.view?.pairs ?? [])
+                    if (pair.device === data.device) mobile.revoke(pair.id);
                 devices.forget(data.device);
                 previous.delete(data.device);
                 return;
@@ -127,139 +160,189 @@ export function admin(
             case "pause": {
                 const d = devices.entries.get(data.device);
                 if (!d || typeof data.paused !== "boolean") break;
-                d.paused = data.paused;
-                sessions.sync();
+                sessions.pause(d.id, data.paused);
                 return;
             }
         }
         throw Error("无效操作");
     }
-    const http = createServer(async (req, res) => {
-        res.setHeader("Cache-Control", "no-store");
-        res.setHeader("X-Frame-Options", "DENY");
-        res.setHeader("X-Content-Type-Options", "nosniff");
-        res.setHeader("Referrer-Policy", "no-referrer");
-        res.setHeader(
-            "Content-Security-Policy",
-            `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://${host}; img-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'`,
-        );
-        const fail = (status: number, message = "") =>
-            res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" }).end(message);
-        if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== origin))
-            return fail(403);
-        const path = req.url?.split("?")[0] || "/";
-        if (path.startsWith("/api/")) {
-            if (req.headers.authorization !== `Bearer ${secret}`)
-                return fail(401, "请通过服务端终端输出的本机链接登录");
-            if (path === "/api/action" && req.method === "POST" && req.headers.origin === origin) {
-                try {
-                    await act(await parseAction(req));
-                    refresh();
-                } catch (e) {
-                    return fail(400, e instanceof Error ? e.message : "请求失败");
-                }
-            } else if (
-                path === "/api/detect" &&
-                req.method === "POST" &&
-                req.headers.origin === origin
-            ) {
-                try {
-                    const detected = await tools.detect();
-                    return res
-                        .writeHead(200, { "Content-Type": "application/json" })
-                        .end(JSON.stringify(detected));
-                } catch {
-                    return fail(400, "重新检测失败，请检查工具配置");
-                }
-            } else if (path !== "/api/state" || req.method !== "GET") return fail(404);
-            const state: Dashboard = {
-                pin,
-                endpoint,
-                adbOnline: devices.online,
-                fastbootEnabled: Boolean(devices.fastboot),
-                usbAvailable,
-                mirror: Boolean(tools.scrcpy),
-                tools: tools.view,
-                activity,
-                devices: devices.list().map(d => ({
-                    ...d,
-                    controlled: sessions.controlling.has(d.id),
-                })),
-                clients: sessions.list(),
-            };
-            return res
-                .writeHead(200, { "Content-Type": "application/json" })
-                .end(JSON.stringify(state));
-        }
-        if (
-            req.method !== "GET" ||
-            (path !== "/" && (!/^\/_next\/static\/[\w./-]+$/.test(path) || path.includes("..")))
-        )
-            return fail(404);
-        const file = path === "/" ? "index.html" : path.slice(1);
-        try {
-            const bytes = await readFile(resolve(web, file));
-            res.writeHead(200, {
-                "Content-Type": types[extname(file)] ?? "application/octet-stream",
-            }).end(bytes);
-        } catch {
-            return fail(404);
-        }
-    });
     const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
-    http.on("upgrade", (req, socket, head) => {
-        const scrcpy = tools.scrcpy;
-        if (
-            !scrcpy ||
-            req.headers.host !== host ||
-            req.headers.origin !== origin ||
-            req.headers["sec-websocket-protocol"] !== `admin.${secret}` ||
-            !req.url?.startsWith("/api/mirror?")
-        )
-            return socket.destroy();
-        const query = new URL(req.url, origin).searchParams;
-        const id = query.get("id") || "";
-        const control = query.get("control") === "1";
-        const device = devices.entries.get(id);
-        if (
-            !device?.transport ||
-            device.state !== "device" ||
-            (control &&
-                (sessions.controlling.has(id) ||
-                    (query.get("owner") || undefined) !== sessions.owner(id)?.id))
-        )
-            return socket.destroy();
-        const transport = device.transport;
-        wss.handleUpgrade(req, socket, head, ws => {
-            // A controller owns the pause for exactly its WebSocket lifetime. Manual
-            // pauses are independent and must survive the end of a control session.
-            if (control) {
-                sessions.controlling.add(id);
-                sessions.sync();
-                log(id, "开始人工控制");
-            }
-            viewers.set(ws, { id, transport });
-            ws.on("error", () => ws.terminate());
-            let responsive = true;
-            ws.on("pong", () => {
-                responsive = true;
-            });
-            const timer = setInterval(() => {
-                if (!responsive) return ws.terminate();
-                responsive = false;
-                ws.ping();
-            }, 15000);
-            ws.once("close", () => {
-                clearInterval(timer);
-                viewers.delete(ws);
-                if (control) {
-                    sessions.controlling.delete(id);
-                    sessions.sync();
-                    log(id, "结束人工控制");
+    function attach(http: Server, host: string, paired: boolean) {
+        const origin = `${paired ? "https" : "http"}://${host}`;
+        http.on("request", async (req, res) => {
+            res.setHeader("Cache-Control", "no-store");
+            res.setHeader("X-Frame-Options", "DENY");
+            res.setHeader("X-Content-Type-Options", "nosniff");
+            res.setHeader("Referrer-Policy", "no-referrer");
+            res.setHeader(
+                "Content-Security-Policy",
+                `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${paired ? "wss" : "ws"}://${host}; img-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'`,
+            );
+            const fail = (status: number, message = "") =>
+                res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" }).end(message);
+            if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== origin))
+                return fail(403);
+            const path = req.url?.split("?")[0] || "/";
+            if (path.startsWith("/api/") && paired) {
+                const auth = req.headers.authorization;
+                if (!auth?.startsWith("Bearer ")) return fail(401);
+                const token = auth.slice(7);
+                if (
+                    path === "/api/pair" &&
+                    req.method === "POST" &&
+                    req.headers.origin === origin
+                ) {
+                    const session = mobile.redeem(token, req.socket.remoteAddress || "unknown");
+                    if (!session) return fail(401, "配对链接已过期或已使用");
+                    return res.writeHead(200, { "Content-Type": "text/plain" }).end(session);
                 }
-            });
-            mirror(ws, devices.port, transport, control, scrcpy);
+                const pair = mobile.authorize(token);
+                if (!pair) return fail(401, "配对已失效，请重新扫码");
+                if (path !== "/api/state" || req.method !== "GET") return fail(403);
+                const d = devices.entries.get(pair.device);
+                if (!d) return fail(403);
+                const view: MobileView = {
+                    device: d.id,
+                    name:
+                        (d.hardware && devices.profiles.get(d.hardware)?.alias) ||
+                        d.model ||
+                        "Android",
+                    online: d.state === "device" && !!tools.scrcpy,
+                    control: pair.control,
+                    controlled: sessions.controlled(d.id),
+                    owner: pair.control ? occupant(d.id, true) : undefined,
+                };
+                return res
+                    .writeHead(200, { "Content-Type": "application/json" })
+                    .end(JSON.stringify(view));
+            }
+            if (path.startsWith("/api/")) {
+                if (req.headers.authorization !== `Bearer ${secret}`)
+                    return fail(401, "请通过服务端终端输出的本机链接登录");
+                if (
+                    path === "/api/action" &&
+                    req.method === "POST" &&
+                    req.headers.origin === origin
+                ) {
+                    try {
+                        await act(await parseAction(req));
+                        refresh();
+                    } catch (e) {
+                        return fail(400, e instanceof Error ? e.message : "请求失败");
+                    }
+                } else if (
+                    path === "/api/detect" &&
+                    req.method === "POST" &&
+                    req.headers.origin === origin
+                ) {
+                    try {
+                        const detected = await tools.detect();
+                        return res
+                            .writeHead(200, { "Content-Type": "application/json" })
+                            .end(JSON.stringify(detected));
+                    } catch {
+                        return fail(400, "重新检测失败，请检查工具配置");
+                    }
+                } else if (path !== "/api/state" || req.method !== "GET") return fail(404);
+                const state: Dashboard = {
+                    pin,
+                    endpoint,
+                    network: tools.network,
+                    mobile: mobile.view,
+                    adbOnline: devices.online,
+                    fastbootEnabled: Boolean(devices.fastboot),
+                    usbAvailable,
+                    mirror: Boolean(tools.scrcpy),
+                    tools: tools.view,
+                    activity,
+                    devices: devices.list().map(d => ({
+                        ...d,
+                        controlled: sessions.controlled(d.id),
+                        occupant: occupant(d.id, false),
+                    })),
+                    clients: sessions.list(),
+                };
+                return res
+                    .writeHead(200, { "Content-Type": "application/json" })
+                    .end(JSON.stringify(state));
+            }
+            if (
+                req.method !== "GET" ||
+                (path !== "/" && (!/^\/_next\/static\/[\w./-]+$/.test(path) || path.includes("..")))
+            )
+                return fail(404);
+            const file = path === "/" ? "index.html" : path.slice(1);
+            try {
+                const bytes = await readFile(resolve(web, file));
+                res.writeHead(200, {
+                    "Content-Type": types[extname(file)] ?? "application/octet-stream",
+                }).end(bytes);
+            } catch {
+                return fail(404);
+            }
         });
-    });
+        http.on("upgrade", (req, socket, head) => {
+            const scrcpy = tools.scrcpy;
+            const protocol = req.headers["sec-websocket-protocol"];
+            const pair =
+                paired && protocol?.startsWith("mobile.")
+                    ? mobile.authorize(protocol.slice(7))
+                    : undefined;
+            if (
+                !scrcpy ||
+                req.headers.host !== host ||
+                req.headers.origin !== origin ||
+                (paired ? !pair : protocol !== `admin.${secret}`) ||
+                !req.url?.startsWith("/api/mirror?")
+            )
+                return socket.destroy();
+            const query = new URL(req.url, origin).searchParams;
+            const id = query.get("id") || "";
+            const control = query.get("control") === "1";
+            const device = devices.entries.get(id);
+            if (
+                !device?.transport ||
+                !device.hardware ||
+                (pair &&
+                    (pair.device !== id ||
+                        (control && !pair.control) ||
+                        [...viewers.values()].filter(v => v.pair === pair.id).length >= 2)) ||
+                device.state !== "device" ||
+                (control &&
+                    (sessions.controlled(id) ||
+                        (query.get("owner") || undefined) !== occupant(id, paired)))
+            )
+                return socket.destroy();
+            const transport = device.transport;
+            wss.handleUpgrade(req, socket, head, ws => {
+                // A controller owns the pause for exactly its WebSocket lifetime. Manual
+                // pauses are independent and must survive the end of a control session.
+                const release = control ? sessions.startControl(id) : undefined;
+                if (control) log(id, pair ? "开始移动端控制" : "开始人工控制");
+                viewers.set(ws, { id, transport, pair: pair?.id });
+                ws.on("error", () => ws.terminate());
+                let responsive = true;
+                ws.on("pong", () => {
+                    responsive = true;
+                });
+                const timer = setInterval(() => {
+                    if (!responsive) return ws.terminate();
+                    responsive = false;
+                    ws.ping();
+                }, 15000);
+                ws.once("close", () => {
+                    clearInterval(timer);
+                    viewers.delete(ws);
+                    if (control) {
+                        release?.();
+                        log(id, "结束人工控制");
+                    }
+                });
+                mirror(ws, devices.port, transport, control, scrcpy);
+            });
+        });
+    }
+    const http = createServer();
+    attach(http, `127.0.0.1:${port}`, false);
     return { http, refresh };
 }

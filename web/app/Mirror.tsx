@@ -100,14 +100,41 @@ function controls(canvas: HTMLCanvasElement, ws: WebSocket, signal: AbortSignal)
     );
 }
 
+async function unsupported() {
+    if (!window.isSecureContext) return "浏览器需要 HTTPS 安全连接或本机地址";
+    if (!window.VideoDecoder?.isConfigSupported) return "浏览器不支持 WebCodecs 视频解码";
+    try {
+        const result = await VideoDecoder.isConfigSupported({
+            codec: "avc1.42E01F",
+            codedWidth: 1024,
+            codedHeight: 576,
+        });
+        if (!result.supported) return "浏览器不支持 H.264 视频解码";
+    } catch {
+        return "浏览器无法确认 H.264 解码能力";
+    }
+    if (!document.createElement("canvas").getContext("2d")) return "浏览器不支持画布预览";
+}
+export function BrowserCheck() {
+    const [status, report] = useState("正在检测浏览器投屏能力…");
+    useEffect(() => {
+        void unsupported().then(reason =>
+            report(reason || "浏览器自检通过 · 支持 H.264 解码和画布预览"),
+        );
+    }, []);
+    return <p role="status">{status}</p>;
+}
+
 export default function Mirror({
     id,
     control,
     owner,
+    mobile = false,
 }: {
     id: string;
     control: boolean;
     owner?: string;
+    mobile?: boolean;
 }) {
     const channel = useRef<WebSocket | null>(null);
     const [generation, retry] = useState(0);
@@ -135,11 +162,10 @@ export default function Mirror({
         }
 
         async function start() {
-            const token = sessionStorage.getItem("staff.admin");
+            const token = sessionStorage.getItem(mobile ? "staff.mobile" : "staff.admin");
             if (!token) return stop("请通过本机管理链接登录");
-            if (!window.isSecureContext || !window.VideoDecoder) {
-                return stop("请使用支持 WebCodecs 的浏览器和 HTTPS 或本机地址");
-            }
+            const reason = await unsupported();
+            if (reason) return stop(reason);
             const { WebCodecsVideoDecoder } = await import("@yume-chan/scrcpy-decoder-webcodecs");
             if (signal.aborted) return;
             const context = canvas.getContext("2d", { alpha: false });
@@ -149,7 +175,7 @@ export default function Mirror({
             url.searchParams.set("id", id);
             url.searchParams.set("control", control ? "1" : "0");
             if (control && owner) url.searchParams.set("owner", owner);
-            const socket = new WebSocket(url, "admin." + token);
+            const socket = new WebSocket(url, (mobile ? "mobile." : "admin.") + token);
             ws = socket;
             socket.binaryType = "arraybuffer";
             socket.onclose = event => stop(event.reason || "预览已断开");
@@ -194,7 +220,7 @@ export default function Mirror({
         setStatus("正在连接预览…");
         void start().catch(() => stop("无法初始化预览"));
         return () => stop();
-    }, [id, control, owner, generation]);
+    }, [id, control, owner, mobile, generation]);
     function navigation(key: string) {
         if (channel.current?.readyState === WebSocket.OPEN)
             channel.current.send(JSON.stringify({ type: "key", key }));

@@ -24,6 +24,7 @@ export interface DeviceView {
     android?: string;
     battery?: number;
     controlled?: boolean;
+    occupant?: string;
     alias?: string;
     note?: string;
 }
@@ -41,7 +42,38 @@ export interface Activity {
     device: string;
     message: string;
 }
+export type Listener = { host: string; port: number };
+export type NetworkSettings = Listener & {
+    hosts: string[];
+    hostLocked: boolean;
+    portLocked: boolean;
+};
+export type Pairing = {
+    id: string;
+    device: string;
+    control: boolean;
+    expires: number;
+    address?: string;
+};
+export type MobileAccess = {
+    origin: string;
+    fingerprint: string;
+    publicCert?: string;
+    generated: boolean;
+    pairs: Pairing[];
+    invite?: string;
+};
+export type MobileView = {
+    device: string;
+    name: string;
+    online: boolean;
+    control: boolean;
+    controlled: boolean;
+    owner?: string;
+};
 export interface Dashboard {
+    network: NetworkSettings;
+    mobile?: MobileAccess;
     pin: string;
     endpoint: string;
     mirror: boolean;
@@ -55,6 +87,10 @@ export interface Dashboard {
     limited?: boolean;
 }
 export type Action =
+    | { op: "network"; listener: Listener }
+    | { op: "mobile"; listener: Listener | null }
+    | { op: "invite"; device: string; control: boolean }
+    | { op: "unpair"; id: string }
     | { op: "assign"; client: string; devices: string[]; fastboot?: string[] }
     | { op: "revoke"; client: string }
     | { op: "pause"; device: string; paused: boolean }
