@@ -37,7 +37,8 @@ jobs:
               run: |
                   version=${GITHUB_REF_NAME#server-v}
                   expected="sha512-$(openssl dgst -sha512 -binary ./server.tgz | openssl base64 -A)"
-                  for delay in 0 5 10 20 30; do
+                  # Registry metadata may lag a successful publish by several minutes.
+                  for delay in 0 5 10 20 30 45 60 90 120; do
                       sleep "$delay"
                       actual=$(npm view "staff-device-server@$version" dist.integrity --prefer-online --fetch-retries=0) || continue
                       if [[ "$actual" == "$expected" ]]; then exit 0; fi
