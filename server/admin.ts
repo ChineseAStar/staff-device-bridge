@@ -1,5 +1,6 @@
 import { createServer, type Server, type IncomingMessage } from "node:http";
-import { AdminAuth } from "./admin-auth.js";
+import { randomBytes } from "node:crypto";
+import type { AdminAuth } from "./admin-auth.js";
 import { RemoteAdmin } from "./remote-admin.js";
 import { Mobile } from "./mobile.js";
 import { fingerprint } from "../shared/wire.js";
@@ -41,7 +42,7 @@ export function admin(
     devices: Devices,
     sessions: Sessions,
     port: number,
-    secret: string,
+    auth: AdminAuth,
     pin: string,
     endpoint: string,
     tools: ToolSettings,
@@ -56,8 +57,8 @@ export function admin(
         if (activity.length > 100) activity.pop();
     }
     const local = new URL(`http://127.0.0.1:${port}`).origin;
-    const auth = new AdminAuth(home, local, secret);
-    const remote = new RemoteAdmin(home, tools.network.host, port, auth, (server, origin) =>
+    const secret = randomBytes(32).toString("hex");
+    const remote = new RemoteAdmin(home, tools.network.host, port, (server, origin) =>
         attach(server, origin, "remote"),
     );
     const viewers = new Map<
@@ -233,11 +234,10 @@ export function admin(
             if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== origin))
                 return fail(403);
             const path = req.url?.split("?")[0] || "/";
-            if (mode === "remote" && !auth.enabled) return fail(403);
             if (path === "/api/entry" && req.method === "GET")
                 return res
                     .writeHead(200, { "Content-Type": "application/json" })
-                    .end(JSON.stringify({ mode, password: !paired && auth.configured }));
+                    .end(JSON.stringify({ mode }));
             if (path.startsWith("/api/") && paired) {
                 const auth = req.headers.authorization;
                 if (!auth?.startsWith("Bearer ")) return fail(401);
@@ -272,16 +272,12 @@ export function admin(
                     .end(JSON.stringify(view));
             }
             if (path.startsWith("/api/")) {
+                const address = req.socket.remoteAddress ?? "unknown";
                 const post = req.method === "POST" && req.headers.origin === origin;
                 if (post && path === "/api/login") {
                     try {
                         const { password, remember } = await parseBody(req, 2048);
-                        const session = await auth.login(
-                            origin,
-                            req.socket.remoteAddress ?? "unknown",
-                            password,
-                            remember,
-                        );
+                        const session = await auth.login(origin, address, password, remember);
                         if (session === "busy") return fail(429, "登录过于频繁，请一分钟后重试");
                         if (!session) return fail(401, "管理密码不正确");
                         expireViewers();
@@ -307,11 +303,16 @@ export function admin(
                         const action: Action = await parseBody(req);
                         if (!auth.valid(login, origin)) return fail(401);
                         if (action.op === "management") {
-                            if (mode !== "local") return fail(403, "请在本机设置远程管理");
-                            const session = await remote.configure(login, action);
-                            if (session) res.setHeader("X-Admin-Session", session);
+                            const session = await auth.changePassword(
+                                login,
+                                origin,
+                                address,
+                                action.currentPassword,
+                                action.password,
+                            );
+                            res.setHeader("X-Admin-Session", session);
                             expireViewers();
-                            log("", action.enabled ? "已更新远程管理设置" : "远程管理已关闭");
+                            log("", "管理密码已更新");
                         } else {
                             await act(action);
                         }
@@ -329,6 +330,13 @@ export function admin(
                         return fail(400, "重新检测失败，请检查工具配置");
                     }
                 } else if (path !== "/api/state" || req.method !== "GET") return fail(404);
+                else if (req.headers["x-admin-active"] === "1") {
+                    try {
+                        auth.renew(login, origin);
+                    } catch {
+                        return fail(503, "登录续期保存失败，请检查设置目录权限");
+                    }
+                }
                 const grants = sessions.allocations();
                 const state: Dashboard = {
                     pin,
@@ -442,5 +450,5 @@ export function admin(
     }
     const http = createServer();
     attach(http, local, "local");
-    return { http, refresh, remote, url: auth.configured ? `${local}/` : `${local}/#${secret}` };
+    return { http, refresh, remote, url: `${local}/` };
 }

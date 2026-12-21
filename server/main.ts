@@ -3,7 +3,7 @@ import { serverOptions } from "./cli.js";
 import { clientCommand } from "../shared/client.js";
 import pkg from "../packages/server/package.json" with { type: "json" };
 import { createServer } from "node:tls";
-import { X509Certificate, randomBytes } from "node:crypto";
+import { X509Certificate } from "node:crypto";
 import { resolve } from "node:path";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { generate } from "selfsigned";
@@ -13,6 +13,7 @@ import { Sessions } from "./session.js";
 import { fingerprint, protocolVersion } from "../shared/wire.js";
 import { usbAvailable } from "./fastboot-usb.js";
 import { admin } from "./admin.js";
+import { AdminAuth } from "./admin-auth.js";
 
 const { home, web, adbPort } = serverOptions();
 console.log(`Staff Device Bridge Server ${pkg.version} (protocol v${protocolVersion})`);
@@ -36,7 +37,7 @@ async function identity() {
 const { key, cert } = await identity();
 const nativeUsb = await usbAvailable();
 const pin = fingerprint(new X509Certificate(cert).raw);
-const secret = randomBytes(32).toString("hex");
+const auth = await AdminAuth.open(home);
 const devices: Devices = new Devices(
     adbPort,
     () => {
@@ -58,7 +59,7 @@ if (port === web || port === adbPort) {
     console.error("Choose distinct ports for --port, --web-port and --adb-port.");
     process.exit(1);
 }
-const webUI = admin(devices, sessions, web, secret, pin, `${host}:${port}`, tools, nativeUsb, home);
+const webUI = admin(devices, sessions, web, auth, pin, `${host}:${port}`, tools, nativeUsb, home);
 const tls = createServer({ key, cert, minVersion: "TLSv1.3", handshakeTimeout: 8000 }, socket =>
     sessions.accept(socket),
 );
@@ -85,5 +86,8 @@ tls.listen(port, host, () => {
 await webUI.remote.start();
 webUI.http.listen(web, "127.0.0.1", () => {
     console.log(`Admin: ${webUI.url}`);
-    for (const site of webUI.remote.view(true).sites) console.log(`Remote admin: ${site.origin}/`);
+    for (const site of webUI.remote.view(true).sites) {
+        console.log(`Remote admin: ${site.origin}/`);
+        console.log(`Admin HTTPS certificate SHA256: ${site.fingerprint}`);
+    }
 });

@@ -145,7 +145,17 @@ jobs:
                       });
                       const server = start('server', adb, '--host', host, '--port', String(tls), '--web-port', String(web));
                       const origin = `http://${host}:${web}`;
-                      const [, secret] = await wait('Admin URL', () => server.output.match(/Admin: \S+\/#([a-f0-9]{64})/));
+                      async function signIn(proc, origin, dir) {
+                          await wait('Admin URL', () => proc.output.includes(`Admin: ${origin}/`));
+                          const password = readFileSync(resolve(dir, 'admin-password.txt'), 'utf8').trim();
+                          assert(/^[A-Za-z0-9]{8}$/.test(password));
+                          assert(!proc.output.includes(password) && !proc.output.includes('/#'));
+                          const res = await fetch(origin + '/api/login', { method: 'POST', headers: { origin },
+                              body: JSON.stringify({ password, remember: false }) });
+                          assert.equal(res.status, 200);
+                          return { password, token: await res.text() };
+                      }
+                      const { token: secret } = await signIn(server, origin, home);
                       async function api(action) {
                           const res = await fetch(origin + (action ? '/api/action' : '/api/state'), {
                               method: action ? 'POST' : 'GET', body: JSON.stringify(action), redirect: 'error',
@@ -162,6 +172,7 @@ jobs:
                       assert.equal((await fetch(origin + '/api/state', { redirect: 'error' })).status, 401);
                       const state = await api();
                       assert.equal(state.endpoint, `${host}:${tls}`);
+                      assert(!state.management.enabled);
                       const scrcpy = state.tools.resolved.scrcpy;
                       assert(state.mirror && !state.fastbootEnabled);
                       assert.equal(scrcpy.path, resolve(`node_modules/staff-device-server/dist/assets/scrcpy-server-v${scrcpy.version}`));
@@ -229,21 +240,12 @@ jobs:
                       const ip = '127.0.0.2', local = `http://${host}:19557`, remote = `https://${ip}:19557`;
                       const consoleServer = start('server', adb, '--home', resolve('admin-home'), '--host', ip,
                           '--web-port', '19557', '--port', '19558');
-                      const [, bootstrap] = await wait('local bootstrap', () => consoleServer.output.match(/Admin: \S+\/#([a-f0-9]{64})/));
-                      const admin = (token, action) => fetch(local + (action ? '/api/action' : '/api/state'), {
-                          method: action ? 'POST' : 'GET', body: JSON.stringify(action),
-                          headers: { origin: local, authorization: `Bearer ${token}` },
-                      });
-                      assert.equal((await (await admin(bootstrap)).json()).management.enabled, false);
-                      const password = randomBytes(24).toString('hex');
-                      const enabled = await admin(bootstrap, { op: 'management', enabled: true, password });
-                      assert.equal(enabled.status, 200);
-                      const localToken = enabled.headers.get('x-admin-session');
-                      const [site] = (await enabled.json()).management.sites;
+                      const { password, token: localToken } = await signIn(consoleServer, local, 'admin-home');
+                      const admin = token => fetch(local + '/api/state', { headers: { authorization: `Bearer ${token}` } });
+                      const [site] = (await (await admin(localToken)).json()).management.sites;
                       assert.equal(site.origin, remote);
-                      assert.equal((await admin(bootstrap)).status, 401);
-                      const https = (token, body) => new Promise((resolve, reject) => {
-                          const req = httpsRequest(remote + (body ? '/api/login' : '/api/state'), {
+                      const https = (token, body, path = body ? 'login' : 'state') => new Promise((resolve, reject) => {
+                          const req = httpsRequest(remote + '/api/' + path, {
                               ca: site.publicCert, method: body ? 'POST' : 'GET', agent: false,
                               headers: { origin: remote, authorization: `Bearer ${token}` },
                           }, res => {
@@ -258,8 +260,16 @@ jobs:
                       assert.equal(login.status, 200);
                       assert.equal((await https(login.text)).status, 200);
                       assert.equal((await admin(login.text)).status, 401);
-                      assert.equal((await admin(localToken, { op: 'management', enabled: false })).status, 200);
-                      await assert.rejects(https(login.text), { code: 'ECONNREFUSED' });
+                      const sessions = () => JSON.parse(readFileSync('admin-home/admin.json', 'utf8')).sessions;
+                      const [tab, saved] = sessions();
+                      assert(tab.expires <= Date.now() + 8 * 3600000 && saved.expires > Date.now() + 89 * 86400000);
+                      const change = { op: 'management', currentPassword: password, password: randomBytes(4).toString('hex') };
+                      assert.equal((await https(login.text, { ...change, currentPassword: '' }, 'action')).status, 400);
+                      assert.equal((await https(login.text, change, 'action')).status, 200);
+                      assert(!existsSync('admin-home/admin-password.txt'));
+                      assert.equal((await admin(localToken)).status, 401);
+                      assert.equal((await https(login.text)).status, 401);
+                      assert.equal((await https('', { password: change.password, remember: false })).status, 200);
                   });
                   JS
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

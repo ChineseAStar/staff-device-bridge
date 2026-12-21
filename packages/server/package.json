@@ -1,8 +1,8 @@
 {
     "name": "staff-device-server",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "type": "module",
-    "description": "Staff Device Bridge host for sharing Android devices with ADB, Fastboot and a Web console with optional remote HTTPS access",
+    "description": "Staff Device Bridge host for sharing Android devices with ADB, Fastboot and a Web console with HTTPS remote access",
     "license": "Apache-2.0",
     "repository": {
         "type": "git",

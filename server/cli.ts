@@ -11,10 +11,10 @@ import { ipv4Interfaces } from "./settings.js";
 
 const usage = `Usage: staff-device-server [options]
 
-  --host IPv4          Device and optional remote admin IP (DEVICE_HOST, default 127.0.0.1).
-                       0.0.0.0 selects ALL IPv4 interfaces. Remote admin is off by default.
+  --host IPv4          Device and Web admin IP (DEVICE_HOST, default 127.0.0.1).
+                       0.0.0.0 opens BOTH services on ALL IPv4 interfaces.
   --port PORT          Client TLS port (DEVICE_PORT, default 9528)
-  --web-port PORT      Admin port (WEB_PORT, default 9527; remote HTTPS opt-in)
+  --web-port PORT      Admin port (WEB_PORT, default 9527; remote HTTPS)
   --adb-port PORT      Host ADB server (ANDROID_ADB_SERVER_PORT, default 5037)
   --home DIR           Config and identity (STAFF_DEVICE_HOME, ~/.staff-device)
   --adb-path FILE      Host adb executable (ADB_PATH)
@@ -28,8 +28,8 @@ const usage = `Usage: staff-device-server [options]
 CLI flags override environment, saved settings and defaults, in that order.
 Example (Windows or Linux): staff-device-server --host 192.168.1.100 --port 9528
 Choose an address from --list-interfaces. If a port is in use, choose a free one.
-Restrict inbound traffic to trusted test hosts. Do not share the Admin URL.
-Copy a Client command into your container startup script and approve the request locally.`;
+Restrict inbound traffic to trusted test hosts. The initial password is in <home>/admin-password.txt.
+Copy a Client command into your container startup script and approve the request in the console.`;
 
 export function serverOptions() {
     try {

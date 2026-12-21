@@ -9,7 +9,7 @@ import Tools from "./Tools";
 import Network from "./Network";
 import Mobile from "./Mobile";
 import Login from "./Login";
-import { adminToken, adminHeaders, saveLogin, clearLogin } from "./adminSession";
+import { adminToken, adminHeaders, replaceLogin, clearLogin } from "./adminSession";
 
 const pages = ["设备管理", "客户端", "活动记录", "设置"] as const;
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
@@ -35,7 +35,7 @@ function matches(filter: Filter, d: DeviceView) {
     }
 }
 export default function Home() {
-    const [entry, setEntry] = useState<{ mode: WebEntry; password: boolean }>();
+    const [entry, setEntry] = useState<WebEntry>();
     const [loggedIn, setLogin] = useState(false);
     const [error, fail] = useState(false);
     useEffect(() => {
@@ -50,12 +50,11 @@ export default function Home() {
                 if (info.mode !== "mobile") {
                     const key = location.hash.slice(1);
                     if (/^[a-f0-9]{64}$/.test(key)) {
-                        if (info.mode === "local" && !info.password) saveLogin(key);
                         history.replaceState(null, "", "/");
                     }
                     setLogin(!!adminToken());
                 }
-                setEntry(info);
+                setEntry(info.mode);
             } catch {
                 if (!controller.signal.aborted) fail(true);
             }
@@ -70,8 +69,8 @@ export default function Home() {
             </main>
         );
     if (!entry) return null;
-    if (entry.mode === "mobile") return <Mobile />;
-    if (!loggedIn) return <Login password={entry.password} ready={() => setLogin(true)} />;
+    if (entry === "mobile") return <Mobile />;
+    if (!loggedIn) return <Login ready={() => setLogin(true)} />;
     return (
         <Admin
             expired={() => {
@@ -101,11 +100,15 @@ function Admin({ expired }: { expired: () => void }) {
     const load: (action?: Action) => Promise<boolean> = async action => {
         if (busy.current) return false;
         const current = ++rev.current;
+        const token = adminToken();
         busy.current = !!action;
         try {
             const response = await fetch(action ? "/api/action" : "/api/state", {
                 method: action ? "POST" : "GET",
-                headers: adminHeaders(),
+                headers:
+                    !action && !document.hidden
+                        ? { ...adminHeaders(), "X-Admin-Active": "1" }
+                        : adminHeaders(),
                 body: action && JSON.stringify(action),
                 signal: AbortSignal.timeout(
                     action?.op === "check"
@@ -116,7 +119,7 @@ function Admin({ expired }: { expired: () => void }) {
                 ),
             });
             if (current !== rev.current) return false;
-            if (response.status === 401) {
+            if (response.status === 401 && token === adminToken()) {
                 expired();
                 return false;
             }
@@ -129,7 +132,7 @@ function Admin({ expired }: { expired: () => void }) {
                 throw Error(message || "管理服务不可用");
             }
             const session = response.headers.get("X-Admin-Session");
-            if (session) saveLogin(session);
+            if (token && session) replaceLogin(token, session);
             const state = await response.json();
             if (current !== rev.current) return false;
             set(state);
@@ -208,7 +211,7 @@ function Admin({ expired }: { expired: () => void }) {
                                 ? "ADB 已连接"
                                 : "等待本机 ADB"}
                     </span>
-                    {data?.management.configured && (
+                    {data && (
                         <button
                             onClick={async () => {
                                 try {

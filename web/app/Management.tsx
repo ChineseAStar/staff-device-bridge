@@ -8,28 +8,29 @@ export default function Management({
     data: Dashboard;
     submit: (action: Action) => Promise<boolean>;
 }) {
-    const { local, enabled, configured, sites, error } = data.management;
+    const { local, enabled, sites, error } = data.management;
     const host = data.endpoint.split(":")[0];
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState("");
     const [changing, change] = useState(false);
-    async function apply(action: Extract<Action, { op: "management" }>) {
+    async function changePassword(form: FormData) {
         if (busy) return;
+        const password = String(form.get("password"));
+        if (password !== form.get("repeat")) return setMessage("两次输入的密码不一致。");
         setBusy(true);
         setMessage("");
-        if (await submit(action)) {
-            setMessage(
-                changing
-                    ? "管理密码已更新，其他登录已失效。"
-                    : action.enabled
-                      ? "已开启远程管理。"
-                      : "已断开远程管理，管理密码仍有效。",
-            );
+        if (
+            await submit({
+                op: "management",
+                currentPassword: String(form.get("current")),
+                password,
+            })
+        ) {
+            setMessage("管理密码已更新，其他登录已失效。");
             change(false);
         }
         setBusy(false);
     }
-    const loopback = host === "127.0.0.1";
     return (
         <article>
             <div className="row">
@@ -39,7 +40,7 @@ export default function Management({
                 </span>
             </div>
             {!local ? (
-                <p>当前为远程管理。更改密码或关闭远程管理，请使用服务器本机控制台。</p>
+                <p>当前使用 HTTPS 远程管理。</p>
             ) : (
                 <>
                     {error && <p role="alert">{error}</p>}
@@ -50,8 +51,8 @@ export default function Management({
                     {host === "0.0.0.0" && (
                         <p>所有网卡可能包括公网和虚拟网卡。请先限制防火墙来源。</p>
                     )}
-                    {loopback && (
-                        <p>请先将设备通道设为可达的 IPv4 并重启 Server，再开启远程管理。</p>
+                    {host === "127.0.0.1" && (
+                        <p>仅限本机。将设备通道设为可达的内网 IPv4 并重启 Server 即可远程管理。</p>
                     )}
                     {sites.length > 0 && (
                         <p>先在管理电脑上核对并信任对应证书，再访问以下地址。不要跳过证书警告。</p>
@@ -73,111 +74,75 @@ export default function Management({
                             </details>
                         </div>
                     ))}
-                    {!configured || changing ? (
-                        <form
-                            key={String(configured)}
-                            onSubmit={e => {
-                                e.preventDefault();
-                                const form = new FormData(e.currentTarget);
-                                const password = String(form.get("password"));
-                                if (password !== form.get("repeat"))
-                                    return setMessage("两次输入的密码不一致。");
-                                void apply({
-                                    op: "management",
-                                    enabled: configured ? enabled : true,
-                                    password,
-                                    currentPassword: configured
-                                        ? String(form.get("current"))
-                                        : undefined,
-                                });
-                            }}
-                        >
-                            {configured && (
-                                <label>
-                                    当前管理密码
-                                    <input
-                                        type="password"
-                                        name="current"
-                                        autoComplete="current-password"
-                                        required
-                                    />
-                                </label>
-                            )}
-                            <label>
-                                {configured ? "新管理密码" : "设置管理密码"}
-                                <input
-                                    type="password"
-                                    name="password"
-                                    placeholder="至少 12 个字符"
-                                    autoComplete="new-password"
-                                    minLength={12}
-                                    maxLength={128}
-                                    required
-                                />
-                            </label>
-                            <label>
-                                确认管理密码
-                                <input
-                                    type="password"
-                                    name="repeat"
-                                    autoComplete="new-password"
-                                    minLength={12}
-                                    maxLength={128}
-                                    required
-                                />
-                            </label>
-                            <small>
-                                {configured
-                                    ? "保存后其他管理登录及其投屏会话将失效。"
-                                    : "设置后本机和远程都使用密码登录，原 Admin 链接密钥将失效。"}
-                            </small>
-                            <div className="actions">
-                                <button
-                                    className="primary"
-                                    disabled={busy || (!configured && loopback)}
-                                >
-                                    {configured ? "保存新密码" : "允许远程管理"}
-                                </button>
-                                {configured && (
-                                    <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() => change(false)}
-                                    >
-                                        取消
-                                    </button>
-                                )}
-                            </div>
-                        </form>
-                    ) : (
-                        <div className="actions">
-                            <button
-                                disabled={busy || (!enabled && loopback)}
-                                onClick={() => {
-                                    if (
-                                        enabled &&
-                                        !confirm("关闭后远程管理员将立即断开，需在本机重新开启。")
-                                    )
-                                        return;
-                                    void apply({ op: "management", enabled: !enabled });
-                                }}
-                            >
-                                {enabled ? "关闭远程管理" : "允许远程管理"}
-                            </button>
-                            <button
-                                disabled={busy}
-                                onClick={() => {
-                                    change(true);
-                                    setMessage("");
-                                }}
-                            >
-                                修改管理密码
-                            </button>
-                        </div>
-                    )}
-                    {message && <p role="status">{message}</p>}
                 </>
             )}
+            {changing ? (
+                <form
+                    onSubmit={e => {
+                        e.preventDefault();
+                        void changePassword(new FormData(e.currentTarget));
+                    }}
+                >
+                    <label>
+                        当前管理密码
+                        <input
+                            type="password"
+                            name="current"
+                            autoComplete="current-password"
+                            required
+                        />
+                    </label>
+                    <label>
+                        新管理密码
+                        <input
+                            type="password"
+                            name="password"
+                            placeholder="至少 8 个字符"
+                            autoComplete="new-password"
+                            minLength={8}
+                            maxLength={128}
+                            required
+                        />
+                    </label>
+                    <label>
+                        确认管理密码
+                        <input
+                            type="password"
+                            name="repeat"
+                            autoComplete="new-password"
+                            minLength={8}
+                            maxLength={128}
+                            required
+                        />
+                    </label>
+                    <small>保存后初始密码文件将删除，其他管理登录及其投屏会话将失效。</small>
+                    <div className="actions">
+                        <button className="primary" disabled={busy}>
+                            保存新密码
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                                change(false);
+                                setMessage("");
+                            }}
+                        >
+                            取消
+                        </button>
+                    </div>
+                </form>
+            ) : (
+                <button
+                    onClick={() => {
+                        change(true);
+                        setMessage("");
+                    }}
+                >
+                    修改管理密码
+                </button>
+            )}
+            {message && <p role="status">{message}</p>}
         </article>
     );
 }

@@ -1,29 +1,25 @@
 import { X509Certificate } from "node:crypto";
 import { createServer, type Server } from "node:https";
-import type { Action, Management } from "../shared/admin.js";
-import type { AdminAuth } from "./admin-auth.js";
+import type { Management } from "../shared/admin.js";
 import { ipv4Interfaces } from "./settings.js";
 import { certificate } from "./web-certificate.js";
 
-// Keep loopback HTTP separate: never expose the bootstrap page over plain HTTP
+// Keep loopback HTTP separate: never expose the admin page over plain HTTP
 // on a LAN socket, even when the device listener binds to all interfaces.
 export class RemoteAdmin {
     private servers = new Map<Server, Management["sites"][number]>();
-    private changing = false;
     private error?: string;
     constructor(
         private home: string,
         private host: string,
         private port: number,
-        private auth: AdminAuth,
         private attach: (server: Server, origin: string) => void,
     ) {}
     view(local: boolean): Management {
         return {
             local,
-            configured: this.auth.configured,
-            enabled: this.auth.enabled,
-            sites: local && this.auth.enabled ? [...this.servers.values()] : [],
+            enabled: this.servers.size > 0,
+            sites: local ? [...this.servers.values()] : [],
             error: local ? this.error : undefined,
         };
     }
@@ -81,7 +77,7 @@ export class RemoteAdmin {
         if (!this.servers.size) throw Error("没有可用的远程地址，请检查 --host 和证书覆盖的 IPv4");
     }
     async start() {
-        if (!this.auth.enabled) return;
+        if (this.host === "127.0.0.1") return;
         try {
             await this.listen();
         } catch (error) {
@@ -98,29 +94,6 @@ export class RemoteAdmin {
                 throw Error("远程管理端口已被占用");
             if (error instanceof Error && !("code" in error)) throw error;
             throw Error("无法开启远程管理，请检查证书及监听地址");
-        }
-    }
-    async configure(id: string, action: Extract<Action, { op: "management" }>) {
-        if (this.changing || typeof action.enabled !== "boolean")
-            throw Error("请检查设置或稍后重试");
-        this.changing = true;
-        const opening = action.enabled && !this.servers.size;
-        try {
-            if (opening) await this.listen();
-            const session = await this.auth.configure(
-                id,
-                action.enabled,
-                action.password,
-                action.currentPassword,
-            );
-            if (!action.enabled) this.close();
-            this.error = undefined;
-            return session;
-        } catch (error) {
-            if (opening) this.close();
-            throw error;
-        } finally {
-            this.changing = false;
         }
     }
 }
