@@ -3,11 +3,23 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ModeSerials } from "../shared/admin.js";
 
+interface TimeoutBackup {
+    user: number;
+    original: number | null;
+    value: number;
+    previous?: number;
+}
+
+function androidInt(value: number) {
+    return Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+}
+
 interface Profile {
     alias: string;
     note: string;
     modes?: ModeSerials;
     stayOriginal?: number | null;
+    timeout?: TimeoutBackup;
     id?: string;
 }
 export function validSerial(value: unknown): value is string {
@@ -48,6 +60,17 @@ export class Profiles {
                 const value = profile.stayOriginal;
                 if (value != null && (!Number.isInteger(value) || value < 0 || value > 999999999))
                     throw Error("充电常亮备份格式错误");
+                const backup = profile.timeout;
+                if (
+                    backup !== undefined &&
+                    (!backup ||
+                        !androidInt(backup.user) ||
+                        backup.user < 0 ||
+                        (backup.original !== null && !androidInt(backup.original)) ||
+                        !androidInt(backup.value) ||
+                        (backup.previous !== undefined && !androidInt(backup.previous)))
+                )
+                    throw Error("自动休眠备份格式错误");
             }
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -93,16 +116,27 @@ export class Profiles {
     stay(serial: string, stayOriginal?: number | null) {
         this.write(serial, { alias: "", note: "", ...this.get(serial), stayOriginal });
     }
+    timeout(serial: string, timeout?: TimeoutBackup) {
+        this.write(serial, { alias: "", note: "", ...this.get(serial), timeout });
+    }
     bind(serial: string, id: string, modes: ModeSerials | null) {
-        const { alias = "", note = "", stayOriginal } = this.get(serial) ?? {};
-        this.write(
-            serial,
-            modes ? { alias, note, stayOriginal, id, modes } : { alias, note, stayOriginal },
-        );
+        this.write(serial, {
+            alias: "",
+            note: "",
+            ...this.get(serial),
+            id: modes ? id : undefined,
+            modes: modes ?? undefined,
+        });
     }
     private write(serial: string, profile: Profile) {
         const next = new Map(this.profiles);
-        if (profile.modes || profile.alias || profile.note || profile.stayOriginal !== undefined)
+        if (
+            profile.modes ||
+            profile.alias ||
+            profile.note ||
+            profile.stayOriginal !== undefined ||
+            profile.timeout
+        )
             next.set(serial, profile);
         else next.delete(serial);
         const owners = this.index(next);

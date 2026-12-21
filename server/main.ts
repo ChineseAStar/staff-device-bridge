@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { prepareWsl, detectSources, localPath } from "./wsl.js";
 import { serverOptions } from "./cli.js";
 import { clientCommand } from "../shared/client.js";
 import pkg from "../packages/server/package.json" with { type: "json" };
@@ -12,7 +13,12 @@ import { usbAvailable } from "./fastboot-usb.js";
 import { admin } from "./admin.js";
 import { AdminAuth } from "./admin-auth.js";
 
-const { home, web, adbPort } = serverOptions();
+const { home, web, adbPort, listInterfaces } = serverOptions();
+const sources = await prepareWsl(home, adbPort, listInterfaces);
+if (listInterfaces) {
+    for (const { name, host } of ipv4Interfaces()) console.log(`${host}\t${name}`);
+    process.exit(0);
+}
 console.log(`Staff Device Bridge Server ${pkg.version} (protocol v${protocolVersion})`);
 await mkdir(home, { recursive: true, mode: 0o700 });
 const nativeUsb = await usbAvailable();
@@ -26,13 +32,17 @@ const devices: Devices = new Devices(
     home,
 );
 const sessions = new Sessions(devices, home);
-const tools = await loadSettings(home, ({ config, resolved: { adb, fastboot } }) => {
-    if (adb.path) process.env.ADB_PATH = adb.path;
-    else delete process.env.ADB_PATH;
-    devices.configure(Boolean(adb.path), fastboot.path);
-    // A missing executable blocks use but isn't a request to erase saved grants.
-    if (!fastboot.path) sessions.suspendFastboot(config.fastboot === false && !fastboot.locked);
-});
+const tools = await loadSettings(
+    home,
+    ({ config, resolved: { adb, fastboot } }) => {
+        if (adb.path) process.env.ADB_PATH = adb.path;
+        else delete process.env.ADB_PATH;
+        devices.configure(Boolean(adb.path), fastboot.path);
+        // A missing executable blocks use but isn't a request to erase saved grants.
+        if (!fastboot.path) sessions.suspendFastboot(config.fastboot === false && !fastboot.locked);
+    },
+    sources ? { sources, localPath, detect: () => detectSources(adbPort) } : undefined,
+);
 const { host, port } = tools.network;
 if (port === web || port === adbPort) {
     console.error("Choose distinct ports for --port, --web-port and --adb-port.");

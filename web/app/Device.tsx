@@ -5,7 +5,9 @@ import {
     type ClientView,
     type Dashboard,
     type DeviceView,
+    type ScreenChange,
 } from "../../shared/admin";
+import { describe, duration, ScreenTimeout } from "./ScreenTimeout";
 import Terminal from "./Terminal";
 import Mirror from "./Mirror";
 import { KeepAlive } from "./KeepAlive";
@@ -237,16 +239,14 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
     const [expanded, expand] = useState(false);
     const [editing, edit] = useState(false);
     const [changing, setChanging] = useState(false);
-    async function screen(action: "wake" | "swipe" | "stay" | "restore") {
-        const change = action === "stay" || action === "restore";
+    const [sleep, toggleSleep] = useState(false);
+    async function screen(change: ScreenChange | { action: "wake" } | { action: "swipe" }) {
         const message =
-            action === "stay"
-                ? "将修改手机系统设置，充电期间保持亮屏并立即唤醒，可能增加耗电。"
-                : action === "restore"
-                  ? "恢复本程序开启常亮前的系统设置。"
-                  : "";
+            change.action === "wake" || change.action === "swipe"
+                ? ""
+                : `${describe(change)}。将修改手机系统设置。`;
         if (
-            (change || assigned) &&
+            (message || assigned) &&
             !confirm(
                 message +
                     (assigned
@@ -256,8 +256,11 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
         )
             return;
         setChanging(true);
-        await submit({ op: "screen", device: d.id, owner: d.occupant, action });
-        setChanging(false);
+        try {
+            await submit({ op: "screen", device: d.id, owner: d.occupant, ...change });
+        } finally {
+            setChanging(false);
+        }
     }
     const active = d.state === "device";
     const canMirror = data.mirror && active;
@@ -326,6 +329,9 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                                   : "未常亮"}
                         </span>
                     )}
+                    {d.screen?.timeoutMs !== undefined && (
+                        <span>休眠：{duration(d.screen.timeoutMs)}</span>
+                    )}
                     <span>{access}</span>
                     {exclusive && <span>临时独占 · {exclusive.name}</span>}
                     {d.paused && <span>已暂停远程访问</span>}
@@ -364,20 +370,30 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
             </div>
             {active && !expanded && !control && !data.limited && (
                 <div className="actions">
-                    <button disabled={busy || changing} onClick={() => screen("wake")}>
+                    <button disabled={busy || changing} onClick={() => screen({ action: "wake" })}>
                         唤醒
                     </button>
-                    <button disabled={busy || changing} onClick={() => screen("swipe")}>
+                    <button disabled={busy || changing} onClick={() => screen({ action: "swipe" })}>
                         上滑
                     </button>
                     <button
                         disabled={busy || changing}
-                        onClick={() => screen(d.screen?.managed ? "restore" : "stay")}
+                        onClick={() => screen({ action: d.screen?.managed ? "restore" : "stay" })}
                     >
                         {d.screen?.managed ? "恢复原常亮设置" : "充电常亮"}
                     </button>
+                    <button aria-expanded={sleep} onClick={() => toggleSleep(!sleep)}>
+                        自动休眠
+                    </button>
                     <Terminal d={d} />
                 </div>
+            )}
+            {sleep && active && !expanded && !control && !data.limited && (
+                <ScreenTimeout
+                    busy={!!busy || changing}
+                    managed={!!d.screen?.timeoutManaged}
+                    apply={screen}
+                />
             )}
             {view && (
                 <div className="screen">

@@ -4,7 +4,11 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import pkg from "../packages/server/package.json" with { type: "json" };
 import { portNumber } from "../shared/adb.js";
-import { ipv4Interfaces } from "./settings.js";
+
+// WSL can receive either spelling of an absolute tool path.
+function toolPath(path: string) {
+    return /^[a-z]:[\\/]/i.test(path) ? path : resolve(path);
+}
 
 const usage = `Usage: staff-device-server [options]
 
@@ -14,7 +18,7 @@ const usage = `Usage: staff-device-server [options]
   --web-port PORT      HTTP admin port (WEB_PORT, default 9527)
   --adb-port PORT      Host ADB server (ANDROID_ADB_SERVER_PORT, default 5037)
   --home DIR           Configuration directory (STAFF_DEVICE_HOME, ~/.staff-device)
-  --adb-path FILE      Host adb executable (ADB_PATH)
+  --adb-path FILE      Host adb executable (ADB_PATH). In WSL, choose adb or Windows adb.exe.
   --fastboot-path FILE Host fastboot executable (FASTBOOT_PATH)
   --scrcpy-server-path FILE  Android server file (SCRCPY_SERVER_PATH)
   --list-interfaces    List local IPv4 addresses and exit
@@ -48,10 +52,6 @@ export function serverOptions() {
             console.log(values.help ? usage : pkg.version);
             process.exit(0);
         }
-        if (values["list-interfaces"]) {
-            for (const { name, host } of ipv4Interfaces()) console.log(`${host}\t${name}`);
-            process.exit(0);
-        }
         if (Object.values(values).includes("")) throw Error("Empty argument");
         const home = resolve(
             values.home ?? (process.env.STAFF_DEVICE_HOME || resolve(homedir(), ".staff-device")),
@@ -62,10 +62,10 @@ export function serverOptions() {
         if (values["web-port"] !== undefined) process.env.WEB_PORT = values["web-port"];
         if (values["adb-port"] !== undefined)
             process.env.ANDROID_ADB_SERVER_PORT = values["adb-port"];
-        if (values["adb-path"]) process.env.ADB_PATH = resolve(values["adb-path"]);
-        if (values["fastboot-path"]) process.env.FASTBOOT_PATH = resolve(values["fastboot-path"]);
+        if (values["adb-path"]) process.env.ADB_PATH = toolPath(values["adb-path"]);
+        if (values["fastboot-path"]) process.env.FASTBOOT_PATH = toolPath(values["fastboot-path"]);
         if (values["scrcpy-server-path"])
-            process.env.SCRCPY_SERVER_PATH = resolve(values["scrcpy-server-path"]);
+            process.env.SCRCPY_SERVER_PATH = toolPath(values["scrcpy-server-path"]);
         if (process.env.DEVICE_HOST === "localhost") process.env.DEVICE_HOST = "127.0.0.1";
         if (process.env.DEVICE_HOST && !isIPv4(process.env.DEVICE_HOST))
             throw Error("Expected an IPv4 address for --host; use --list-interfaces");
@@ -73,7 +73,7 @@ export function serverOptions() {
         const adbPort = portNumber(process.env.ANDROID_ADB_SERVER_PORT, 5037);
         if (web === adbPort) throw Error("--web-port and --adb-port must differ");
         if (process.env.DEVICE_PORT !== undefined) portNumber(process.env.DEVICE_PORT, 9528);
-        return { home, web, adbPort };
+        return { home, web, adbPort, listInterfaces: !!values["list-interfaces"] };
     } catch (error) {
         const message = (error as Error).message;
         console.error(`staff-device-server: ${message}. Use --help for usage.`);

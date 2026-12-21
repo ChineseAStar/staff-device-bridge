@@ -25,6 +25,8 @@ export type ScreenState = {
     powered?: boolean;
     staying?: boolean;
     managed?: boolean;
+    timeoutMs?: number | null;
+    timeoutManaged?: boolean;
 };
 export interface DeviceView {
     screen?: ScreenState;
@@ -122,14 +124,13 @@ export interface Dashboard {
     activity: Activity[];
     limited?: boolean;
 }
+export type ScreenChange =
+    { action: "stay" | "restore" } | { action: "timeout"; timeoutMs: number | null };
 export type Action =
     | { op: "createGroup"; group: string; devices: string[]; fastboot: string[] }
-    | {
-          op: "screen";
-          device: string;
-          owner?: string;
-          action: "wake" | "swipe" | "stay" | "restore";
-      }
+    | ({ op: "screen"; device: string; owner?: string } & (
+          ScreenChange | { action: "wake" | "swipe" }
+      ))
     | { op: "management"; password: string; currentPassword: string }
     | { op: "connection"; devices: string[]; policy: Partial<ConnectionPolicy> }
     | { op: "ping"; device: string }

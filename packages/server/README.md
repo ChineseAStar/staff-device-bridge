@@ -15,12 +15,18 @@ npx -y staff-device-server@latest --host 192.168.1.100 --port 9528 --web-port 95
 
 Replace the example with your local IPv4 address. The device and admin services listen on the same address (loopback by default). Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` exits without starting any services.
 
-Before public release, use `npx -y --package ./staff-device-server-0.2.4.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
+Before public release, use `npx -y --package ./staff-device-server-0.2.5.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
 
 1. Keep the server running. Use the `Admin:` or `Remote admin:` address and your existing password or the generated password in `~/.staff-device/admin-password.txt`. Never share credentials.
 2. Allow USB debugging on the test phones. Check the tools in Settings. Fastboot is optional. The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone. Local browsers prefer WebCodecs. Remote browsers without WebCodecs fall back to software decoding for H.264 Baseline.
 3. For remote access choose the reachable LAN IPv4 address and device port in Settings, save and restart. Restrict the device port to trusted test hosts and the admin port to trusted management computers. Do not expose the ADB server port.
 4. Share only the `Client:` command. Before granting devices, compare the pending client fingerprint with the SHA256 fingerprint printed by `staff-device-client`. A grant gives the entire test environment broad ADB shell access.
+
+## WSL2 (Server 0.2.5+)
+
+Launch from WSL as usual. Windows ADB requires WSL interop, Windows Node.js 24+ (`node.exe` on the WSL PATH) and Windows access to the package and private WSL settings directory (`0700`). The launcher checks both local ADB servers without starting either for detection. When both tools are installed it prefers WSL unless only Windows has online devices. Only one source is active. In Settings, check the paths, versions and counts, refresh detection, or pin a source and restart the bridge from WSL. Alternatively pass `--adb-path /mnt/c/platform-tools/adb.exe` or an absolute Linux adb path for this run.
+
+The Windows source runs the same installation under Windows Node, retaining the WSL `--home`. ADB operations, mirroring and listeners then use the Windows network. Check `--list-interfaces` and firewall rules on the active system; avoid pinning a Fastboot path from the other OS. Do not forward or expose port 5037.
 
 ## Common commands
 
@@ -38,6 +44,7 @@ Open 常用命令 in the admin console to copy Docker launch, status, logs, wait
 
 - Wake and swipe are available before the first video frame. Starting control wakes the phone and attempts a swipe only on a confirmed non-secure lock screen. Read-only mirroring never wakes the device. PINs and passwords still require manual unlock.
 - Enable charging stay-awake on a single phone or a selected batch. This changes the Android power setting, independently of network keep-alive. It survives disconnection and service restarts. Use Restore while online before removing the device or retiring the server; the original value is saved per physical phone in `profiles.json`.
+- Set a separate inactivity timeout (15–86400 seconds, including custom values) on one phone or a batch. The server writes and verifies `system screen_off_timeout` for the current Android user. This does not wake the phone or guarantee indefinite operation; device policies may shorten the interval. Restore the first saved timeout separately before switching Android users or retiring the server. Unexpected external changes block restoration.
 - The admin-only ADB terminal runs one non-interactive Android shell v2 command per request on the selected device, not on the host. Limits: 30 seconds and 256 KiB of output. Cancel closes the channel but may not stop a process on Android. Commands and screen actions temporarily interrupt remote clients on the phone.
 
 ## Approvals and sharing

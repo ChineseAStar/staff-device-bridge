@@ -25,7 +25,7 @@ async function bundleScrcpy() {
     }
     if (createHash("sha256").update(data).digest("hex") !== scrcpy.sha256)
         throw Error(`SHA256 mismatch for ${filename}`);
-    await mkdir(resolve(out, "assets"));
+    await mkdir(resolve(out, "assets"), { recursive: true });
     await writeFile(resolve(out, "assets", filename), data);
 }
 
@@ -88,4 +88,18 @@ await build({
     outfile,
 });
 await chmod(outfile, 0o755);
-if (target === "server") await Promise.all([bundleWeb(), bundleScrcpy()]);
+if (target === "server") {
+    await Promise.all([
+        bundleWeb(),
+        bundleScrcpy(),
+        build({
+            absWorkingDir: root,
+            entryPoints: ["server/adb-probe.ts"],
+            bundle: true,
+            platform: "node",
+            target: "node24",
+            format: "esm",
+            outfile: resolve(out, "assets/adb-probe.js"),
+        }),
+    ]);
+}

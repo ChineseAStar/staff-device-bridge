@@ -16,7 +16,13 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:pa
 import { promisify } from "node:util";
 import type { Listener, NetworkSettings } from "../shared/admin.js";
 import { portNumber } from "../shared/adb.js";
-import type { ToolConfig, ToolName, ToolsView } from "../shared/tools.js";
+import {
+    toolSide,
+    type AdbSources,
+    type ToolConfig,
+    type ToolName,
+    type ToolsView,
+} from "../shared/tools.js";
 import { fingerprint } from "../shared/wire.js";
 import scrcpyRelease from "./scrcpy.json" with { type: "json" };
 
@@ -93,7 +99,7 @@ function toolConfig(input: unknown): ToolConfig {
     return { adb, fastboot, scrcpy };
 }
 
-async function readSettings(path: string) {
+export async function readSettings(path: string) {
     const data: unknown = JSON.parse(await readFile(path, "utf8"));
     if (!data || typeof data !== "object" || Array.isArray(data))
         throw Error(`配置应为 JSON 对象: ${path}`);
@@ -129,7 +135,7 @@ async function saveSettings(
     }
 }
 
-async function executable(
+export async function executable(
     name: "adb" | "fastboot",
     value: string | false,
     env?: string,
@@ -201,7 +207,7 @@ async function scrcpyServer(home: string, value: string | false, env?: string) {
     }
 }
 
-async function version(path: string, arg: string) {
+export async function version(path: string, arg: string) {
     if (!path) return "";
     try {
         const { stdout, stderr } = await run(path, [arg], {
@@ -229,7 +235,15 @@ async function readVersions({ adb, fastboot }: ToolsView["resolved"]) {
     ]);
 }
 
-export async function loadSettings(home: string, apply: (view: ToolsView) => void) {
+export async function loadSettings(
+    home: string,
+    apply: (view: ToolsView) => void,
+    discovery?: {
+        sources: AdbSources;
+        localPath: (path: string) => Promise<string>;
+        detect: () => Promise<AdbSources>;
+    },
+) {
     const path = join(home, "settings.json");
     console.log(`本机设置: ${path}`);
     try {
@@ -246,6 +260,8 @@ export async function loadSettings(home: string, apply: (view: ToolsView) => voi
         fastboot: process.env.FASTBOOT_PATH,
         scrcpy: process.env.SCRCPY_SERVER_PATH,
     };
+    let sources = discovery?.sources;
+    let liveAdb: string | undefined;
     async function resolveTools(next?: ToolConfig) {
         const saved = await readSettings(path);
         const config = next ?? saved.config;
@@ -253,9 +269,30 @@ export async function loadSettings(home: string, apply: (view: ToolsView) => voi
             if (env[name] && config[name] !== saved.config[name])
                 throw Error(`${name} 已由启动参数或环境变量指定`);
         }
-        const adb = await executable("adb", config.adb, env.adb);
-        const fastboot = await executable("fastboot", config.fastboot, env.fastboot, adb);
-        const scrcpy = await scrcpyServer(home, config.scrcpy, env.scrcpy);
+        // A cross-OS choice is saved for the next launch. Do not rebind live
+        // transports to a different ADB daemon while still in this process.
+        const deferred =
+            sources && !env.adb && config.adb && toolSide(config.adb) !== sources.active;
+        if (sources && deferred && next && next.adb !== saved.config.adb) {
+            const side = toolSide(next.adb);
+            const absolute =
+                side === "windows" ? /^(?:[a-z]:)?[\\/](?:.*[\\/])?adb\.exe$/i : /^\/(?:.*\/)?adb$/;
+            if (sources[side].unavailable || !absolute.test(next.adb))
+                throw Error("请指定可用系统上的 adb 或 adb.exe 绝对路径");
+        }
+        async function local(value: string | false) {
+            if (!value || !discovery) return value;
+            return discovery.localPath(value).catch(() => false as const);
+        }
+        const adb = deferred
+            ? (liveAdb ?? "")
+            : await executable("adb", await local(config.adb), env.adb);
+        const boot = env.fastboot || config.fastboot;
+        const foreignBoot = sources && boot && toolSide(boot) !== sources.active;
+        const fastboot = foreignBoot
+            ? ""
+            : await executable("fastboot", await local(config.fastboot), env.fastboot, adb);
+        const scrcpy = await scrcpyServer(home, await local(config.scrcpy), env.scrcpy);
         const resolved = {
             adb: { path: adb, version: "", locked: !!env.adb },
             fastboot: { path: fastboot, version: "", locked: !!env.fastboot },
@@ -267,6 +304,8 @@ export async function loadSettings(home: string, apply: (view: ToolsView) => voi
         };
         if (next) {
             for (const name of names) {
+                if (name === "adb" && deferred) continue;
+                if (sources && name !== "adb" && next[name] === saved.config[name]) continue;
                 if (!env[name] && next[name] && !resolved[name].path) {
                     if (name === "scrcpy") throw Error(`请指定官方 ${serverFile} 的完整路径`);
                     throw Error(`请指定可执行文件 ${name}${windows ? ".exe" : ""} 的绝对路径`);
@@ -275,7 +314,7 @@ export async function loadSettings(home: string, apply: (view: ToolsView) => voi
             await saveSettings(path, next, saved.deviceHost, saved.devicePort);
         }
         return {
-            view: { config, resolved },
+            view: { config, resolved, sources },
             jar: scrcpy?.jar,
             host: saved.deviceHost,
             port: saved.devicePort,
@@ -283,6 +322,7 @@ export async function loadSettings(home: string, apply: (view: ToolsView) => voi
     }
     let current = await resolveTools();
     const { resolved } = current.view;
+    liveAdb = resolved.adb.path;
     await readVersions(resolved);
     apply(current.view);
     console.log(
@@ -303,10 +343,12 @@ export async function loadSettings(home: string, apply: (view: ToolsView) => voi
     }
     function update(next?: ToolConfig) {
         return serialize(async () => {
+            if (discovery && !next) sources = await discovery.detect();
             const found = await resolveTools(next);
             // Only run committed paths. Revoke disabled tools before waiting for version probes.
             if (next) {
                 current = found;
+                liveAdb = found.view.resolved.adb.path;
                 apply(found.view);
             }
             await readVersions(found.view.resolved);

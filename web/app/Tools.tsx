@@ -1,9 +1,17 @@
 import { adminHeaders } from "./adminSession";
 import { useState } from "react";
-import type { ToolConfig, ToolName, ToolsView } from "../../shared/tools";
+import {
+    toolSide,
+    type AdbSide,
+    type ToolConfig,
+    type ToolName,
+    type ToolsView,
+} from "../../shared/tools";
 
 const names = { adb: "ADB", fastboot: "Fastboot", scrcpy: "scrcpy-server" };
 const keys = Object.keys(names) as ToolName[];
+const systems = { wsl: "WSL", windows: "Windows" };
+const sides: AdbSide[] = ["wsl", "windows"];
 export default function Tools({
     tools,
     limited,
@@ -18,6 +26,16 @@ export default function Tools({
     const [busy, setBusy] = useState(false);
     const [msg, setMsg] = useState("");
     const [manual, setManual] = useState(() => new Set(keys.filter(key => tools.config[key])));
+    const sources = (detected ?? tools).sources;
+    const sourceOf = (path: string) =>
+        path && sources ? sides.find(side => sources[side].path === path) : undefined;
+    const savedSide = tools.config.adb && toolSide(tools.config.adb);
+    const selectedSide = sourceOf(draft.adb);
+    const switching =
+        sources &&
+        !tools.resolved.adb.locked &&
+        draft.adb &&
+        toolSide(draft.adb) !== sources.active;
     function change(key: ToolName, value: string | false) {
         setMsg("");
         setDraft(old => ({ ...old, [key]: value }));
@@ -61,13 +79,57 @@ export default function Tools({
                     try {
                         if (await save(draft)) {
                             setDetected(undefined);
-                            setMsg("设置已保存并应用。");
+                            setMsg(
+                                switching
+                                    ? "已保存。请在 WSL 中重启 Staff Device Server 切换 ADB。"
+                                    : sources && !draft.adb
+                                      ? "已保存。下次启动时自动选择 ADB 来源。"
+                                      : "设置已保存并应用。",
+                            );
                         }
                     } finally {
                         setBusy(false);
                     }
                 }}
             >
+                {sources && (
+                    <article>
+                        <div className="row">
+                            <strong>ADB 来源 · WSL 互操作</strong>
+                            <span className="tag ok">当前：{systems[sources.active]}</span>
+                        </div>
+                        {sides.map(side => {
+                            const info = sources[side];
+                            return (
+                                <div key={side}>
+                                    <p>
+                                        <strong>{systems[side]}</strong> ·{" "}
+                                        {info.unavailable
+                                            ? "无法检测"
+                                            : info.online === null
+                                              ? "ADB 服务未响应"
+                                              : `在线 ${info.online} 台`}{" "}
+                                        {info.version && `· ${info.version}`}
+                                    </p>
+                                    <code>{info.path || "未找到可执行文件"}</code>
+                                </div>
+                            );
+                        })}
+                        {sources.windows.unavailable && (
+                            <p>请检查 WSL 互操作和 Windows 的 node.exe（Node.js 24+）。</p>
+                        )}
+                        <small>
+                            设备数为检测时的快照。自动模式优先选择唯一有在线设备的一侧，两边都有设备时优先
+                            WSL。切换系统后请从 WSL 重启 Server，使用对应系统的网卡地址。手动指定的
+                            ADB 路径在目标系统启动时检查，Fastboot 也需匹配该系统，建议自动识别。
+                        </small>
+                        {!tools.resolved.adb.locked &&
+                            savedSide &&
+                            savedSide !== sources.active && (
+                                <p role="status">待重启切换至 {systems[savedSide]} ADB</p>
+                            )}
+                    </article>
+                )}
                 <div className="toolGrid">
                     {keys.map(key => {
                         const { path, version, locked } = (detected ?? tools).resolved[key];
@@ -96,10 +158,20 @@ export default function Tools({
                                     <select
                                         aria-label={name + " 查找方式"}
                                         disabled={busy || locked}
-                                        value={mode}
+                                        value={key === "adb" && selectedSide ? selectedSide : mode}
                                         onChange={e => {
                                             const how = e.target.value;
                                             const next = new Set(manual);
+                                            if (
+                                                key === "adb" &&
+                                                sources &&
+                                                (how === "windows" || how === "wsl")
+                                            ) {
+                                                next.delete(key);
+                                                setManual(next);
+                                                change(key, sources[how].path);
+                                                return;
+                                            }
                                             if (how === "manual") next.add(key);
                                             else next.delete(key);
                                             setManual(next);
@@ -108,19 +180,32 @@ export default function Tools({
                                                 how === "disabled"
                                                     ? false
                                                     : how === "manual"
-                                                      ? path
+                                                      ? key === "adb" && sources
+                                                          ? ""
+                                                          : path
                                                       : "",
                                             );
                                         }}
                                     >
                                         <option value="auto">自动识别</option>
+                                        {key === "adb" &&
+                                            sources &&
+                                            sides.map(side => (
+                                                <option
+                                                    key={side}
+                                                    value={side}
+                                                    disabled={!sources[side].path}
+                                                >
+                                                    固定使用 {systems[side]} ADB
+                                                </option>
+                                            ))}
                                         <option value="manual" disabled={limited && !path}>
                                             手动指定
                                         </option>
                                         {key !== "adb" && <option value="disabled">禁用</option>}
                                     </select>
                                 </label>
-                                {mode === "manual" && (
+                                {mode === "manual" && !(key === "adb" && selectedSide) && (
                                     <label>
                                         文件路径
                                         <input
@@ -147,7 +232,7 @@ export default function Tools({
                 </div>
                 <div className="actions">
                     <button className="primary" disabled={busy}>
-                        {busy ? "正在处理…" : "保存并应用"}
+                        {busy ? "正在处理…" : switching ? "保存，下次启动生效" : "保存并应用"}
                     </button>
                     <span role="status">{msg}</span>
                 </div>

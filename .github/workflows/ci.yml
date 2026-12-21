@@ -62,7 +62,7 @@ jobs:
                           if [[ $part == client ]]; then
                               diff <(LC_ALL=C sort expected) <(LC_ALL=C sort "$part.list")
                           else
-                              printf '%s\n' package/scrcpy-LICENSE.txt package/dist/THIRD-PARTY-NOTICES.txt package/dist/web/index.html >> expected
+                              printf '%s\n' package/scrcpy-LICENSE.txt package/dist/THIRD-PARTY-NOTICES.txt package/dist/web/index.html package/dist/assets/adb-probe.js >> expected
                               grep -Ex 'package/dist/assets/scrcpy-server-v[0-9.]+' "$part.list"
                               grep -E 'package/dist/web/_next/static/.+\.js$' "$part.list"
                               grep -Fvx -f expected "$part.list" | grep -Ev '^package/dist/(assets/scrcpy-server-v[0-9.]+|web/_next/static/[A-Za-z0-9_./-]+\.(js|css))$' > extra || true
@@ -130,18 +130,29 @@ jobs:
                           return child;
                       }
 
-                      // Only serve the ADB device tracker. Never run a device command.
+                      // Only serve discovery and tracking. Never run a device command.
                       const adb = await listen(socket => {
                           let request = '';
                           socket.on('error', () => socket.destroy());
                           socket.on('data', chunk => {
                               request += chunk;
                               if (request.length < 4 || request.length < 4 + parseInt(request.slice(0, 4), 16)) return;
-                              if (request.slice(4) !== 'host:track-devices-l') return socket.end('FAIL0000');
                               const row = 'CI123 device model:Mock transport_id:1\n';
+                              if (request === '000ehost:devices-l') {
+                                  const list = row + 'CI124 unauthorized\nCI125 offline\n';
+                                  return socket.end('OKAY' + list.length.toString(16).padStart(4, '0') + list);
+                              }
+                              if (request.slice(4) !== 'host:track-devices-l') return socket.end('FAIL0000');
                               socket.write('OKAY' + row.length.toString(16).padStart(4, '0') + row);
                           });
                       });
+                      const probe = spawn(process.execPath, ['node_modules/staff-device-server/dist/assets/adb-probe.js', String(adb)],
+                          { env: { HOME: home, USERPROFILE: home, PATH: home } });
+                      let info = '';
+                      probe.stdout.on('data', chunk => info += chunk);
+                      assert.equal((await once(probe, 'close'))[0], 0);
+                      assert.equal(JSON.parse(info).online, 1);
+                      assert(!info.includes('CI123'));
                       const server = start('server', adb, '--host', host, '--port', String(bridge), '--web-port', String(web));
                       const origin = `http://${host}:${web}`;
                       async function signIn(proc, origin, dir) {

@@ -119,6 +119,15 @@ export function admin(
                 log("", `创建权限组：${data.group}`);
                 return;
             case "screen": {
+                if (
+                    data.action === "timeout" &&
+                    data.timeoutMs !== null &&
+                    (!Number.isInteger(data.timeoutMs) ||
+                        data.timeoutMs < 15000 ||
+                        data.timeoutMs > 86400000 ||
+                        data.timeoutMs % 1000 !== 0)
+                )
+                    throw Error("自动休眠时间应为 15 至 86400 的整数秒");
                 const target = screens.target(data.device);
                 const release = takeControl(target.id, data.owner);
                 try {
@@ -127,7 +136,16 @@ export function admin(
                         await screens.input(target, data.action, signal);
                     else if (data.action === "stay" || data.action === "restore")
                         await screens.stay(target, data.action === "stay", signal);
-                    else throw Error("无效屏幕操作");
+                    else if (data.action === "timeout") {
+                        await screens.timeout(target, data.timeoutMs, signal);
+                        log(
+                            target.id,
+                            data.timeoutMs === null
+                                ? "恢复原休眠设置"
+                                : `自动休眠：${data.timeoutMs / 1000} 秒`,
+                        );
+                        return;
+                    } else throw Error("无效屏幕操作");
                     log(
                         target.id,
                         {
