@@ -1,6 +1,6 @@
 import { validGroup } from "../shared/client.js";
-import { createPublicKey, verify } from "node:crypto";
-import type { TLSSocket } from "node:tls";
+import { createPublicKey, randomBytes, verify } from "node:crypto";
+import type { Socket } from "node:net";
 import {
     type Hello,
     fastbootPrefix,
@@ -17,8 +17,8 @@ import { Devices } from "./devices.js";
 import { bridge } from "./adb/bridge.js";
 
 interface Lease extends ClientView {
-    control: TLSSocket;
-    streams: Map<TLSSocket, { device: string; transport: number | string; close(): void }>;
+    control: Socket;
+    streams: Map<Socket, { device: string; transport: number | string; close(): void }>;
     expires: number;
 }
 function clearBootExtensions(lease: Lease, device: string) {
@@ -27,14 +27,13 @@ function clearBootExtensions(lease: Lease, device: string) {
     if (rules.adb.length) rules.fastboot = [];
     else delete lease.extensions[device];
 }
-function authenticate(socket: TLSSocket, input: unknown) {
+function authenticate(challenge: string, input: unknown) {
     const h = input as Hello;
     if (
         h?.v !== protocolVersion ||
         typeof h.key !== "string" ||
         typeof h.signature !== "string" ||
-        (h.persistent !== undefined && h.persistent !== true) ||
-        (h.group !== undefined && (!h.persistent || !validGroup(h.group))) ||
+        (h.group !== undefined && !validGroup(h.group)) ||
         typeof h.name !== "string" ||
         !/^[-\w.]{1,64}$/.test(h.name) ||
         !(h.device === null || typeof h.device === "string")
@@ -45,12 +44,7 @@ function authenticate(socket: TLSSocket, input: unknown) {
     const key = createPublicKey({ key: raw, type: "spki", format: "der" });
     if (
         key.asymmetricKeyType !== "ed25519" ||
-        !verify(
-            null,
-            proof(socket, h.name, h.device, h.group, h.persistent),
-            key,
-            Buffer.from(h.signature, "base64"),
-        )
+        !verify(null, proof(challenge, h), key, Buffer.from(h.signature, "base64"))
     )
         throw Error("Invalid identity");
     return {
@@ -58,7 +52,6 @@ function authenticate(socket: TLSSocket, input: unknown) {
         name: h.name,
         device: h.device,
         group: h.group,
-        persistent: !!h.persistent,
     };
 }
 export class Sessions {
@@ -264,6 +257,9 @@ export class Sessions {
         if (lease) this.apply(lease, grant);
         this.sync();
     }
+    createGroup(name: string, devices: string[], fastboot: string[]) {
+        this.access.createGroup(name, devices, fastboot);
+    }
     changeGroup(action: Extract<Action, { op: "join" | "group" | "deleteGroup" }>) {
         if (action.op === "join") {
             const lease = this.leases.get(action.client);
@@ -344,21 +340,22 @@ export class Sessions {
             });
         }
     }
-    accept(socket: TLSSocket) {
+    accept(socket: Socket) {
         socket.on("error", () => socket.destroy());
-        socket.setTimeout(8000, () => socket.destroy());
+        const timeout = setTimeout(() => socket.destroy(), 8000);
+        socket.once("close", () => clearTimeout(timeout));
+        const challenge = randomBytes(32).toString("hex");
+        writeMessage(socket, { v: protocolVersion, challenge });
         messages(
             socket,
             input => {
-                const { id, name, group, persistent, device } = authenticate(socket, input);
+                const { id, name, group, device } = authenticate(challenge, input);
+                clearTimeout(timeout);
                 const prior = this.leases.get(id);
                 const member = this.access.member(id);
                 if (
-                    (member && (!persistent || group !== member.group)) ||
-                    (prior &&
-                        (prior.persistent !== persistent ||
-                            prior.group !== group ||
-                            prior.expires <= Date.now()))
+                    (member && group !== member.group) ||
+                    (prior && (prior.group !== group || prior.expires <= Date.now()))
                 )
                     return socket.destroy();
                 if (device !== null) {
@@ -376,7 +373,6 @@ export class Sessions {
                         socket.destroy();
                         return;
                     }
-                    socket.setTimeout(0);
                     const session = new AbortController();
                     prior.streams.set(socket, {
                         device: key,
@@ -424,7 +420,7 @@ export class Sessions {
                     id,
                     name,
                     group,
-                    persistent,
+                    persistent: true,
                     approved,
                     address: socket.remoteAddress || "",
                     online: true,
@@ -435,7 +431,6 @@ export class Sessions {
                     expires: approved ? Infinity : Date.now() + 300000,
                 };
                 this.leases.set(id, lease);
-                socket.setTimeout(20000);
                 let lastBeat = Date.now();
                 const check = setInterval(() => {
                     if (Date.now() - lastBeat > 20000) socket.destroy();

@@ -85,7 +85,7 @@ export default function Network({
                 </article>
                 <Management data={data} submit={submit} />
                 <article>
-                    <strong>手机与平板 · HTTPS</strong>
+                    <strong>手机与平板 · HTTP</strong>
                     {!mobile ? (
                         <form
                             onSubmit={e => {
@@ -105,7 +105,7 @@ export default function Network({
                                 </select>
                             </label>
                             <label>
-                                HTTPS 端口
+                                HTTP 端口
                                 <input
                                     name="portNumber"
                                     type="number"
@@ -126,23 +126,7 @@ export default function Network({
                             <button onClick={() => void submit({ op: "mobile", listener: null })}>
                                 关闭并撤销全部配对
                             </button>
-                            <details>
-                                <summary>HTTPS 证书 · SHA256</summary>
-                                <code>{mobile.fingerprint}</code>
-                                {mobile.publicCert && (
-                                    <a
-                                        download="staff-device.crt"
-                                        href={`data:application/x-pem-file,${encodeURIComponent(mobile.publicCert)}`}
-                                    >
-                                        下载本机公钥证书
-                                    </a>
-                                )}
-                            </details>
-                            <p>
-                                先确认浏览器信任证书，不要忽略安全警告。
-                                {mobile.generated &&
-                                    "当前为自签名证书；不支持直接信任时请配置内网签发的 mobile.crt 和 mobile.key。"}
-                            </p>
+                            <p>配对与投屏不加密，仅在可信内网使用。</p>
                             <label>
                                 开放设备
                                 <select value={device} onChange={e => choose(e.target.value)}>

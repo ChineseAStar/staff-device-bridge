@@ -34,13 +34,13 @@ export default function Management({
     return (
         <article>
             <div className="row">
-                <strong>远程管理 · HTTPS</strong>
+                <strong>远程管理 · HTTP</strong>
                 <span className={enabled && !error ? "tag ok" : "tag"}>
                     {error ? "未启动" : enabled ? "已开启" : "已关闭"}
                 </span>
             </div>
             {!local ? (
-                <p>当前使用 HTTPS 远程管理。</p>
+                <p>当前使用 HTTP 远程管理，仅限可信内网。</p>
             ) : (
                 <>
                     {error && <p role="alert">{error}</p>}
@@ -54,25 +54,8 @@ export default function Management({
                     {host === "127.0.0.1" && (
                         <p>仅限本机。将设备通道设为可达的内网 IPv4 并重启 Server 即可远程管理。</p>
                     )}
-                    {sites.length > 0 && (
-                        <p>先在管理电脑上核对并信任对应证书，再访问以下地址。不要跳过证书警告。</p>
-                    )}
-                    {sites.map(site => (
-                        <div key={site.origin}>
-                            <code>{site.origin}</code>
-                            <details>
-                                <summary>HTTPS 证书 · SHA256</summary>
-                                <code>{site.fingerprint}</code>
-                                {site.publicCert && (
-                                    <a
-                                        download={`staff-admin-${new URL(site.origin).hostname}.crt`}
-                                        href={`data:application/x-pem-file,${encodeURIComponent(site.publicCert)}`}
-                                    >
-                                        下载管理公钥证书
-                                    </a>
-                                )}
-                            </details>
-                        </div>
+                    {sites.map(origin => (
+                        <code key={origin}>{origin}</code>
                     ))}
                 </>
             )}

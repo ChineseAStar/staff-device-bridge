@@ -30,26 +30,6 @@ export function clientIdentity(address: string, adbPort: number, group?: string)
     return { privateKey, publicKey: createPublicKey(privateKey) };
 }
 
-// Trust on first use is scoped to HOST:PORT, never to a name supplied by the peer.
-// Install the first pin exclusively, even when two ADB ports connect at the same time.
-export function rememberServer(address: string, pin: string) {
-    const file = join(home, `${fingerprint(Buffer.from(address))}.pin`);
-    try {
-        mkdirSync(home, { recursive: true, mode: 0o700 });
-        writeFileSync(file, pin + "\n", { flag: "wx", mode: 0o600 });
-        console.error(`First connection: saved server certificate for ${address} in ${file}`);
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST")
-            throw Error(
-                "Cannot save server certificate. Set a writable STAFF_DEVICE_HOME or specify --pin.",
-            );
-        if (readFileSync(file, "utf8").trim() !== pin)
-            throw Error(
-                `Certificate mismatch for ${address}. Check --show-pin on the host before replacing ${file}.`,
-            );
-    }
-}
-
 const stopFile = (port: number) => join(home, `stop-${port}`);
 const stopPath = (port: number) => lockPath(port) + "-stop";
 

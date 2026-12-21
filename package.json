@@ -23,6 +23,7 @@
         "@types/react": "19.3.4",
         "@types/react-dom": "19.3.0",
         "@types/ws": "8.18.2",
+        "@yume-chan/scrcpy-decoder-tinyh264": "2.1.0",
         "@yume-chan/scrcpy-decoder-webcodecs": "2.5.3",
         "esbuild": "0.28.2",
         "next": "16.5.3",

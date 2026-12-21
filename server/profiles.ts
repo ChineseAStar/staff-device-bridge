@@ -7,6 +7,7 @@ interface Profile {
     alias: string;
     note: string;
     modes?: ModeSerials;
+    stayOriginal?: number | null;
     id?: string;
 }
 export function validSerial(value: unknown): value is string {
@@ -44,6 +45,9 @@ export class Profiles {
             for (const [serial, profile] of this.profiles) {
                 if (!validSerial(serial) || !profile) throw Error("设备档案格式错误");
                 validateDetails(profile.alias, profile.note);
+                const value = profile.stayOriginal;
+                if (value != null && (!Number.isInteger(value) || value < 0 || value > 999999999))
+                    throw Error("充电常亮备份格式错误");
             }
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -86,13 +90,20 @@ export class Profiles {
         validateDetails(alias, note);
         this.write(serial, { ...this.get(serial), alias: alias.trim(), note: note.trim() });
     }
+    stay(serial: string, stayOriginal?: number | null) {
+        this.write(serial, { alias: "", note: "", ...this.get(serial), stayOriginal });
+    }
     bind(serial: string, id: string, modes: ModeSerials | null) {
-        const { alias = "", note = "" } = this.get(serial) ?? {};
-        this.write(serial, modes ? { alias, note, id, modes } : { alias, note });
+        const { alias = "", note = "", stayOriginal } = this.get(serial) ?? {};
+        this.write(
+            serial,
+            modes ? { alias, note, stayOriginal, id, modes } : { alias, note, stayOriginal },
+        );
     }
     private write(serial: string, profile: Profile) {
         const next = new Map(this.profiles);
-        if (profile.modes || profile.alias || profile.note) next.set(serial, profile);
+        if (profile.modes || profile.alias || profile.note || profile.stayOriginal !== undefined)
+            next.set(serial, profile);
         else next.delete(serial);
         const owners = this.index(next);
         const temp = `${this.path}.${randomUUID()}.tmp`;

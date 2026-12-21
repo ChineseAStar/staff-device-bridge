@@ -2,14 +2,13 @@
 import { validGroup } from "../../../shared/client.js";
 import { execFile } from "node:child_process";
 import { sign } from "node:crypto";
-import { createServer, type Socket } from "node:net";
-import { connect, type TLSSocket } from "node:tls";
+import { connect, createServer, type Socket } from "node:net";
 import { parseArgs, promisify } from "node:util";
 import { hostname } from "node:os";
 import { once } from "node:events";
 import pkg from "../package.json" with { type: "json" };
 import { adb, portNumber } from "../../../shared/adb.js";
-import { clientIdentity, enableStop, rememberServer, requestStop } from "./local.js";
+import { clientIdentity, enableStop, requestStop } from "./local.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     fastbootPrefix,
@@ -18,6 +17,8 @@ import {
     protocolVersion,
     messages,
     writeMessage,
+    type Challenge,
+    type Hello,
     type Update,
 } from "../../../shared/wire.js";
 
@@ -29,7 +30,6 @@ function clientOptions() {
         args: process.argv.slice(shutdown ? 3 : 2),
         options: {
             server: { type: "string" },
-            pin: { type: "string" },
             name: { type: "string" },
             group: { type: "string" },
             "adb-port": { type: "string" },
@@ -43,12 +43,7 @@ function clientOptions() {
     }
     const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
     if (shutdown) {
-        if (
-            values.server !== undefined ||
-            values.pin !== undefined ||
-            values.name !== undefined ||
-            values.group !== undefined
-        )
+        if (values.server !== undefined || values.name !== undefined || values.group !== undefined)
             throw Error("stop only accepts --adb-port");
         return { shutdown: true as const, adbPort };
     }
@@ -62,8 +57,6 @@ function clientOptions() {
         throw Error(
             "Invalid --group (1-64 ASCII letters, digits, dots, hyphens or underscores; start with a letter or digit)",
         );
-    if (values.pin !== undefined && !/^[a-f\d]{64}$/i.test(values.pin))
-        throw Error("Invalid --pin; use the SHA256 from staff-device-server --show-pin");
     return {
         shutdown: false as const,
         adbPort,
@@ -71,7 +64,6 @@ function clientOptions() {
         port: portNumber(endpoint[2], 9528),
         name,
         group: values.group,
-        pin: values.pin?.toLowerCase(),
     };
 }
 let options;
@@ -84,7 +76,6 @@ try {
 if (options.shutdown) process.exit(await requestStop(options.adbPort));
 const { host, port, adbPort, name, group } = options;
 const address = `${host}:${port}`;
-let serverPin = options.pin;
 const local = (...args: string[]) => adb(adbPort, ...args);
 const run = promisify(execFile);
 async function fastboot(action: "connect" | "disconnect", target: string) {
@@ -95,7 +86,7 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
     });
 }
 const listeners = new Map<string, Endpoint>();
-let control: TLSSocket | undefined;
+let control: Socket | undefined;
 let latest: Update | undefined;
 let lastUpdate = 0;
 let stopping = false;
@@ -105,40 +96,51 @@ function report(message: string) {
     status = message;
     console.error(message);
 }
-function open(device: string | null, ready: (socket: TLSSocket) => void) {
-    // A self-signed server is authenticated by its exact pinned certificate, before any application data.
-    const socket = connect({ host, port, minVersion: "TLSv1.3", rejectUnauthorized: false }, () => {
-        try {
-            const received = fingerprint(socket.getPeerCertificate().raw);
-            if (!serverPin) {
-                rememberServer(address, received);
-                serverPin = received;
-            }
-            if (received !== serverPin)
-                throw Error("Certificate mismatch. Verify --pin on the host.");
-        } catch (error) {
-            socket.destroy();
-            report((error as Error).message);
-            void stop(1);
-            return;
-        }
-        socket.setTimeout(device ? 0 : 20000);
-        const signature = sign(null, proof(socket, name, device, group, true), privateKey).toString(
-            "base64",
-        );
-        writeMessage(socket, {
-            v: protocolVersion,
-            name,
-            group,
-            persistent: true,
-            device,
-            key,
-            signature,
-        });
-        ready(socket);
+function open(device: string | null, ready: (socket: Socket) => void) {
+    const socket = connect({ host, port });
+    let stage = "TCP connect";
+    const timer = setTimeout(
+        () => socket.destroy(Error("handshake timeout; check Server version")),
+        10000,
+    );
+    socket.once("close", () => clearTimeout(timer));
+    socket.once("connect", () => {
+        stage = "server challenge";
     });
-    socket.setTimeout(10000, () => socket.destroy());
-    socket.on("error", () => socket.destroy());
+    socket.on("error", error => {
+        if (!stopping) report(`${address} ${stage}: ${error.message}`);
+        socket.destroy();
+    });
+    messages(
+        socket,
+        input => {
+            const offer = input as Challenge;
+            if (
+                offer?.v !== protocolVersion ||
+                typeof offer.challenge !== "string" ||
+                !/^[a-f0-9]{64}$/.test(offer.challenge)
+            ) {
+                socket.destroy(Error(`Expected Staff Device Server protocol v${protocolVersion}`));
+                return;
+            }
+            clearTimeout(timer);
+            stage = device ? "device channel" : "control channel";
+            const hello: Omit<Hello, "signature"> = {
+                v: protocolVersion,
+                name,
+                group,
+                device,
+                key,
+            };
+            const signature = sign(null, proof(offer.challenge, hello), privateKey).toString(
+                "base64",
+            );
+            writeMessage(socket, { ...hello, signature });
+            ready(socket);
+            socket.resume();
+        },
+        true,
+    );
     return socket;
 }
 class Endpoint {
@@ -241,7 +243,7 @@ class Endpoint {
 }
 function update(input: unknown) {
     if (stopping) return;
-    const { v = 1, state, devices } = input as Update;
+    const { v, state, devices } = input as Update;
     if (v !== protocolVersion) {
         report(`Incompatible server protocol. Expected v${protocolVersion}.`);
         void stop(1);
@@ -258,7 +260,7 @@ function update(input: unknown) {
         (state === "pending" && devices.length)
     )
         throw Error("Invalid server state");
-    latest = { state, devices };
+    latest = { v, state, devices };
     lastUpdate = Date.now();
     const online = devices.filter(d => d.online || d.fastboot).length;
     const statuses = devices.filter(d => d.status).map(d => `[${d.id.slice(0, 8)}] ${d.status}`);
@@ -303,7 +305,7 @@ function dial() {
         latest = undefined;
         if (stopping) return;
         for (const endpoint of listeners.values()) endpoint.setOnline(false);
-        report("Server disconnected, retrying");
+        report(`Server ${address} disconnected, retrying in 3s`);
         setTimeout(dial, 3000);
     });
 }

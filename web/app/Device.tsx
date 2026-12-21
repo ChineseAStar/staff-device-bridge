@@ -6,6 +6,7 @@ import {
     type Dashboard,
     type DeviceView,
 } from "../../shared/admin";
+import Terminal from "./Terminal";
 import Mirror from "./Mirror";
 import { KeepAlive } from "./KeepAlive";
 import { readinessLabels } from "../../shared/checks";
@@ -129,7 +130,7 @@ function Permissions({ d, data, submit, occupants }: Props & { occupants: Client
             <strong>访问权限</strong>
             {!data.limited && (
                 <>
-                    <small>设备默认共享。分组申请和组权限修改请前往「客户端」页。</small>
+                    <small>设备默认共享。入组审批在「客户端」，组权限修改在「权限组」。</small>
                     {data.groups
                         .filter(g => g.devices.includes(d.id))
                         .map(g => (
@@ -235,6 +236,29 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
     const [view, setView] = useState<{ mode: "view" | "control"; owner?: string }>();
     const [expanded, expand] = useState(false);
     const [editing, edit] = useState(false);
+    const [changing, setChanging] = useState(false);
+    async function screen(action: "wake" | "swipe" | "stay" | "restore") {
+        const change = action === "stay" || action === "restore";
+        const message =
+            action === "stay"
+                ? "将修改手机系统设置，充电期间保持亮屏并立即唤醒，可能增加耗电。"
+                : action === "restore"
+                  ? "恢复本程序开启常亮前的系统设置。"
+                  : "";
+        if (
+            (change || assigned) &&
+            !confirm(
+                message +
+                    (assigned
+                        ? "操作期间会断开这台手机所有入口的远程通道，是否继续？"
+                        : "是否继续？"),
+            )
+        )
+            return;
+        setChanging(true);
+        await submit({ op: "screen", device: d.id, owner: d.occupant, action });
+        setChanging(false);
+    }
     const active = d.state === "device";
     const canMirror = data.mirror && active;
     const control = view?.mode === "control";
@@ -287,6 +311,21 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                 <div className="meta">
                     {d.android && <span>Android {d.android}</span>}
                     {d.battery !== undefined && <span>电量 {d.battery}%</span>}
+                    {d.screen?.awake !== undefined && (
+                        <span>{d.screen.awake ? "亮屏" : "熄屏"}</span>
+                    )}
+                    {d.screen?.locked !== undefined && (
+                        <span>{d.screen.locked ? "锁屏中" : "未锁屏"}</span>
+                    )}
+                    {d.screen?.staying !== undefined && (
+                        <span>
+                            {d.screen.staying
+                                ? "充电常亮中"
+                                : d.screen.managed
+                                  ? "已设常亮"
+                                  : "未常亮"}
+                        </span>
+                    )}
                     <span>{access}</span>
                     {exclusive && <span>临时独占 · {exclusive.name}</span>}
                     {d.paused && <span>已暂停远程访问</span>}
@@ -323,6 +362,23 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                     </button>
                 )}
             </div>
+            {active && !expanded && !control && !data.limited && (
+                <div className="actions">
+                    <button disabled={busy || changing} onClick={() => screen("wake")}>
+                        唤醒
+                    </button>
+                    <button disabled={busy || changing} onClick={() => screen("swipe")}>
+                        上滑
+                    </button>
+                    <button
+                        disabled={busy || changing}
+                        onClick={() => screen(d.screen?.managed ? "restore" : "stay")}
+                    >
+                        {d.screen?.managed ? "恢复原常亮设置" : "充电常亮"}
+                    </button>
+                    <Terminal d={d} />
+                </div>
+            )}
             {view && (
                 <div className="screen">
                     <div className="mode">

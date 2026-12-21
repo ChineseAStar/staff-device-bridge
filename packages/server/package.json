@@ -1,8 +1,8 @@
 {
     "name": "staff-device-server",
-    "version": "0.2.2",
+    "version": "0.2.3",
     "type": "module",
-    "description": "Staff Device Bridge host for sharing Android devices with ADB, Fastboot and a Web console with HTTPS remote access",
+    "description": "Staff Device Bridge host for sharing Android devices with ADB, Fastboot and a Web console for trusted networks",
     "license": "Apache-2.0",
     "repository": {
         "type": "git",
@@ -32,7 +32,6 @@
         "@yume-chan/adb-server-node-tcp": "2.5.2",
         "@yume-chan/scrcpy": "2.3.0",
         "@yume-chan/stream-extra": "2.6.1",
-        "selfsigned": "5.5.0",
         "ws": "8.23.4"
     },
     "optionalDependencies": {

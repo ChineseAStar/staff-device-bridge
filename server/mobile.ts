@@ -1,6 +1,5 @@
-import { randomBytes, randomUUID, X509Certificate } from "node:crypto";
-import { createServer, type Server } from "node:https";
-import { certificate } from "./web-certificate.js";
+import { randomBytes, randomUUID } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import type { Listener, MobileAccess, Pairing } from "../shared/admin.js";
 import { validateListener } from "./settings.js";
 
@@ -11,10 +10,7 @@ export class Mobile {
     private identity?: Omit<MobileAccess, "pairs" | "invite">;
     private pending?: { code: string; pair: Pairing };
     private sessions = new Map<string, Pairing>();
-    constructor(
-        private home: string,
-        private disconnect: (id: string) => void,
-    ) {
+    constructor(private disconnect: (id: string) => void) {
         setInterval(() => this.expire(), 1000).unref();
     }
     get view(): MobileAccess | undefined {
@@ -39,20 +35,7 @@ export class Mobile {
         this.opening = true;
         try {
             const { host, port } = listener;
-            const { key, cert, generated } = await certificate(this.home, host, "mobile");
-            const leaf = new X509Certificate(cert);
-            if (
-                !leaf.checkIP(host) ||
-                Date.now() < Date.parse(leaf.validFrom) ||
-                Date.now() >= Date.parse(leaf.validTo)
-            )
-                throw Error("移动端证书不匹配此 IP 或已过期");
-            const server = createServer({
-                key,
-                cert,
-                minVersion: "TLSv1.2",
-                handshakeTimeout: 8000,
-            });
+            const server = createServer({ requestTimeout: 15000 });
             server.maxConnections = 64;
             const address = `${host}:${port}`;
             attach(server, address);
@@ -67,12 +50,7 @@ export class Mobile {
                 if (this.server === server) this.close();
             });
             this.server = server;
-            this.identity = {
-                origin: `https://${address}`,
-                fingerprint: leaf.fingerprint256,
-                generated,
-                publicCert: generated ? leaf.toString() : undefined,
-            };
+            this.identity = { origin: `http://${address}` };
         } finally {
             this.opening = false;
         }

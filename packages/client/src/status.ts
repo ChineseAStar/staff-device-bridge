@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client --server HOST[:PORT] [--name NAME] [--group GROUP] [--pin SHA256_HEX] [--adb-port PORT]
+export const usage = `Usage: staff-device-client --server HOST[:PORT] [--name NAME] [--group GROUP] [--adb-port PORT]
        staff-device-client stop [--adb-port PORT]
        staff-device-client status [--device ID|ADB_ADDRESS] [--json] [--adb-port PORT]
        staff-device-client wait-ready [--timeout 180] [--device ID|ADB_ADDRESS] [--after-boot OLD_BOOT_ID] [--json] [--adb-port PORT]
@@ -14,9 +14,6 @@ export const usage = `Usage: staff-device-client --server HOST[:PORT] [--name NA
   --group GROUP         Request a permission group. Omit for an independent client.
                         1-64 ASCII letters, digits, dots, hyphens or underscores;
                         start with a letter or digit. The host must approve the request.
-  --pin SHA256_HEX      Optional server certificate from staff-device-server --show-pin.
-                        If omitted, trust first contact and remember the certificate for this
-                        address in STAFF_DEVICE_HOME/client (default ~/.staff-device/client).
   --adb-port PORT       Dedicated local ADB daemon (ANDROID_ADB_SERVER_PORT, default 5037)
   --device ID|ADDRESS   Device ID, unique ID prefix (8+ characters) or loopback ADB address
   --timeout SECONDS     wait-ready deadline (default 180). Select one device if there are several.
@@ -29,9 +26,9 @@ Examples (Windows or Linux):
   staff-device-client --server 192.168.1.100 --name test-1
   staff-device-client --server 192.168.1.100 --name test-1 --group mobile-qa
 
-Requires a server with persistent identity support (0.2.0+), even without --group.
+Requires Server protocol v2 (0.2.3+). TCP is unencrypted; use a trusted isolated network.
 Keep STAFF_DEVICE_HOME/client private and writable across restarts. Never bake keys into images.
-No prompts. Approve on the host. Use --pin on an untrusted network or in disposable containers.
+No prompts. Verify the client fingerprint and approve on the host.
 Use ADB_PATH and FASTBOOT_PATH to override tool paths. Start with an empty local ADB server.
 Run once per container. Use stop from the same account and ADB port, Ctrl+C or SIGTERM to exit.`;
 

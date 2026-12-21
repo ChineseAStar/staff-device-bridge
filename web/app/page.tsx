@@ -2,8 +2,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { Action, Dashboard, DeviceView, WebEntry } from "../../shared/admin";
 import { clientCommand } from "../../shared/client";
-import Clients from "./Clients";
+import Clients, { Groups } from "./Clients";
 import Device from "./Device";
+import { BatchScreen } from "./BatchScreen";
 import { BatchKeepAlive } from "./KeepAlive";
 import Tools from "./Tools";
 import Network from "./Network";
@@ -11,7 +12,7 @@ import Mobile from "./Mobile";
 import Login from "./Login";
 import { adminToken, adminHeaders, replaceLogin, clearLogin } from "./adminSession";
 
-const pages = ["设备管理", "客户端", "活动记录", "设置"] as const;
+const pages = ["设备管理", "客户端", "权限组", "活动记录", "设置"] as const;
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
 type Filter = (typeof filters)[number];
 function matches(filter: Filter, d: DeviceView) {
@@ -88,7 +89,6 @@ function Admin({ expired }: { expired: () => void }) {
     const [batch, select] = useState<Set<string>>();
     const [copy, setCopy] = useState("");
     const [localPackage, local] = useState(false);
-    const [includePin, pin] = useState(false);
     const [target, choose] = useState("");
     const [group, setGroup] = useState("");
     const [adding, add] = useState(false);
@@ -111,7 +111,7 @@ function Admin({ expired }: { expired: () => void }) {
                         : adminHeaders(),
                 body: action && JSON.stringify(action),
                 signal: AbortSignal.timeout(
-                    action?.op === "check"
+                    action?.op === "check" || action?.op === "screen"
                         ? 40000
                         : action?.op === "configure" || action?.op === "management"
                           ? 30000
@@ -140,7 +140,7 @@ function Admin({ expired }: { expired: () => void }) {
             return true;
         } catch (e) {
             if (current === rev.current) {
-                if (location.protocol === "https:") set(undefined);
+                set(previous => (previous?.management.local ? previous : undefined));
                 error(e instanceof Error ? e.message : "请求失败");
             }
             return false;
@@ -191,12 +191,7 @@ function Admin({ expired }: { expired: () => void }) {
         ? target
         : (hosts.find(h => h !== "127.0.0.1") ?? "127.0.0.1");
     const endpoint = wildcard ? data?.endpoint.replace("0.0.0.0", host) : data?.endpoint;
-    const args = clientCommand(
-        endpoint ?? "",
-        localPackage,
-        includePin ? data?.pin : undefined,
-        group,
-    );
+    const args = clientCommand(endpoint ?? "", localPackage, group);
     return (
         <main>
             <header className="row">
@@ -309,6 +304,7 @@ function Admin({ expired }: { expired: () => void }) {
                                     submit={load}
                                 />
                             )}
+                            {!data.limited && !batch && <BatchScreen list={list} submit={load} />}
                             {!data.mirror && <p>投屏不可用，请在设置中检查 scrcpy-server。</p>}
                             <div className="grid">
                                 {!list.length && (
@@ -365,17 +361,6 @@ function Admin({ expired }: { expired: () => void }) {
                                     <label>
                                         <input
                                             type="checkbox"
-                                            checked={includePin}
-                                            onChange={e => {
-                                                pin(e.target.checked);
-                                                setCopy("");
-                                            }}
-                                        />
-                                        预先指定服务端指纹（--pin）
-                                    </label>
-                                    <label>
-                                        <input
-                                            type="checkbox"
                                             checked={localPackage}
                                             onChange={event => {
                                                 local(event.target.checked);
@@ -421,12 +406,17 @@ function Admin({ expired }: { expired: () => void }) {
                                         {copy || "复制启动命令"}
                                     </button>
                                     <p>
-                                        默认首次连接自动记住服务端指纹，不弹确认框。首次连接不可信时请预先指定指纹。批准前核对客户端指纹，授权范围包括该环境的所有
+                                        设备通道不加密，仅在可信内网使用。批准前核对客户端指纹，授权范围包括该环境的所有
                                         Shell 用户。
                                     </p>
                                 </details>
                             )}
                             <Clients data={data} submit={load} />
+                        </section>
+                    )}
+                    {page === "权限组" && (
+                        <section>
+                            <Groups data={data} submit={load} />
                         </section>
                     )}
                     {page === "活动记录" && (

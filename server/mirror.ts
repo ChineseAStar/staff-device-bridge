@@ -2,6 +2,8 @@ import { AdbServerClient, type Adb } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from "@yume-chan/adb-scrcpy";
 import {
+    AndroidAvcProfile,
+    ScrcpyCodecOptions,
     AndroidKeyCode,
     AndroidKeyEventAction,
     AndroidMotionEventAction,
@@ -99,6 +101,7 @@ export function mirror(
     transportId: number,
     control: boolean,
     jar: Buffer,
+    software: boolean,
     contact?: () => void,
 ): void {
     const session = new AbortController();
@@ -143,11 +146,15 @@ export function mirror(
             tunnelForward: true,
             cleanup: true,
             control: control === true,
-            powerOn: false,
+            powerOn: control,
             audio: false,
             clipboardAutosync: false,
             video: true,
             videoCodec: "h264",
+            // HTTP browsers without WebCodecs decode Baseline in a worker.
+            videoCodecOptions: software
+                ? new ScrcpyCodecOptions({ profile: AndroidAvcProfile.Baseline })
+                : undefined,
             maxSize: 1024,
             maxFps: 24,
             videoBitRate: 2_000_000,

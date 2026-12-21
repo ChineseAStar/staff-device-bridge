@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
-import type { TLSSocket } from "node:tls";
+import type { Socket } from "node:net";
 
-export const protocolVersion = 1;
+export const protocolVersion = 2;
+export type Challenge = { v: typeof protocolVersion; challenge: string };
 export type Hello = {
     v: typeof protocolVersion;
     key: string;
     name: string;
     group?: string;
-    persistent?: true;
     device: string | null;
     signature: string;
 };
@@ -19,32 +19,23 @@ export type Attached = {
     bootId?: string;
     model?: string;
 };
-// Fastboot uses its own signed channel name. Older clients see ADB offline.
+// Fastboot uses its own signed channel name.
 export const fastbootPrefix = "fastboot:";
-// Early v1 servers omit v from control updates.
-export type Update = { v?: number; state: "pending" | "approved" | "revoked"; devices: Attached[] };
+export type Update = { v: number; state: "pending" | "approved" | "revoked"; devices: Attached[] };
 export const fingerprint = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-export function proof(
-    socket: TLSSocket,
-    name: string,
-    device: string | null,
-    group?: string,
-    persistent = false,
-) {
-    // Only legacy sessions use the original context. Even an ungrouped persistent
-    // client must fail verification on a server that only understands sessions.
-    const fields =
-        !persistent && group === undefined
-            ? [name, device]
-            : [name, device, group ?? null, persistent];
-    const context = Buffer.from(JSON.stringify(fields));
-    return socket.exportKeyingMaterial(32, `EXPORTER-staff-device-v${protocolVersion}`, context);
+// One random challenge per TCP connection. Sign the complete request, including
+// the target channel, so a control signature cannot be reused to open a device.
+export function proof(challenge: string, hello: Omit<Hello, "signature">) {
+    const { v, key, name, device, group } = hello;
+    return Buffer.from(
+        JSON.stringify(["staff-device", v, challenge, key, name, device, group ?? null]),
+    );
 }
-export function writeMessage(socket: TLSSocket, message: Hello | Update) {
+export function writeMessage(socket: Socket, message: Challenge | Hello | Update) {
     socket.write(JSON.stringify(message) + "\n");
 }
 // One signed header on a data socket. Only control sockets keep exchanging JSON.
-export function messages(socket: TLSSocket, receive: (value: unknown) => void, once = false) {
+export function messages(socket: Socket, receive: (value: unknown) => void, once = false) {
     let buffer: Buffer = Buffer.alloc(0);
     function data(chunk: Buffer) {
         buffer = Buffer.concat([buffer, chunk]);
@@ -52,7 +43,7 @@ export function messages(socket: TLSSocket, receive: (value: unknown) => void, o
             const pos = buffer.indexOf(10);
             const limit = once ? 8192 : 32768;
             if (pos > limit || (pos < 0 && buffer.length > limit)) {
-                socket.destroy();
+                socket.destroy(Error("Bridge message too large"));
                 return;
             }
             if (pos < 0) return;
@@ -66,7 +57,7 @@ export function messages(socket: TLSSocket, receive: (value: unknown) => void, o
                 }
                 receive(message);
             } catch {
-                socket.destroy();
+                socket.destroy(Error("Invalid bridge message"));
                 return;
             }
             if (once || socket.destroyed) return;

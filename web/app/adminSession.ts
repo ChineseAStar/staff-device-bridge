@@ -1,5 +1,5 @@
 // Unlike a cookie, browser storage is scoped to the exact host AND port, so a
-// paired mobile page or another HTTPS service cannot receive an admin token.
+// paired mobile page or another HTTP service cannot receive an admin token.
 const key = "staff.admin";
 export function adminToken() {
     return sessionStorage.getItem(key) || localStorage.getItem(key);

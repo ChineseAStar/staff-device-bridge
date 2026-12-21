@@ -9,6 +9,7 @@ export default function Login({ ready }: { ready: () => void }) {
         <main className="login">
             <h1>Staff Device Bridge</h1>
             <article>
+                {!window.isSecureContext && <p>当前为明文 HTTP 连接，请仅在可信内网登录。</p>}
                 <form
                     onSubmit={async event => {
                         event.preventDefault();

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { adminToken } from "./adminSession";
 import { ScrcpyVideoCodecId, type ScrcpyMediaStreamPacket } from "@yume-chan/scrcpy";
+import type { TinyH264Decoder } from "@yume-chan/scrcpy-decoder-tinyh264";
 import type { WebCodecsVideoDecoder } from "@yume-chan/scrcpy-decoder-webcodecs";
 
 function controls(canvas: HTMLCanvasElement, ws: WebSocket, signal: AbortSignal) {
@@ -101,27 +102,32 @@ function controls(canvas: HTMLCanvasElement, ws: WebSocket, signal: AbortSignal)
     );
 }
 
-async function unsupported() {
-    if (!window.isSecureContext) return "浏览器需要 HTTPS 安全连接或本机地址";
-    if (!window.VideoDecoder?.isConfigSupported) return "浏览器不支持 WebCodecs 视频解码";
-    try {
-        const result = await VideoDecoder.isConfigSupported({
-            codec: "avc1.42E01F",
-            codedWidth: 1024,
-            codedHeight: 576,
-        });
-        if (!result.supported) return "浏览器不支持 H.264 视频解码";
-    } catch {
-        return "浏览器无法确认 H.264 解码能力";
+async function videoDecoder() {
+    if (!document.createElement("canvas").getContext("2d")) return;
+    if (typeof window.VideoDecoder?.isConfigSupported === "function") {
+        try {
+            const result = await VideoDecoder.isConfigSupported({
+                codec: "avc1.42E01F",
+                codedWidth: 1024,
+                codedHeight: 576,
+            });
+            if (result.supported) return "webcodecs";
+        } catch {
+            // Some browsers expose the API but can't decode H.264.
+        }
     }
-    if (!document.createElement("canvas").getContext("2d")) return "浏览器不支持画布预览";
+    if (typeof Worker !== "undefined" && typeof WebAssembly !== "undefined") return "software";
 }
 export function BrowserCheck() {
     const [status, report] = useState("正在检测浏览器投屏能力…");
     useEffect(() => {
-        void unsupported().then(reason =>
-            report(reason || "浏览器自检通过 · 支持 H.264 解码和画布预览"),
-        );
+        void videoDecoder().then(mode => {
+            if (!mode) report("浏览器不支持 H.264 解码或画布预览");
+            else
+                report(
+                    `浏览器自检通过 · H.264 ${mode === "software" ? "软件解码" : "WebCodecs"} 和画布预览`,
+                );
+        });
     }, []);
     return <p role="status">{status}</p>;
 }
@@ -138,6 +144,7 @@ export default function Mirror({
     mobile?: boolean;
 }) {
     const channel = useRef<WebSocket | null>(null);
+    const [connected, setConnected] = useState(false);
     const [generation, retry] = useState(0);
     const ref = useRef<HTMLCanvasElement>(null);
     const [status, setStatus] = useState("正在连接预览…");
@@ -147,7 +154,7 @@ export default function Mirror({
         const session = new AbortController();
         const { signal } = session;
         let ws: WebSocket | undefined;
-        let decoder: WebCodecsVideoDecoder | undefined;
+        let decoder: WebCodecsVideoDecoder | TinyH264Decoder | undefined;
         let ready = false;
         const timeout = window.setTimeout(() => stop("等待视频首帧超时"), 25_000);
 
@@ -156,6 +163,7 @@ export default function Mirror({
             session.abort();
             window.clearTimeout(timeout);
             channel.current = null;
+            setConnected(false);
             ws?.close();
             decoder?.dispose();
             canvas.width = 0;
@@ -165,43 +173,67 @@ export default function Mirror({
         async function start() {
             const token = mobile ? sessionStorage.getItem("staff.mobile") : adminToken();
             if (!token) return stop("请重新登录");
-            const reason = await unsupported();
-            if (reason) return stop(reason);
-            const { WebCodecsVideoDecoder } = await import("@yume-chan/scrcpy-decoder-webcodecs");
-            if (signal.aborted) return;
-            const context = canvas.getContext("2d", { alpha: false });
-            if (!context) return stop("浏览器无法绘制预览");
+            const mode = await videoDecoder();
+            if (!mode) return stop("浏览器不支持 H.264 解码或画布预览");
             const url = new URL("/api/mirror", location.href);
-            url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+            url.protocol = "ws:";
+            if (mode === "software") url.searchParams.set("decoder", mode);
             url.searchParams.set("id", id);
             url.searchParams.set("control", control ? "1" : "0");
             if (control && owner) url.searchParams.set("owner", owner);
+            function firstFrame() {
+                if (ready || signal.aborted) return;
+                ready = true;
+                window.clearTimeout(timeout);
+                setStatus("");
+                if (control) {
+                    controls(canvas, socket, signal);
+                }
+            }
+            if (mode === "software") {
+                const { TinyH264Decoder } = await import("@yume-chan/scrcpy-decoder-tinyh264");
+                if (signal.aborted) return;
+                const software = new TinyH264Decoder({ canvas });
+                decoder = software;
+                // Wait for actual pixels, not just SPS metadata, before accepting input.
+                function checkFrame() {
+                    if (signal.aborted) return;
+                    if (software.framesRendered) firstFrame();
+                    else requestAnimationFrame(checkFrame);
+                }
+                requestAnimationFrame(checkFrame);
+            } else {
+                const { WebCodecsVideoDecoder } =
+                    await import("@yume-chan/scrcpy-decoder-webcodecs");
+                if (signal.aborted) return;
+                const context = canvas.getContext("2d", { alpha: false });
+                if (!context) return stop("浏览器无法绘制预览");
+                decoder = new WebCodecsVideoDecoder({
+                    codec: ScrcpyVideoCodecId.H264,
+                    renderer: {
+                        setSize(width, height) {
+                            if (canvas.width !== width) canvas.width = width;
+                            if (canvas.height !== height) canvas.height = height;
+                        },
+                        draw(frame) {
+                            context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+                            firstFrame();
+                        },
+                    },
+                });
+            }
             const socket = new WebSocket(url, (mobile ? "mobile." : "admin.") + token);
             ws = socket;
             socket.binaryType = "arraybuffer";
+            if (control)
+                socket.onopen = () => {
+                    if (signal.aborted) return;
+                    channel.current = socket;
+                    setConnected(true);
+                };
             socket.onclose = event => stop(event.reason || "预览已断开");
             socket.onerror = () => stop("预览连接失败，请检查管理会话和设备状态");
 
-            decoder = new WebCodecsVideoDecoder({
-                codec: ScrcpyVideoCodecId.H264,
-                renderer: {
-                    setSize(width, height) {
-                        if (canvas.width !== width) canvas.width = width;
-                        if (canvas.height !== height) canvas.height = height;
-                    },
-                    draw(frame) {
-                        context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-                        if (ready) return;
-                        ready = true;
-                        window.clearTimeout(timeout);
-                        setStatus("");
-                        if (control) {
-                            channel.current = socket;
-                            controls(canvas, socket, signal);
-                        }
-                    },
-                },
-            });
             const writer = decoder.writable.getWriter();
             const failed = () => stop("H.264 视频解码失败");
             void writer.closed.catch(failed);
@@ -269,6 +301,12 @@ export default function Mirror({
             </div>
             {control && (
                 <div role="group" className="keyBar" aria-label="手机导航">
+                    <button disabled={!connected} onClick={() => channel.current?.send("wake")}>
+                        唤醒
+                    </button>
+                    <button disabled={!connected} onClick={() => channel.current?.send("swipe")}>
+                        上滑
+                    </button>
                     <button disabled={!!status} onClick={() => navigation("Escape")}>
                         返回
                     </button>

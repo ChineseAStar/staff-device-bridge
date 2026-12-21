@@ -18,7 +18,16 @@ export type ConnectionInfo = ConnectionPolicy & {
     reconnects: number;
     failed?: boolean;
 };
+export type ScreenState = {
+    awake?: boolean;
+    locked?: boolean;
+    secure?: boolean;
+    powered?: boolean;
+    staying?: boolean;
+    managed?: boolean;
+};
 export interface DeviceView {
+    screen?: ScreenState;
     connection?: ConnectionInfo;
     id: string;
     serial: string;
@@ -78,9 +87,6 @@ export type Pairing = {
 };
 export type MobileAccess = {
     origin: string;
-    fingerprint: string;
-    publicCert?: string;
-    generated: boolean;
     pairs: Pairing[];
     invite?: string;
 };
@@ -97,14 +103,13 @@ export type WebEntry = "local" | "remote" | "mobile";
 export type Management = {
     local: boolean;
     enabled: boolean;
-    sites: { origin: string; fingerprint: string; publicCert?: string }[];
+    sites: string[];
     error?: string;
 };
 export interface Dashboard {
     management: Management;
     network: NetworkSettings;
     mobile?: MobileAccess;
-    pin: string;
     endpoint: string;
     mirror: boolean;
     adbOnline: boolean;
@@ -118,6 +123,13 @@ export interface Dashboard {
     limited?: boolean;
 }
 export type Action =
+    | { op: "createGroup"; group: string; devices: string[]; fastboot: string[] }
+    | {
+          op: "screen";
+          device: string;
+          owner?: string;
+          action: "wake" | "swipe" | "stay" | "restore";
+      }
     | { op: "management"; password: string; currentPassword: string }
     | { op: "connection"; devices: string[]; policy: Partial<ConnectionPolicy> }
     | { op: "ping"; device: string }

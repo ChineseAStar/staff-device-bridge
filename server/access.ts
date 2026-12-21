@@ -182,6 +182,15 @@ export class Access {
         }
         this.commit(members, groups);
     }
+    createGroup(name: string, devices: string[], fastboot: string[]) {
+        if (!validGroup(name)) throw Error("无效的权限组名");
+        if (this.groups.has(name)) throw Error("权限组已存在");
+        if (!Array.isArray(fastboot)) throw Error("无效的 Fastboot 授权列表");
+        const grant = this.validate(undefined, devices, fastboot);
+        const groups = new Map(this.groups);
+        groups.set(name, { name, revision: randomUUID(), ...grant });
+        this.commit(this.members, groups);
+    }
     // A pending request carries no authority. Check the revision displayed to
     // the approver before binding the identity, even on concurrent first joins.
     change(action: GroupAction, clientName?: string) {

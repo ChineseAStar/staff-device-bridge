@@ -100,7 +100,6 @@ jobs:
                   import assert from 'node:assert/strict';
                   import { spawn } from 'node:child_process';
                   import { randomBytes } from 'node:crypto';
-                  import { request as httpsRequest } from 'node:https';
                   import { once } from 'node:events';
                   import { existsSync, readFileSync } from 'node:fs';
                   import { connect, createServer } from 'node:net';
@@ -108,7 +107,7 @@ jobs:
                   import { test } from 'node:test';
 
                   test('Web, bundled scrcpy, approval, reconnect and revocation', { timeout: 45000 }, async t => {
-                      const host = '127.0.0.1', home = process.cwd(), web = 19527, tls = 19528;
+                      const host = '127.0.0.1', home = process.cwd(), web = 19527, bridge = 19528;
                       const wait = (label, check) => t.waitFor(async () => (await check()) || assert.fail(label), {
                           timeout: 15000,
                       });
@@ -121,7 +120,7 @@ jobs:
                       function start(part, port, ...args) {
                           const env = { HOME: home, USERPROFILE: home, STAFF_DEVICE_HOME: home, PATH: home,
                               ADB_PATH: resolve('adb.exe'), FASTBOOT_PATH: resolve('disabled.exe'),
-                              ANDROID_ADB_SERVER_PORT: port, DEVICE_HOST: host, DEVICE_PORT: tls, WEB_PORT: web };
+                              ANDROID_ADB_SERVER_PORT: port, DEVICE_HOST: host, DEVICE_PORT: bridge, WEB_PORT: web };
                           const main = `node_modules/staff-device-${part}/dist/main.js`;
                           const child = spawn(process.execPath, [main, ...args], { env });
                           t.after(() => child.kill('SIGKILL'));
@@ -143,7 +142,7 @@ jobs:
                               socket.write('OKAY' + row.length.toString(16).padStart(4, '0') + row);
                           });
                       });
-                      const server = start('server', adb, '--host', host, '--port', String(tls), '--web-port', String(web));
+                      const server = start('server', adb, '--host', host, '--port', String(bridge), '--web-port', String(web));
                       const origin = `http://${host}:${web}`;
                       async function signIn(proc, origin, dir) {
                           await wait('Admin URL', () => proc.output.includes(`Admin: ${origin}/`));
@@ -171,22 +170,37 @@ jobs:
                       assert(script && (await fetch(origin + script[1], { redirect: 'error' })).ok, 'Missing Web bundle');
                       assert.equal((await fetch(origin + '/api/state', { redirect: 'error' })).status, 401);
                       const state = await api();
-                      assert.equal(state.endpoint, `${host}:${tls}`);
-                      assert(!state.management.enabled);
+                      assert.equal(state.endpoint, `${host}:${bridge}`);
+                      assert(!state.management.enabled && !('pin' in state) && !existsSync('identity.json'));
+                      // Each control/data socket must prove possession against a fresh v2 challenge.
+                      async function challenge() {
+                          const peer = connect(bridge, host);
+                          let header = '';
+                          for await (const chunk of peer) {
+                              header += chunk;
+                              if (header.includes('\n')) break;
+                          }
+                          const offer = JSON.parse(header);
+                          assert.equal(offer.v, 2);
+                          assert.match(offer.challenge, /^[a-f0-9]{64}$/);
+                          return offer.challenge;
+                      }
+                      assert.notEqual(await challenge(), await challenge());
+                      assert.equal((await api()).clients.length, 0);
                       const scrcpy = state.tools.resolved.scrcpy;
                       assert(state.mirror && !state.fastbootEnabled);
                       assert.equal(scrcpy.path, resolve(`node_modules/staff-device-server/dist/assets/scrcpy-server-v${scrcpy.version}`));
 
-                      // A TCP relay lets us drop the control channel without terminating TLS or either process.
+                      // A TCP relay lets us drop the control channel without terminating either process.
                       let control;
                       const relay = await listen(socket => {
-                          const upstream = connect(tls, host);
+                          const upstream = connect(bridge, host);
                           control = socket;
                           socket.pipe(upstream).pipe(socket);
                           socket.on('error', () => socket.destroy()).on('close', () => upstream.destroy());
                           upstream.on('error', () => socket.destroy());
                       });
-                      const client = start('client', 19537, '--server', `${host}:${relay}`, '--pin', state.pin, '--name', 'ci');
+                      const client = start('client', 19537, '--server', `${host}:${relay}`, '--name', 'ci');
                       const closed = once(client, 'close');
                       const pending = await wait('pending client and mock device', async () => {
                           const s = await api();
@@ -195,6 +209,10 @@ jobs:
                       });
                       const [peer] = pending.clients, [device] = pending.devices;
                       assert(peer.name === 'ci' && !peer.devices.length && device.serial === 'CI123' && !existsSync('endpoint'));
+                      const pre = await api({ op: 'createGroup', group: 'precreated', devices: [device.id], fastboot: [] });
+                      assert(!pre.clients[0].approved && pre.groups[0].devices[0] === device.id);
+                      await api({ op: 'deleteGroup', group: 'precreated', revision: pre.groups[0].revision });
+                      assert.equal((await fetch(origin + '/api/shell', { method: 'POST', headers: { origin } })).status, 401);
                       const lease = { client: peer.id, devices: [device.id] };
                       assert.deepEqual((await api({ op: 'assign', ...lease })).clients[0].devices, lease.devices);
                       const endpoint = () => readFileSync('endpoint', 'utf8');
@@ -211,10 +229,10 @@ jobs:
                       assert(client.output.includes('Access revoked') && !existsSync('endpoint'));
 
                       // A non-interactive client can enroll and stop, but never bypass approval.
-                      const groupArgs = ['--server', `${host}:${tls}`, '--group', 'ci'];
+                      const groupArgs = ['--server', `${host}:${bridge}`, '--group', 'ci'];
                       const unattended = start('client', 19537, ...groupArgs);
                       const exit = once(unattended, 'close');
-                      const request = await wait('pending without --pin', async () => {
+                      const request = await wait('pending group request', async () => {
                           const [candidate] = (await api()).clients;
                           return candidate?.online && unattended.output.includes('Waiting for approval') && candidate;
                       });
@@ -222,7 +240,7 @@ jobs:
                       assert(request.persistent && !request.approved && request.group === 'ci');
                       const created = await api({ ...lease, client: request.id, op: 'join', group: 'ci', revision: null });
                       assert.equal(created.groups.length, 1);
-                      await wait('approved without --pin', endpoint);
+                      await wait('approved group request', endpoint);
                       const stop = start('client', 19537, 'stop');
                       assert.equal((await once(stop, 'close'))[0], 0);
                       assert.equal((await exit)[0], 0);
@@ -236,40 +254,36 @@ jobs:
                       assert(!cleared.clients.length && cleared.groups.length === 1);
                       assert.equal((await finished)[0], 0);
 
-                      // A second loopback IP exercises remote HTTPS without exposing a runner to the LAN.
-                      const ip = '127.0.0.2', local = `http://${host}:19557`, remote = `https://${ip}:19557`;
+                      // A second loopback IP exercises remote HTTP without exposing a runner to the LAN.
+                      const ip = '127.0.0.2', local = `http://${host}:19557`, remote = `http://${ip}:19557`;
                       const consoleServer = start('server', adb, '--home', resolve('admin-home'), '--host', ip,
                           '--web-port', '19557', '--port', '19558');
                       const { password, token: localToken } = await signIn(consoleServer, local, 'admin-home');
                       const admin = token => fetch(local + '/api/state', { headers: { authorization: `Bearer ${token}` } });
                       const [site] = (await (await admin(localToken)).json()).management.sites;
-                      assert.equal(site.origin, remote);
-                      const https = (token, body, path = body ? 'login' : 'state') => new Promise((resolve, reject) => {
-                          const req = httpsRequest(remote + '/api/' + path, {
-                              ca: site.publicCert, method: body ? 'POST' : 'GET', agent: false,
+                      assert.equal(site, remote);
+                      const http = async (token, body, path = body ? 'login' : 'state') => {
+                          const res = await fetch(remote + '/api/' + path, {
+                              method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
                               headers: { origin: remote, authorization: `Bearer ${token}` },
-                          }, res => {
-                              let text = '';
-                              res.on('data', chunk => text += chunk);
-                              res.on('end', () => resolve({ status: res.statusCode, text }));
                           });
-                          req.on('error', reject).end(body && JSON.stringify(body));
-                      });
-                      assert.equal((await https(localToken)).status, 401);
-                      const login = await https('', { password, remember: true });
+                          return { status: res.status, text: await res.text() };
+                      };
+                      assert.equal((await http(localToken)).status, 401);
+                      const login = await http('', { password, remember: true });
                       assert.equal(login.status, 200);
-                      assert.equal((await https(login.text)).status, 200);
+                      assert.equal((await http(login.text)).status, 200);
                       assert.equal((await admin(login.text)).status, 401);
                       const sessions = () => JSON.parse(readFileSync('admin-home/admin.json', 'utf8')).sessions;
                       const [tab, saved] = sessions();
                       assert(tab.expires <= Date.now() + 8 * 3600000 && saved.expires > Date.now() + 89 * 86400000);
                       const change = { op: 'management', currentPassword: password, password: randomBytes(4).toString('hex') };
-                      assert.equal((await https(login.text, { ...change, currentPassword: '' }, 'action')).status, 400);
-                      assert.equal((await https(login.text, change, 'action')).status, 200);
+                      assert.equal((await http(login.text, { ...change, currentPassword: '' }, 'action')).status, 400);
+                      assert.equal((await http(login.text, change, 'action')).status, 200);
                       assert(!existsSync('admin-home/admin-password.txt'));
                       assert.equal((await admin(localToken)).status, 401);
-                      assert.equal((await https(login.text)).status, 401);
-                      assert.equal((await https('', { password: change.password, remember: false })).status, 200);
+                      assert.equal((await http(login.text)).status, 401);
+                      assert.equal((await http('', { password: change.password, remember: false })).status, 200);
                   });
                   JS
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
