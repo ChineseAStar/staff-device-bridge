@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
+import { Command, ConnectionOptions, endpointFor, type CommandProps } from "./Commands";
 import { clientCommand, validGroup } from "../../shared/client";
 import {
     labels,
@@ -239,37 +240,6 @@ function CreateGroup({ data, submit }: Props) {
     );
 }
 
-function GroupCommand({ command }: { command: string }) {
-    const field = useRef<HTMLTextAreaElement>(null);
-    const [status, setStatus] = useState("");
-    async function copy() {
-        try {
-            await navigator.clipboard.writeText(command);
-            setStatus("已复制");
-        } catch {
-            field.current?.focus();
-            field.current?.select();
-            setStatus("请手动复制已选中的命令");
-        }
-    }
-    return (
-        <>
-            <label>
-                Client 启动命令
-                <textarea
-                    ref={field}
-                    readOnly
-                    rows={3}
-                    value={command}
-                    onClick={e => e.currentTarget.select()}
-                />
-            </label>
-            <button onClick={copy}>复制启动命令</button>
-            {status && <small role="status">{status}</small>}
-        </>
-    );
-}
-
 function Group({ group, data, submit, command }: Props & { group: GroupView; command: string }) {
     const [draft, edit] = useState<GroupView>();
     const { name, revision } = group;
@@ -293,7 +263,7 @@ function Group({ group, data, submit, command }: Props & { group: GroupView; com
             <p>
                 {group.devices.length} 台设备 · {group.fastboot.length} 台允许 Fastboot
             </p>
-            {command && <GroupCommand key={command} command={command} />}
+            {command && <Command label="Client 启动命令" key={command} command={command} />}
             {stale ? (
                 <>
                     <p role="alert">组成员或权限已变化，请重新核对后编辑。</p>
@@ -368,43 +338,14 @@ export default function Clients({ data, submit }: Props) {
     );
 }
 
-export function Groups({ data, submit }: Props) {
-    const [target, choose] = useState("");
-    const [localPackage, local] = useState(false);
-    const { hosts } = data.network;
-    const host = hosts.includes(target)
-        ? target
-        : (hosts.find(h => h !== "127.0.0.1") ?? "127.0.0.1");
-    // Use the active listener, not saved network settings awaiting a restart.
-    const wildcard = data.endpoint.startsWith("0.0.0.0:");
-    const endpoint = wildcard ? data.endpoint.replace("0.0.0.0", host) : data.endpoint;
+export function Groups({ data, submit, options, change }: Props & CommandProps) {
+    const endpoint = endpointFor(data, options.target);
     return (
         <>
             <h2>权限组 · {data.groups.length}</h2>
             <p>设备和 Fastboot 权限同步给全组。新身份仍需在「客户端」页核对指纹并批准入组。</p>
             {!data.limited && data.groups.length > 0 && (
-                <>
-                    {wildcard && (
-                        <label>
-                            客户端连接地址
-                            <select value={host} onChange={e => choose(e.target.value)}>
-                                {hosts.map(h => (
-                                    <option key={h}>{h}</option>
-                                ))}
-                            </select>
-                        </label>
-                    )}
-                    <label>
-                        <input
-                            type="checkbox"
-                            checked={localPackage}
-                            onChange={e => local(e.target.checked)}
-                        />
-                        使用当前目录下已验证的本地安装包
-                    </label>
-                    {endpoint.startsWith("127.") && <small>回环地址仅适用于同一网络环境。</small>}
-                    <small>设备通道不加密，仅在可信内网使用。</small>
-                </>
+                <ConnectionOptions data={data} options={options} change={change} groupPage />
             )}
             <div className="grid">
                 {!data.limited && <CreateGroup data={data} submit={submit} />}
@@ -415,7 +356,9 @@ export function Groups({ data, submit }: Props) {
                         data={data}
                         submit={submit}
                         command={
-                            data.limited ? "" : clientCommand(endpoint, localPackage, group.name)
+                            data.limited
+                                ? ""
+                                : clientCommand(endpoint, options.local, group.name, options.daemon)
                         }
                     />
                 ))}

@@ -7,13 +7,16 @@ import { join, resolve } from "node:path";
 import { fingerprint } from "../../../shared/wire.js";
 import { lockPath } from "./status.js";
 
-const home = resolve(process.env.STAFF_DEVICE_HOME || join(homedir(), ".staff-device"), "client");
+export const clientHome = resolve(
+    process.env.STAFF_DEVICE_HOME || join(homedir(), ".staff-device"),
+    "client",
+);
 
 // Display names can change. No group is a separate scope, not a default group name.
 export function clientIdentity(address: string, adbPort: number, group?: string) {
     const scope = fingerprint(Buffer.from(JSON.stringify([address, adbPort, group ?? null])));
-    const file = join(home, `${scope}.key`);
-    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const file = join(clientHome, `${scope}.key`);
+    mkdirSync(clientHome, { recursive: true, mode: 0o700 });
     if (!lstatSync(file, { throwIfNoEntry: false })) {
         const { privateKey } = generateKeyPairSync("ed25519");
         writeFileSync(file, privateKey.export({ format: "der", type: "pkcs8" }), {
@@ -30,7 +33,7 @@ export function clientIdentity(address: string, adbPort: number, group?: string)
     return { privateKey, publicKey: createPublicKey(privateKey) };
 }
 
-const stopFile = (port: number) => join(home, `stop-${port}`);
+const stopFile = (port: number) => join(clientHome, `stop-${port}`);
 const stopPath = (port: number) => lockPath(port) + "-stop";
 
 // Keep the public local status socket read-only. Only the owner of this run's
@@ -51,7 +54,7 @@ export async function enableStop(port: number, stop: (reply: Socket) => void) {
     });
     server.listen(stopPath(port));
     await once(server, "listening");
-    mkdirSync(home, { recursive: true, mode: 0o700 });
+    mkdirSync(clientHome, { recursive: true, mode: 0o700 });
     const path = stopFile(port);
     const temp = `${path}.${process.pid}`;
     writeFileSync(temp, token, { mode: 0o600, flag: "wx" });

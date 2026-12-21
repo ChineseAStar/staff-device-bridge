@@ -4,21 +4,21 @@ A standalone Node.js 24+ client for [Staff Device Bridge](https://github.com/Chi
 
 **Use only on a trusted, isolated network. Never expose the bridge directly to the public internet.** There is no server authentication or transport encryption. Anyone on the network path can read or alter admin passwords, tokens, device commands and screen streams.
 
-**Upgrade to Client 0.2.1 and Server 0.2.3 together.** Device protocol v2 uses TCP (default port 9528) and is incompatible with v1. TLS, certificates, `--pin` and `--show-pin` are no longer supported. Neither side automatically reads, migrates or deletes old certificate or `.pin` files.
+**Protocol v2 requires Client 0.2.1+ and Server 0.2.3+.** Device protocol v2 uses TCP (default port 9528) and is incompatible with v1. TLS, certificates, `--pin` and `--show-pin` are no longer supported. Neither side automatically reads, migrates or deletes old certificate or `.pin` files.
 
 After checking the publisher and release, choose one command in a dedicated environment:
 
 ```sh
 # Independent client
-npx -y staff-device-client@0.2.1 --server HOST:9528 --name test-1
+npx -y staff-device-client@latest --server HOST:9528 --name test-1
 
 # Request membership in a permission group
-npx -y staff-device-client@0.2.1 --server HOST:9528 --name test-1 --group mobile-qa
+npx -y staff-device-client@latest --server HOST:9528 --name test-1 --group mobile-qa
 ```
 
 `--name` is a display label only (default: hostname). Omitting `--group` always requests independent access, even if the name matches a group. A group request does not grant access by itself. Use 1–64 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit.
 
-Before public release, replace `npx -y staff-device-client@0.2.1` with `npx --offline -y --package ./staff-device-client-0.2.1.tgz staff-device-client` using a verified tarball. Use `--help` / `-h` or `--version` / `-v` without starting ADB.
+Before public release, replace `npx -y staff-device-client@latest` with `npx --offline -y --package ./staff-device-client-0.2.2.tgz staff-device-client` using a verified tarball. Use `--help` / `-h` or `--version` / `-v` without starting ADB.
 
 Before approving a request on the local management page, verify the requested group and compare the **client** fingerprint with the SHA256 printed to stderr. Leave this process running. After approval, use `adb devices` and `adb -s 127.0.0.1:PORT shell`. Each authorized device has a separate loopback address.
 
@@ -36,16 +36,19 @@ Use one client per ADB server (`--adb-port` or `ANDROID_ADB_SERVER_PORT`, defaul
 
 Mount a private, writable volume at `STAFF_DEVICE_HOME` (default `~/.staff-device`) for each client environment. Restrict access to the runtime account. **Never bake identity files into an image or share them between containers**: anyone with a copy can act as that client.
 
-Start once at container initialization, not on every shell invocation. If your runtime keeps background processes alive:
+Start once at container initialization, not on every shell invocation. If your runtime keeps background processes alive, use `-d` / `--daemon` (Client 0.2.2+):
 
 ```sh
-nohup npx -y staff-device-client@0.2.1 --server 192.168.1.100 </dev/null >"$HOME/staff-device-client.log" 2>&1 &
+npx -y staff-device-client@latest -d --server 192.168.1.100:9528
+npx -y staff-device-client@latest logs
 ```
 
-Otherwise supervise the foreground client. To stop it from another shell, use the same account, writable `STAFF_DEVICE_HOME` and ADB port:
+The launcher returns after local startup, not after approval or Android readiness. It prints the process ID, client fingerprint and log path. `logs` shows the last 50 lines from `STAFF_DEVICE_HOME/client/client-<ADB port>.log`, rotated at about 1 MiB with one backup. A second instance for the same ADB port is rejected. Use `status` or `wait-ready` as needed.
+
+If your runtime reaps child processes, supervise the foreground client instead (omit `-d`). To stop it from another shell, use the same account, writable `STAFF_DEVICE_HOME` and ADB port:
 
 ```sh
-npx -y staff-device-client@0.2.1 stop
+npx -y staff-device-client@latest stop
 ```
 
 `stop` uses a per-process private local credential. Ctrl+C and SIGTERM to the actual client process also shut down gracefully. This removes the client's local registrations and notifies the connected server. It does not kill ADB, delete the client key or revoke persistent permissions. Manage access on the server.
@@ -55,8 +58,8 @@ npx -y staff-device-client@0.2.1 stop
 In a second shell in the **same environment**, use the same ADB port as the running client. Do not pass `--server`, `--name` or `--group`. These commands only read the local client lock (Linux abstract socket or Windows named pipe) and the existing local ADB device list. They do not start ADB or request a new approval. Other local users may see device metadata through the lock; it never returns connection credentials.
 
 ```sh
-npx -y staff-device-client@0.2.1 status --json
-npx -y staff-device-client@0.2.1 wait-ready --timeout 180 --device 127.0.0.1:PORT --json
+npx -y staff-device-client@latest status --json
+npx -y staff-device-client@latest wait-ready --timeout 180 --device 127.0.0.1:PORT --json
 ```
 
 - `status` lists the current assignments. `--device` selects a full device ID, a unique ID prefix (at least eight characters) or an exact loopback ADB address. With multiple assignments `wait-ready` requires a unique selector. It will not switch to a different device while waiting.

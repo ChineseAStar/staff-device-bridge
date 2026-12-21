@@ -171,6 +171,7 @@ jobs:
                       assert.equal((await fetch(origin + '/api/state', { redirect: 'error' })).status, 401);
                       const state = await api();
                       assert.equal(state.endpoint, `${host}:${bridge}`);
+                      assert(server.output.includes(`staff-device-client@latest -d --server ${host}:${bridge}`));
                       assert(!state.management.enabled && !('pin' in state) && !existsSync('identity.json'));
                       // Each control/data socket must prove possession against a fresh v2 challenge.
                       async function challenge() {
@@ -245,14 +246,28 @@ jobs:
                       assert.equal((await once(stop, 'close'))[0], 0);
                       assert.equal((await exit)[0], 0);
                       await wait('saved on stop', async () => (await api()).clients[0]?.saved && !existsSync('endpoint'));
-                      const returning = start('client', 19537, ...groupArgs, '--name', 'renamed');
-                      const finished = once(returning, 'close');
-                      await wait('restore approval after restart', endpoint);
-                      const [member] = (await api()).clients;
-                      assert(member.id === request.id && member.online && member.approved && member.group === 'ci');
-                      const cleared = await api({ op: 'revoke', client: member.id });
+                      // The launcher must release its pipes and return only after ADB and the local lock are ready.
+                      const returning = start('client', 19537, '-d', ...groupArgs, '--name', 'renamed');
+                      assert.equal((await once(returning, 'close'))[0], 0);
+                      assert(returning.output.includes('started in background'));
+                      try {
+                          await wait('restore approval after restart', endpoint);
+                          const [member] = (await api()).clients;
+                          assert(member.id === request.id && member.online && member.approved && member.group === 'ci');
+                          const duplicate = start('client', 19537, '--daemon', ...groupArgs);
+                          assert.equal((await once(duplicate, 'close'))[0], 1);
+                          const logs = start('client', 19537, 'logs');
+                          let output = '';
+                          logs.stdout.on('data', chunk => output += chunk);
+                          assert.equal((await once(logs, 'close'))[0], 0);
+                          assert(output.includes('Client renamed SHA256') && output.includes('Approved:'));
+                      } finally {
+                          const shutdown = start('client', 19537, 'stop');
+                          assert.equal((await once(shutdown, 'close'))[0], 0);
+                      }
+                      await wait('detached client stopped', async () => (await api()).clients[0]?.saved && !existsSync('endpoint'));
+                      const cleared = await api({ op: 'revoke', client: request.id });
                       assert(!cleared.clients.length && cleared.groups.length === 1);
-                      assert.equal((await finished)[0], 0);
 
                       // A second loopback IP exercises remote HTTP without exposing a runner to the LAN.
                       const ip = '127.0.0.2', local = `http://${host}:19557`, remote = `http://${ip}:19557`;

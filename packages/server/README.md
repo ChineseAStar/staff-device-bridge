@@ -4,23 +4,27 @@ Host for [Staff Device Bridge](https://github.com/ChineseAStar/staff-device-brid
 
 **Use only on a trusted, isolated network. Never expose the bridge directly to the public internet.** There is no server authentication or transport encryption. Anyone on the network path can read or alter admin passwords, tokens, device commands and screen streams.
 
-**Upgrade to Server 0.2.3 and Client 0.2.1 together.** Device protocol v2 uses TCP (default port 9528) and is incompatible with v1. TLS, certificates, `--pin` and `--show-pin` are no longer supported. Neither side automatically reads, migrates or deletes old certificate or `.pin` files. Existing permissions and the admin password remain valid.
+**Protocol v2 requires Server 0.2.3+ and Client 0.2.1+.** Device protocol v2 uses TCP (default port 9528) and is incompatible with v1. TLS, certificates, `--pin` and `--show-pin` are no longer supported. Neither side automatically reads, migrates or deletes old certificate or `.pin` files. Existing permissions and the admin password remain valid.
 
 After checking the publisher and release, run on the computer connected to the phones:
 
 ```sh
-npx -y staff-device-server@0.2.3 --list-interfaces
-npx -y staff-device-server@0.2.3 --host 192.168.1.100 --port 9528 --web-port 9527
+npx -y staff-device-server@latest --list-interfaces
+npx -y staff-device-server@latest --host 192.168.1.100 --port 9528 --web-port 9527
 ```
 
 Replace the example with your local IPv4 address. The device and admin services listen on the same address (loopback by default). Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` exits without starting any services.
 
-Before public release, use `npx -y --package ./staff-device-server-0.2.3.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
+Before public release, use `npx -y --package ./staff-device-server-0.2.4.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
 
 1. Keep the server running. Use the `Admin:` or `Remote admin:` address and your existing password or the generated password in `~/.staff-device/admin-password.txt`. Never share credentials.
 2. Allow USB debugging on the test phones. Check the tools in Settings. Fastboot is optional. The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone. Local browsers prefer WebCodecs. Remote browsers without WebCodecs fall back to software decoding for H.264 Baseline.
 3. For remote access choose the reachable LAN IPv4 address and device port in Settings, save and restart. Restrict the device port to trusted test hosts and the admin port to trusted management computers. Do not expose the ADB server port.
 4. Share only the `Client:` command. Before granting devices, compare the pending client fingerprint with the SHA256 fingerprint printed by `staff-device-client`. A grant gives the entire test environment broad ADB shell access.
+
+## Common commands
+
+Open 常用命令 in the admin console to copy Docker launch, status, logs, wait, stop, ADB and PM2 commands. Generated npm commands use `@latest`. The web launcher defaults to background mode (`-d`, Client 0.2.2+); uncheck it for foreground use. `logs` shows recent background output. Local tarball mode uses the filename of the matching build. The page does not execute the commands.
 
 ## Web administration
 
@@ -41,7 +45,7 @@ Before public release, use `npx -y --package ./staff-device-server-0.2.3.tgz sta
 For each connection the server sends a fresh random challenge. The client signs the challenge and the connection request together with its existing Ed25519 private key. Keys are scoped to the server hostname or IP and port, local ADB port and group (including no group). Each new identity requires one approval. For example:
 
 ```sh
-npx -y staff-device-client@0.2.1 --server 192.168.1.100:9528 --group android-test
+npx -y staff-device-client@latest --server 192.168.1.100:9528 --group android-test
 ```
 
 - No `--group` means independent access. There is no default group. `--name` is only a display label. Knowing a group name never grants access.

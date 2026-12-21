@@ -1,6 +1,6 @@
 {
     "name": "staff-device-client",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "type": "module",
     "description": "Connect approved Staff Device Bridge devices to local Android Platform Tools",
     "license": "Apache-2.0",

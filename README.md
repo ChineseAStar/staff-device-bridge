@@ -6,40 +6,41 @@
 
 **仅限可信、隔离的网络，绝不直接暴露到公网。** 设备连接、管理页和手机投屏均不验证服务器身份，也不提供传输加密。管理密码、令牌、设备命令和投屏内容都可能在传输途中被查看或篡改。
 
-**Server 0.2.3 和 Client 0.2.1 必须配套升级。** 设备协议 v2 使用 TCP（默认端口 9528），与 v1 不兼容。两端不再使用 TLS 或证书，已移除客户端的 `--pin` 和服务端的 `--show-pin`。程序不会自动读取、迁移或删除旧证书文件或 `.pin` 文件。保留原客户端私钥和服务端配置即可沿用已有权限和管理密码。
+**协议 v2 要求 Server 0.2.3+ 和 Client 0.2.1+。** 设备协议 v2 使用 TCP（默认端口 9528），与 v1 不兼容。两端不再使用 TLS 或证书，已移除客户端的 `--pin` 和服务端的 `--show-pin`。程序不会自动读取、迁移或删除旧证书文件或 `.pin` 文件。保留原客户端私钥和服务端配置即可沿用已有权限和管理密码。
 
 两端需要 Node.js 24+ 和 Android Platform Tools。请先核实 npm 上的发布者和版本。**未发布时使用下方本地包或源码，不要安装未验证的同名包。** 首次使用 Server 时 npm 需能获取运行依赖。
 
 ```sh
 # 接手机的电脑（Windows / Ubuntu）：从列表选择 Docker 可达的本机 IPv4
-npx -y staff-device-server@0.2.3 --list-interfaces
-npx -y staff-device-server@0.2.3 --host 192.168.1.100 --port 9528 --web-port 9527
+npx -y staff-device-server@latest --list-interfaces
+npx -y staff-device-server@latest --host 192.168.1.100 --port 9528 --web-port 9527
 
 # 独立测试环境：替换为实际地址；默认端口 9528 可省略
-npx -y staff-device-client@0.2.1 --server 192.168.1.100 --name test-1
+npx -y staff-device-client@latest --server 192.168.1.100 --name test-1
 
 # 或者申请加入权限组（与上面的独立接入二选一）
-npx -y staff-device-client@0.2.1 --server 192.168.1.100:9528 --group android-test
+npx -y staff-device-client@latest --server 192.168.1.100:9528 --group android-test
 ```
 
 首次登录用 Server 运行账号读取 `~/.staff-device/admin-password.txt`，已设置密码的用户继续使用原密码。只分享 `Client:` 命令。客户端不会弹出确认框，仍需在管理页核对申请并批准，之后在测试环境使用 `adb devices` 查看设备。两端均支持 `--help` / `-h`、`--version` / `-v`。
 
 ### Docker 初始化脚本
 
-如果容器还有其他主进程，启动脚本里只启动一次 Client，重定向标准流，不阻塞后续命令。`-y` 让 npx 无需安装确认。使用镜像内同一个运行账号，为每个执行环境单独挂载私有、可写的 `STAFF_DEVICE_HOME` 持久卷（默认 `~/.staff-device`）。**不要把身份文件打进镜像或让多个容器共用一个卷**，持有私钥就能以该客户端身份接入。只需独立授权时删掉示例中的 `--group android-test`。
+Client 0.2.2 起，容器有其他主进程时可用 `-d`（`--daemon`）在后台启动一次，无需 `nohup` 或 `&`。`-y` 让 npx 无需安装确认。使用镜像内同一个运行账号，为每个执行环境单独挂载私有、可写的 `STAFF_DEVICE_HOME` 持久卷（默认 `~/.staff-device`）。**不要把身份文件打进镜像或让多个容器共用一个卷**，持有私钥就能以该客户端身份接入。只需独立授权时删掉示例中的 `--group android-test`。
 
 ```sh
-nohup npx -y staff-device-client@0.2.1 --server 192.168.1.100:9528 --group android-test \
-  </dev/null >"$HOME/staff-device-client.log" 2>&1 &
+npx -y staff-device-client@latest -d --server 192.168.1.100:9528 --group android-test
 ```
 
 ```sh
 # 同一容器中查询或退出，不必传服务器地址
-npx -y staff-device-client@0.2.1 status --json
-npx -y staff-device-client@0.2.1 stop
+npx -y staff-device-client@latest status --json
+npx -y staff-device-client@latest logs
+npx -y staff-device-client@latest wait-ready --timeout 180
+npx -y staff-device-client@latest stop
 ```
 
-如果指定了 `--adb-port`，查询和停止也要使用相同端口。`stop` 使用同一用户和 `STAFF_DEVICE_HOME` 下的本地停止凭据，不会终止整个 ADB Server。也可对实际 Client 进程发送 `SIGTERM` 或按 Ctrl+C；不要依赖 npx 包装进程的 PID。正常退出会清理本地登记、结束在线通道并通知已连接的服务端释放临时独占。**`stop` 不删除身份，不撤销持久授权。** 回收执行环境时，请在管理页明确撤权。若初始化器会回收所有子进程，请改由容器的进程管理器托管前台命令。
+启动器在本地 ADB、单实例锁和停止通道就绪后返回，并显示客户端指纹及日志路径。后台运行不代表已经获批或手机已就绪；需要时用 `wait-ready` 等待。`logs` 查看最近 50 行后台日志，文件在 `STAFF_DEVICE_HOME/client/client-<ADB端口>.log`，达到约 1 MiB 后轮转并保留上一份。若指定了 `--adb-port`，查询、等待、日志和停止也要使用相同端口。`stop` 使用同一用户和 `STAFF_DEVICE_HOME` 下的本地停止凭据，不会终止整个 ADB Server。也可对实际 Client 进程发送 `SIGTERM` 或按 Ctrl+C；不要依赖 npx 包装进程的 PID。正常退出会清理本地登记、结束在线通道并通知已连接的服务端释放临时独占。**`stop` 不删除身份，不撤销持久授权。** 回收执行环境时，请在管理页明确撤权。若初始化器会回收所有子进程，请改由容器的进程管理器托管前台命令。
 
 ### 客户端身份与审批
 
@@ -81,7 +82,7 @@ npm start
 管理页跟随设备监听地址，没有独立开关。默认仅监听本机（`--host 127.0.0.1`）。远程 Docker 需要连接时，在「设置 → 网络与移动访问」选择办公电脑可达的**具体内网 IPv4** 和设备端口，保存并重启 Server。也可以修改 `settings.json` 的 `deviceHost`、`devicePort`。`--host 0.0.0.0` 可监听全部 IPv4 网卡，包括公网和虚拟网卡；它不是客户端连接地址。终端按网卡列出命令，选择容器可达的具体地址。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528），向管理电脑开放 `WEB_PORT`（默认 9527）。不要开放 5037。
 
 1. 打开控制台输出的 `Admin` 或 `Remote admin` 地址并登录。使用 `--web-port` 或 `WEB_PORT` 可修改管理端口。
-2. 在「客户端 → 客户端接入信息」复制完整启动命令，可选固定版本的 npm 包或本地包。
+2. 在「客户端 → 客户端接入信息」复制完整启动命令，默认使用 `@latest` 和后台模式，可切换前台或使用已验证的本地安装包。
 3. 比对客户端日志与本机申请页面上的 SHA256 指纹，核对申请组与设备权限后批准。不要只凭名称、组名或来源 IP 审批。设备卡片中的短编号与客户端日志中的本地地址对应。
 4. 远程 ADB 只登记明确授权、已完成调试配对、具有固定 IPv4:端口的端点。地址和首次核实的 `ro.serialno` 保存在本机 `remotes.json`。服务重启后按设置重连，只有核对原登记和硬件身份后才恢复转发。身份变化或不明时停止转发，若确实更换了手机，核实后先撤权、移除旧登记再重新添加。移除仅停止管理和自动重连，不会关闭共享主机的原版 ADB 连接。远端必须保持可达，手机重启后若不再监听，程序不能替它开启无线调试。
 
@@ -120,6 +121,7 @@ npm start
 - **查看和控制**：「只读投屏」不会向手机发送输入；「控制设备」在收到画面后支持单指点击、长按、滑动、鼠标、键盘及下方的安卓导航键。同一手机的 USB 与远程 ADB 入口共用临时独占、手动暂停和控制锁，每台手机只允许一个控制窗口。接管已分配的设备前会提示；控制期间暂停所有客户端（包括独占者）访问该手机，结束控制或控制连接断开后恢复原访问策略。已手动暂停的通道仍需手动恢复。暂停桥接不能停止手机内已运行的程序。
 - **ADB 终端**：管理员在在线手机卡片测试 `getprop ro.product.model` 等命令，可带 `adb shell` 前缀。使用选定手机的 Android Shell v2，不运行宿主机 Shell。每次独立执行，输出上限 256 KiB、超时 30 秒，支持停止、复制、清空和最近 20 条内存历史。停止请求会断开通道，不能保证手机上的程序停止。执行命令或屏幕操作与人工控制一样，会暂时中断已分配的远程通道；已发送的操作不会自动撤销。
 - **客户端**：复制接入命令、审批新身份，管理独立授权。组成员和设备权限在「权限组」页管理。在线客户端被撤权后需要重新启动 Client 才能再次申请。
+- **常用命令**：在 Web 管理页复制 Docker 初始化、前台调试、查看状态与日志、等待就绪、停止、ADB 和 PM2 命令。只提供复制，不会自动执行。
 - **活动记录**：仅保留本次进程内最近 100 条状态变化和控制事件，不记录投屏画面或输入内容。
 - **设置**：查看工具路径和版本，重新检测已保存配置，选择自动识别、手动指定可信工具的绝对路径，或禁用 Fastboot / 投屏。点击「保存并应用」后生效，无需重启管理服务。明确禁用 Fastboot 会清除包括组权限在内的 Fastboot 授权，启用后需重新批准。仅暂时找不到工具时停止提供 Fastboot，但不删除已保存的权限。工具路径指向运行服务端的电脑，启动参数或环境变量覆盖的字段不可在页面修改。新增 PATH 项仍需重启进程以继承环境。
 
@@ -138,13 +140,13 @@ npm pack -w packages/server
 npm pack -w packages/client
 
 # 办公电脑
-npx -y --package ./staff-device-server-0.2.3.tgz staff-device-server
+npx -y --package ./staff-device-server-0.2.4.tgz staff-device-server
 
 # 测试环境
-npx --offline -y --package ./staff-device-client-0.2.1.tgz staff-device-client --server HOST:9528 --name test-1
+npx --offline -y --package ./staff-device-client-0.2.2.tgz staff-device-client --server HOST:9528 --name test-1
 ```
 
-也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
+也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 默认是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
 
 两端均支持 `ADB_PATH` 和 `ANDROID_ADB_SERVER_PORT`；Client 可用 `--adb-port` 覆盖。测试程序也必须用同一客户端 ADB Server（默认 5037）。使用独立、初始无设备的环境，不与办公电脑的 ADB Server 共用；启动发现既有设备时客户端会拒绝接入。审批后直接运行 `adb devices`、`adb shell`，多设备请使用 `adb -s 127.0.0.1:端口 …`。
 

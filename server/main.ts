@@ -58,7 +58,9 @@ bridge.listen(port, host, () => {
     const addresses = all ? ipv4Interfaces() : [{ host, name: "" }];
     for (const address of addresses) {
         if (address.name) console.log(`${address.name} (${address.host})`);
-        console.log(`Client: ${clientCommand(`${address.host}:${port}`)}`);
+        const endpoint = `${address.host}:${port}`;
+        console.log(`Client: ${clientCommand(endpoint)}`);
+        console.log(`Client (background): ${clientCommand(endpoint, false, "", true)}`);
     }
 });
 await webUI.remote.start();

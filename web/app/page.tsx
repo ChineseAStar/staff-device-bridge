@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { Action, Dashboard, DeviceView, WebEntry } from "../../shared/admin";
-import { clientCommand } from "../../shared/client";
+import { Commands, ConnectionOptions, LaunchCommand, initialOptions } from "./Commands";
 import Clients, { Groups } from "./Clients";
 import Device from "./Device";
 import { BatchScreen } from "./BatchScreen";
@@ -12,7 +12,7 @@ import Mobile from "./Mobile";
 import Login from "./Login";
 import { adminToken, adminHeaders, replaceLogin, clearLogin } from "./adminSession";
 
-const pages = ["设备管理", "客户端", "权限组", "活动记录", "设置"] as const;
+const pages = ["设备管理", "客户端", "权限组", "常用命令", "活动记录", "设置"] as const;
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
 type Filter = (typeof filters)[number];
 function matches(filter: Filter, d: DeviceView) {
@@ -87,10 +87,7 @@ function Admin({ expired }: { expired: () => void }) {
     const [filter, setFilter] = useState<Filter>("全部");
     const [query, search] = useState("");
     const [batch, select] = useState<Set<string>>();
-    const [copy, setCopy] = useState("");
-    const [localPackage, local] = useState(false);
-    const [target, choose] = useState("");
-    const [group, setGroup] = useState("");
+    const [options, change] = useState(initialOptions);
     const [adding, add] = useState(false);
     const [data, set] = useState<Dashboard>();
     const [fault, error] = useState("");
@@ -184,14 +181,6 @@ function Admin({ expired }: { expired: () => void }) {
     // A selection is a snapshot, not a rule for future matches. Drop hidden IDs permanently.
     if (batch && (data?.limited || page !== "设备管理")) select(undefined);
     else if (batch && selected.length !== batch.size) select(new Set(selected.map(d => d.id)));
-    // The active listener can differ from saved settings until the next restart.
-    const wildcard = data?.endpoint.startsWith("0.0.0.0:");
-    const hosts = data?.network.hosts ?? [];
-    const host = hosts.includes(target)
-        ? target
-        : (hosts.find(h => h !== "127.0.0.1") ?? "127.0.0.1");
-    const endpoint = wildcard ? data?.endpoint.replace("0.0.0.0", host) : data?.endpoint;
-    const args = clientCommand(endpoint ?? "", localPackage, group);
     return (
         <main>
             <header className="row">
@@ -231,18 +220,20 @@ function Admin({ expired }: { expired: () => void }) {
             {data && (
                 <div className="columns">
                     <nav>
-                        {pages.map(item => (
-                            <button
-                                key={item}
-                                aria-current={page === item ? "page" : undefined}
-                                onClick={() => show(item)}
-                            >
-                                {item}
-                                {item === "客户端" && !!pending && (
-                                    <span className="badge">{pending}</span>
-                                )}
-                            </button>
-                        ))}
+                        {pages
+                            .filter(item => !data.limited || item !== "常用命令")
+                            .map(item => (
+                                <button
+                                    key={item}
+                                    aria-current={page === item ? "page" : undefined}
+                                    onClick={() => show(item)}
+                                >
+                                    {item}
+                                    {item === "客户端" && !!pending && (
+                                        <span className="badge">{pending}</span>
+                                    )}
+                                </button>
+                            ))}
                     </nav>
                     {page === "设备管理" && (
                         <section>
@@ -336,79 +327,15 @@ function Admin({ expired }: { expired: () => void }) {
                             {!data.limited && (
                                 <details>
                                     <summary>客户端接入信息 · {data.endpoint}</summary>
-                                    {wildcard && (
-                                        <label>
-                                            客户端连接地址
-                                            <select
-                                                value={host}
-                                                onChange={e => {
-                                                    choose(e.target.value);
-                                                    setCopy("");
-                                                }}
-                                            >
-                                                {hosts.map(h => (
-                                                    <option key={h}>{h}</option>
-                                                ))}
-                                            </select>
-                                        </label>
-                                    )}
-                                    {endpoint?.startsWith("127.") && (
-                                        <p>
-                                            回环地址仅适用于同一网络环境。远程 Docker
-                                            请改用客户端可达的内网 IP。
-                                        </p>
-                                    )}
-                                    <label>
-                                        <input
-                                            type="checkbox"
-                                            checked={localPackage}
-                                            onChange={event => {
-                                                local(event.target.checked);
-                                                setCopy("");
-                                            }}
-                                        />
-                                        使用当前目录下已验证的本地安装包
-                                    </label>
-                                    <label>
-                                        申请权限组（可选，--group）
-                                        <input
-                                            value={group}
-                                            placeholder="留空为独立客户端"
-                                            spellCheck={false}
-                                            autoCapitalize="none"
-                                            aria-invalid={!args}
-                                            onChange={e => {
-                                                setGroup(e.target.value);
-                                                setCopy("");
-                                            }}
-                                        />
-                                    </label>
-                                    <small>--name 仅用于显示。每个新身份都需单独审批。</small>
-                                    {args ? (
-                                        <code>{args}</code>
-                                    ) : (
-                                        <p role="alert">
-                                            组名须为 1–64 位英文字母、数字或
-                                            ._-，首位须为字母或数字。
-                                        </p>
-                                    )}
-                                    <button
-                                        disabled={!args}
-                                        onClick={async () => {
-                                            try {
-                                                await navigator.clipboard.writeText(args);
-                                                setCopy("已复制");
-                                            } catch {
-                                                setCopy("请手动复制上方命令");
-                                            }
-                                        }}
-                                    >
-                                        {copy || "复制启动命令"}
+                                    <ConnectionOptions
+                                        data={data}
+                                        options={options}
+                                        change={change}
+                                    />
+                                    <LaunchCommand data={data} options={options} />
+                                    <button onClick={() => show("常用命令")}>
+                                        查看状态、日志和停止命令
                                     </button>
-                                    <p>
-                                        设备通道不加密，仅在可信内网使用。批准前核对客户端指纹，授权范围包括该环境的所有
-                                        Shell 用户。
-                                    </p>
                                 </details>
                             )}
                             <Clients data={data} submit={load} />
@@ -416,8 +343,11 @@ function Admin({ expired }: { expired: () => void }) {
                     )}
                     {page === "权限组" && (
                         <section>
-                            <Groups data={data} submit={load} />
+                            <Groups data={data} submit={load} options={options} change={change} />
                         </section>
+                    )}
+                    {page === "常用命令" && !data.limited && (
+                        <Commands data={data} options={options} change={change} />
                     )}
                     {page === "活动记录" && (
                         <section>

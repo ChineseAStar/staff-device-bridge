@@ -9,6 +9,7 @@ import { once } from "node:events";
 import pkg from "../package.json" with { type: "json" };
 import { adb, portNumber } from "../../../shared/adb.js";
 import { clientIdentity, enableStop, requestStop } from "./local.js";
+import { backgroundLog, launch, showLogs } from "./background.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     fastbootPrefix,
@@ -25,10 +26,11 @@ import {
 const command = process.argv[2];
 if (command === "status" || command === "wait-ready") process.exit(await query(command));
 function clientOptions() {
-    const shutdown = command === "stop";
+    const localCommand = command === "stop" || command === "logs" ? command : undefined;
     const { values } = parseArgs({
-        args: process.argv.slice(shutdown ? 3 : 2),
+        args: process.argv.slice(localCommand ? 3 : 2),
         options: {
+            daemon: { type: "boolean", short: "d" },
             server: { type: "string" },
             name: { type: "string" },
             group: { type: "string" },
@@ -42,10 +44,15 @@ function clientOptions() {
         process.exit(0);
     }
     const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
-    if (shutdown) {
-        if (values.server !== undefined || values.name !== undefined || values.group !== undefined)
-            throw Error("stop only accepts --adb-port");
-        return { shutdown: true as const, adbPort };
+    if (localCommand) {
+        if (
+            values.daemon ||
+            values.server !== undefined ||
+            values.name !== undefined ||
+            values.group !== undefined
+        )
+            throw Error(`${localCommand} only accepts --adb-port`);
+        return { localCommand, adbPort } as const;
     }
     const endpoint = /^([\w.-]+)(?::(\d+))?$/.exec(values.server ?? "");
     if (!endpoint || endpoint[1] === "0.0.0.0")
@@ -58,7 +65,8 @@ function clientOptions() {
             "Invalid --group (1-64 ASCII letters, digits, dots, hyphens or underscores; start with a letter or digit)",
         );
     return {
-        shutdown: false as const,
+        localCommand: undefined,
+        daemon: !!values.daemon,
         adbPort,
         host: endpoint[1].toLowerCase(),
         port: portNumber(endpoint[2], 9528),
@@ -73,8 +81,31 @@ try {
     console.error(`staff-device-client: ${(error as Error).message}. Use --help for usage.`);
     process.exit(1);
 }
-if (options.shutdown) process.exit(await requestStop(options.adbPort));
-const { host, port, adbPort, name, group } = options;
+if (options.localCommand) {
+    const port = options.adbPort;
+    process.exit(options.localCommand === "stop" ? await requestStop(port) : showLogs(port));
+}
+const { host, port, adbPort, name, group, daemon } = options;
+if (daemon) {
+    if (!process.send || !process.env.STAFF_DEVICE_LAUNCHER) process.exit(await launch(adbPort));
+    if (process.env.STAFF_DEVICE_LAUNCHER !== String(process.ppid)) process.exit(1);
+    delete process.env.STAFF_DEVICE_LAUNCHER;
+}
+function failStartup(error: string): never {
+    if (daemon && process.connected) process.send?.({ error });
+    console.error(error);
+    process.exit(1);
+}
+function log(message: string) {
+    if (!daemon) return console.error(message);
+    try {
+        backgroundLog(adbPort, message);
+    } catch {
+        if (process.connected)
+            failStartup("Cannot write private background log. Check STAFF_DEVICE_HOME/client.");
+        // A full log volume must not interrupt a running device session.
+    }
+}
 const address = `${host}:${port}`;
 const local = (...args: string[]) => adb(adbPort, ...args);
 const run = promisify(execFile);
@@ -94,7 +125,7 @@ let status = "";
 function report(message: string) {
     if (status === message) return;
     status = message;
-    console.error(message);
+    log(message);
 }
 function open(device: string | null, ready: (socket: Socket) => void) {
     const socket = connect({ host, port });
@@ -154,7 +185,7 @@ class Endpoint {
     constructor(readonly id: string) {
         this.boot = id.startsWith(fastbootPrefix);
         this.server.on("error", error => {
-            console.error(error.message);
+            log(error.message);
             void stop(1);
         });
         this.server.listen(0, "127.0.0.1", () => {
@@ -164,7 +195,7 @@ class Endpoint {
             if (this.boot) this.target = `tcp:${this.target}`;
             const label = this.boot ? "Fastboot" : "ADB";
             const key = this.boot ? this.id.slice(fastbootPrefix.length) : this.id;
-            console.error(`${label} endpoint ${this.target} [${key.slice(0, 8)}]`);
+            log(`${label} endpoint ${this.target} [${key.slice(0, 8)}]`);
             if (this.online) this.ensure();
         });
     }
@@ -208,10 +239,10 @@ class Endpoint {
                 }
                 const output = await local("connect", this.target);
                 if (!/^(already )?connected to /.test(output))
-                    console.error("Waiting for ADB:", this.target);
+                    log(`Waiting for ADB: ${this.target}`);
             })
             .catch(() => {
-                console.error(
+                log(
                     this.boot
                         ? "Fastboot registration failed; check Platform Tools. Use -s " +
                               this.target
@@ -232,7 +263,7 @@ class Endpoint {
                     if (this.boot) await fastboot("disconnect", this.target);
                     else await local("disconnect", this.target);
                 })
-                .catch(() => console.error("Could not remove local registration:", this.target));
+                .catch(() => log(`Could not remove local registration: ${this.target}`));
         }
     }
     close() {
@@ -361,17 +392,15 @@ const lock = createServer(socket => {
 });
 lock.listen(lockPath(adbPort));
 await once(lock, "listening").catch(() => {
-    console.error("Another client is using this ADB server");
-    process.exit(1);
+    failStartup("Another client is using this ADB server");
 });
 let identity;
 try {
     identity = clientIdentity(address, adbPort, group);
 } catch {
-    console.error(
+    failStartup(
         "Cannot load or save client identity. Check STAFF_DEVICE_HOME/client, key integrity and owner-only permissions.",
     );
-    process.exit(1);
 }
 const { privateKey, publicKey } = identity;
 const encoded = publicKey.export({ format: "der", type: "spki" });
@@ -379,6 +408,8 @@ const key = encoded.toString("base64");
 process.on("SIGTERM", () => void stop(0));
 process.on("SIGINT", () => void stop(0));
 await enableStop(adbPort, reply => void stop(0, reply)).catch(() => {
+    if (daemon)
+        failStartup("Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions.");
     console.error(
         "Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions or use SIGTERM.",
     );
@@ -391,16 +422,22 @@ try {
             .slice(1)
             .some(line => line.trim())
     ) {
-        console.error(
+        failStartup(
             "Local ADB already has devices. Use a dedicated execution environment or an empty ADB server via --adb-port.",
         );
-        process.exit(1);
     }
 } catch {
-    console.error("Cannot start local adb. Check Platform Tools, ADB_PATH and --adb-port.");
-    process.exit(1);
+    failStartup("Cannot start local adb. Check Platform Tools, ADB_PATH and --adb-port.");
 }
-console.error(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);
-console.error(`Client ${name} SHA256 ${fingerprint(encoded)}`);
-if (group !== undefined) console.error(`Requested permission group: ${group}`);
+const clientFingerprint = `Client ${name} SHA256 ${fingerprint(encoded)}`;
+log(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);
+log(clientFingerprint);
+if (group !== undefined) log(`Requested permission group: ${group}`);
 dial();
+if (daemon) {
+    if (!process.connected) await stop(1);
+    process.send!({ fingerprint: clientFingerprint }, (error: Error | null) => {
+        if (error) void stop(1);
+        else if (process.connected) process.disconnect();
+    });
+}

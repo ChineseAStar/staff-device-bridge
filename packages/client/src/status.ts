@@ -4,11 +4,13 @@ import { parseArgs } from "node:util";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client --server HOST[:PORT] [--name NAME] [--group GROUP] [--adb-port PORT]
+export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP] [--adb-port PORT]
+       staff-device-client logs [--adb-port PORT]
        staff-device-client stop [--adb-port PORT]
        staff-device-client status [--device ID|ADB_ADDRESS] [--json] [--adb-port PORT]
        staff-device-client wait-ready [--timeout 180] [--device ID|ADB_ADDRESS] [--after-boot OLD_BOOT_ID] [--json] [--adb-port PORT]
 
+  -d, --daemon          Start in background; logs shows the last 50 background log lines
   --server HOST[:PORT]  Device service, default port 9528. Use a reachable address, not 0.0.0.0.
   --name NAME           Display label only (default: hostname). Never selects a group.
   --group GROUP         Request a permission group. Omit for an independent client.
@@ -24,7 +26,7 @@ export const usage = `Usage: staff-device-client --server HOST[:PORT] [--name NA
 
 Examples (Windows or Linux):
   staff-device-client --server 192.168.1.100 --name test-1
-  staff-device-client --server 192.168.1.100 --name test-1 --group mobile-qa
+  staff-device-client -d --server 192.168.1.100 --name test-1 --group mobile-qa
 
 Requires Server protocol v2 (0.2.3+). TCP is unencrypted; use a trusted isolated network.
 Keep STAFF_DEVICE_HOME/client private and writable across restarts. Never bake keys into images.
