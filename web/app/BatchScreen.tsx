@@ -23,16 +23,12 @@ export function BatchScreen({
             return true;
         });
         if (!changes.length) return status("没有可恢复的设备");
-        if (
-            !confirm(
-                `${describe(change)} · ${changes.length} 台。会修改手机系统设置，并断开相应的远程通道。是否继续？`,
-            )
-        )
+        if (!confirm(`${describe(change)} · ${changes.length} 台。将修改手机系统设置，是否继续？`))
             return;
         run(true);
         const failed: string[] = [];
         for (const d of changes) {
-            if (!(await submit({ op: "screen", device: d.id, owner: d.occupant, ...change })))
+            if (!(await submit({ op: "screen", device: d.id, ...change })))
                 failed.push(d.alias || d.model || d.id.slice(0, 8));
         }
         status(

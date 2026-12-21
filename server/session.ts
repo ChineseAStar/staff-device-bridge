@@ -56,7 +56,6 @@ function authenticate(challenge: string, input: unknown) {
 }
 export class Sessions {
     // Record IDs identify individual connections; a physical phone can have both USB and TCP.
-    private readonly controlling = new Set<string>();
     private readonly paused = new Set<string>();
     private leases = new Map<string, Lease>();
     private readonly access: Access;
@@ -125,24 +124,21 @@ export class Sessions {
     }
     // Index by physical identity, including grants for disconnected clients and empty groups.
     allocations() {
-        const result = new Map<
-            string,
-            { occupants: string[]; groups: string[]; exclusive?: string }
-        >();
-        const add = (grant: Grant, field: "occupants" | "groups", value: string) => {
+        const result = new Map<string, { occupants: string[]; exclusive?: string }>();
+        const add = (grant: Grant, client?: string) => {
             for (const id of grant.devices) {
                 const serial = this.devices.entries.get(id)?.hardware;
                 if (!serial) continue;
                 let row = result.get(serial);
                 if (!row) {
-                    row = { occupants: [], groups: [], exclusive: this.exclusive.get(serial) };
+                    row = { occupants: [], exclusive: this.exclusive.get(serial) };
                     result.set(serial, row);
                 }
-                row[field].push(value);
+                if (client) row.occupants.push(client);
             }
         };
-        for (const c of this.list()) add(c, "occupants", c.id);
-        for (const g of this.groups()) add(g, "groups", g.name);
+        for (const c of this.list()) add(c, c.id);
+        for (const g of this.groups()) add(g);
         return result;
     }
     private hasPhone(lease: Lease, serial: string) {
@@ -163,21 +159,7 @@ export class Sessions {
     private blocked(lease: Lease, id: string) {
         const entry = this.devices.entries.get(id);
         const owner = entry?.hardware && this.exclusive.get(entry.hardware);
-        return entry?.paused || this.controlled(id) || (owner && owner !== lease.id);
-    }
-    controlled(id: string) {
-        const serial = this.devices.entries.get(id)?.hardware;
-        return !!serial && this.controlling.has(serial);
-    }
-    startControl(id: string) {
-        const serial = this.devices.entries.get(id)?.hardware;
-        if (!serial || this.controlling.has(serial)) throw Error("设备已有控制会话或身份未确认");
-        this.controlling.add(serial);
-        this.sync();
-        return () => {
-            this.controlling.delete(serial);
-            this.sync();
-        };
+        return entry?.paused || (owner && owner !== lease.id);
     }
     pause(id: string, paused: boolean) {
         const serial = this.devices.entries.get(id)?.hardware;

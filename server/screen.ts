@@ -1,13 +1,11 @@
-import { setTimeout as delay } from "node:timers/promises";
 import type { DeviceView, ScreenState } from "../shared/admin.js";
 import type { Devices } from "./devices.js";
 import { runShell } from "./shell.js";
 
 // Read only screen-related fields. Never send a window dump to the browser.
-const statusCommand = `dumpsys power | grep -E 'mWakefulness=|mStayOn=|mIsPowered=' | head -6
- dumpsys window policy | grep -E '(^|[[:space:]])(showing|secure)=' | head -6`;
 const timeoutKey = "system screen_off_timeout";
-const sampleCommand = `${statusCommand}
+const sampleCommand = `dumpsys power | grep -E 'mWakefulness=|mStayOn=|mIsPowered=' | head -6
+ dumpsys window policy | grep -E '(^|[[:space:]])showing=' | head -6
  printf '\\ntimeout='; settings --user current get ${timeoutKey} 2>/dev/null || :`;
 function parseTimeout(text: string) {
     if (text === "null") return null;
@@ -43,8 +41,8 @@ export class Screens {
         if (result.exit !== 0) throw Error("手机未接受操作，请检查 USB 调试及输入控制权限");
         return result.output.trim();
     }
-    private async read(t: Target, signal: AbortSignal, command = statusCommand) {
-        const text = await this.exec(t, command, signal);
+    private async read(t: Target, signal: AbortSignal) {
+        const text = await this.exec(t, sampleCommand, signal);
         const flag = (name: string) => {
             const value = text.match(new RegExp(`(?:^|\\s)${name}=(true|false)\\b`))?.[1];
             return value === undefined ? undefined : value === "true";
@@ -53,7 +51,6 @@ export class Screens {
         return {
             awake: wake ? wake === "Awake" : undefined,
             locked: flag("showing"),
-            secure: flag("secure"),
             powered: flag("mIsPowered"),
             timeoutMs: parseTimeout(text.match(/^timeout=(\S+)$/m)?.[1] ?? ""),
             staying: flag("mStayOn"),
@@ -69,7 +66,7 @@ export class Screens {
             const next: Sample = { signal: t.signal, time: Date.now(), state: sample?.state };
             this.samples.set(t.hardware, next);
             this.sampling++;
-            void this.read(t, AbortSignal.any([t.signal, AbortSignal.timeout(4000)]), sampleCommand)
+            void this.read(t, AbortSignal.any([t.signal, AbortSignal.timeout(4000)]))
                 .then(
                     state => (next.state = state),
                     () => (next.state = undefined),
@@ -82,31 +79,6 @@ export class Screens {
             managed: profile?.stayOriginal !== undefined,
             timeoutManaged: !!profile?.timeout,
         };
-    }
-    async input(t: Target, action: "wake" | "swipe" | "control", signal: AbortSignal) {
-        this.samples.delete(t.hardware);
-        try {
-            await this.exec(t, "input keyevent KEYCODE_WAKEUP", signal);
-            if (action === "wake") return;
-            await delay(400, undefined, { signal });
-            const state = await this.read(t, signal);
-            // Automatic swiping is for a positively identified non-secure lock screen only.
-            if (action === "control" && !(state.locked && state.secure === false && state.awake))
-                return;
-            if (state.locked === false) return;
-            const size = await this.exec(t, "wm size", signal);
-            const match = [...size.matchAll(/(?:Physical|Override) size:\s*(\d+)x(\d+)/g)].at(-1);
-            if (!match) throw Error("无法获取屏幕尺寸");
-            const x = Math.floor(Number(match[1]) / 2),
-                h = Number(match[2]);
-            await this.exec(
-                t,
-                `input swipe ${x} ${Math.floor(h * 0.78)} ${x} ${Math.floor(h * 0.22)} 320`,
-                signal,
-            );
-        } finally {
-            this.samples.delete(t.hardware);
-        }
     }
     async timeout(t: Target, ms: number | null, signal: AbortSignal) {
         const profiles = this.devices.profiles;
@@ -188,6 +160,6 @@ export class Screens {
         }
         if (!enabled) profiles.stay(t.hardware, undefined);
         this.samples.delete(t.hardware);
-        if (enabled) await this.input(t, "wake", signal);
+        if (enabled) await this.exec(t, "input keyevent KEYCODE_WAKEUP", signal);
     }
 }

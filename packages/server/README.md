@@ -15,7 +15,7 @@ npx -y staff-device-server@latest --host 192.168.1.100 --port 9528 --web-port 95
 
 Replace the example with your local IPv4 address. The device and admin services listen on the same address (loopback by default). Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` exits without starting any services.
 
-Before public release, use `npx -y --package ./staff-device-server-0.2.5.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
+Before public release, use `npx -y --package ./staff-device-server-0.2.6.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
 
 1. Keep the server running. Use the `Admin:` or `Remote admin:` address and your existing password or the generated password in `~/.staff-device/admin-password.txt`. Never share credentials.
 2. Allow USB debugging on the test phones. Check the tools in Settings. Fastboot is optional. The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone. Local browsers prefer WebCodecs. Remote browsers without WebCodecs fall back to software decoding for H.264 Baseline.
@@ -42,10 +42,10 @@ Open 常用命令 in the admin console to copy Docker launch, status, logs, wait
 
 ## Phone controls
 
-- Wake and swipe are available before the first video frame. Starting control wakes the phone and attempts a swipe only on a confirmed non-secure lock screen. Read-only mirroring never wakes the device. PINs and passwords still require manual unlock.
+- Starting control wakes the phone automatically. Drag up on the screen with a mouse or finger to swipe. Read-only mirroring never wakes the device.
 - Enable charging stay-awake on a single phone or a selected batch. This changes the Android power setting, independently of network keep-alive. It survives disconnection and service restarts. Use Restore while online before removing the device or retiring the server; the original value is saved per physical phone in `profiles.json`.
 - Set a separate inactivity timeout (15–86400 seconds, including custom values) on one phone or a batch. The server writes and verifies `system screen_off_timeout` for the current Android user. This does not wake the phone or guarantee indefinite operation; device policies may shorten the interval. Restore the first saved timeout separately before switching Android users or retiring the server. Unexpected external changes block restoration.
-- The admin-only ADB terminal runs one non-interactive Android shell v2 command per request on the selected device, not on the host. Limits: 30 seconds and 256 KiB of output. Cancel closes the channel but may not stop a process on Android. Commands and screen actions temporarily interrupt remote clients on the phone.
+- The admin-only ADB terminal runs one non-interactive Android shell v2 command per request on the selected device, not on the host. Limits: 30 seconds and 256 KiB of output. Cancel closes the channel but may not stop a process on Android. As of Server 0.2.6, web commands, screen actions and interactive control (including mobile) leave client streams connected. Manual input may still affect automation.
 
 ## Approvals and sharing
 
@@ -59,7 +59,7 @@ npx -y staff-device-client@latest --server 192.168.1.100:9528 --group android-te
 - The Groups page can create groups before any client connects, generate launch commands and manage offline or online members. New identities still require approval.
 - For a new group, select devices and optional USB Fastboot permissions, then approve and create the group in one step. For an existing group, review its members and inherited permissions, then approve and join. Changes apply to all members. Clearing devices keeps membership. Revoke one member without affecting others, or delete the group to revoke everyone in it. Vendor extensions are per client and device, never inherited or persisted.
 - The server saves approved fingerprints, groups and independent grants in `access.json` under `--home` (default `~/.staff-device`). Protect and back up this directory together with device profiles and remote registrations. Retain a separate private writable `STAFF_DEVICE_HOME` volume for each client. Do not share keys or bake them into images. Without its original client key, a container needs fresh approval. `stop` ends the session without revoking persistent access. Revoke even offline clients in the console.
-- Access is shared by default. Confirm temporary exclusive access for an authorized online client to disconnect other clients' streams for that phone without revoking their grants. Release it in the console to resume sharing. Exclusivity also ends on graceful shutdown, loss of access, lease expiry (about two minutes after disconnection) or a server restart. Manual pauses and interactive control block **all** clients across USB and remote ADB connections to the same phone. Interrupted commands are not replayed.
+- Access is shared by default. Confirm temporary exclusive access for an authorized online client to disconnect other clients' streams for that phone without revoking their grants. Release it in the console to resume sharing. Exclusivity also ends on graceful shutdown, loss of access, lease expiry (about two minutes after disconnection) or a server restart. Manual pauses block **all** clients across USB and remote ADB connections to the same phone. Interrupted commands are not replayed.
 
 ## Devices and tools
 

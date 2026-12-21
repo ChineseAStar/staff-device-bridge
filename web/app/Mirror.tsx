@@ -135,16 +135,13 @@ export function BrowserCheck() {
 export default function Mirror({
     id,
     control,
-    owner,
     mobile = false,
 }: {
     id: string;
     control: boolean;
-    owner?: string;
     mobile?: boolean;
 }) {
     const channel = useRef<WebSocket | null>(null);
-    const [connected, setConnected] = useState(false);
     const [generation, retry] = useState(0);
     const ref = useRef<HTMLCanvasElement>(null);
     const [status, setStatus] = useState("正在连接预览…");
@@ -163,7 +160,6 @@ export default function Mirror({
             session.abort();
             window.clearTimeout(timeout);
             channel.current = null;
-            setConnected(false);
             ws?.close();
             decoder?.dispose();
             canvas.width = 0;
@@ -180,7 +176,6 @@ export default function Mirror({
             if (mode === "software") url.searchParams.set("decoder", mode);
             url.searchParams.set("id", id);
             url.searchParams.set("control", control ? "1" : "0");
-            if (control && owner) url.searchParams.set("owner", owner);
             function firstFrame() {
                 if (ready || signal.aborted) return;
                 ready = true;
@@ -225,12 +220,7 @@ export default function Mirror({
             const socket = new WebSocket(url, (mobile ? "mobile." : "admin.") + token);
             ws = socket;
             socket.binaryType = "arraybuffer";
-            if (control)
-                socket.onopen = () => {
-                    if (signal.aborted) return;
-                    channel.current = socket;
-                    setConnected(true);
-                };
+            if (control) channel.current = socket;
             socket.onclose = event => stop(event.reason || "预览已断开");
             socket.onerror = () => stop("预览连接失败，请检查管理会话和设备状态");
 
@@ -253,7 +243,7 @@ export default function Mirror({
         setStatus("正在连接预览…");
         void start().catch(() => stop("无法初始化预览"));
         return () => stop();
-    }, [id, control, owner, mobile, generation]);
+    }, [id, control, mobile, generation]);
     function navigation(key: string) {
         if (channel.current?.readyState === WebSocket.OPEN)
             channel.current.send(JSON.stringify({ type: "key", key }));
@@ -301,12 +291,6 @@ export default function Mirror({
             </div>
             {control && (
                 <div role="group" className="keyBar" aria-label="手机导航">
-                    <button disabled={!connected} onClick={() => channel.current?.send("wake")}>
-                        唤醒
-                    </button>
-                    <button disabled={!connected} onClick={() => channel.current?.send("swipe")}>
-                        上滑
-                    </button>
                     <button disabled={!!status} onClick={() => navigation("Escape")}>
                         返回
                     </button>

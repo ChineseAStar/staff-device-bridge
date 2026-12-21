@@ -146,7 +146,7 @@ export default function Network({
                                     checked={control}
                                     onChange={e => allow(e.target.checked)}
                                 />
-                                允许控制（接管会暂停自动化）
+                                允许控制
                             </label>
                             <button
                                 disabled={!device}

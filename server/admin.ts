@@ -1,9 +1,7 @@
 import { createServer, type Server, type IncomingMessage } from "node:http";
-import { randomBytes } from "node:crypto";
 import type { AdminAuth } from "./admin-auth.js";
 import { RemoteAdmin } from "./remote-admin.js";
 import { Mobile } from "./mobile.js";
-import { fingerprint } from "../shared/wire.js";
 import { extname, resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -58,7 +56,6 @@ export function admin(
         if (activity.length > 100) activity.pop();
     }
     const local = new URL(`http://127.0.0.1:${port}`).origin;
-    const secret = randomBytes(32).toString("hex");
     const remote = new RemoteAdmin(tools.network.host, port, (server, origin) =>
         attach(server, origin, "remote"),
     );
@@ -75,13 +72,11 @@ export function admin(
     const mobile = new Mobile(pair => {
         for (const [ws, viewer] of viewers) if (viewer.pair === pair) ws.terminate();
     });
-    // A mobile controller must also acknowledge the current assignment, without
-    // learning the client's identity, address, or any other devices.
-    function occupant(id: string, paired: boolean, grants = sessions.allocations()) {
-        const serial = devices.entries.get(id)?.hardware;
-        const owners = serial && grants.get(serial);
-        if (!owners) return;
-        return fingerprint(Buffer.from(`${paired ? secret : ""}:${JSON.stringify(owners)}`));
+    // One web controller per phone. This never changes client access.
+    const controlling = new Set<string>();
+    function controlled(id: string) {
+        const hardware = devices.entries.get(id)?.hardware;
+        return !!hardware && controlling.has(hardware);
     }
     function refresh() {
         const grants = sessions.allocations();
@@ -106,12 +101,6 @@ export function admin(
             if (d?.transport !== transport || d.state !== "device" || !tools.scrcpy) ws.terminate();
         }
     }
-    // Both short commands and long-running mirrors require an exclusive physical
-    // control lease. The acknowledgement must still match all active grants.
-    function takeControl(device: string, owner?: string) {
-        if (owner !== occupant(device, false)) throw Error("设备分配已变化，请刷新后再确认");
-        return sessions.startControl(device);
-    }
     async function act(data: Action) {
         switch (data.op) {
             case "createGroup":
@@ -129,14 +118,15 @@ export function admin(
                 )
                     throw Error("自动休眠时间应为 15 至 86400 的整数秒");
                 const target = screens.target(data.device);
-                const release = takeControl(target.id, data.owner);
+                if (controlling.has(target.hardware)) throw Error("设备已有控制会话");
+                controlling.add(target.hardware);
                 try {
                     const signal = AbortSignal.any([target.signal, AbortSignal.timeout(10000)]);
-                    if (data.action === "wake" || data.action === "swipe")
-                        await screens.input(target, data.action, signal);
-                    else if (data.action === "stay" || data.action === "restore")
-                        await screens.stay(target, data.action === "stay", signal);
-                    else if (data.action === "timeout") {
+                    if (data.action === "stay" || data.action === "restore") {
+                        const enabled = data.action === "stay";
+                        await screens.stay(target, enabled, signal);
+                        log(target.id, enabled ? "启用充电常亮" : "恢复原充电常亮设置");
+                    } else if (data.action === "timeout") {
                         await screens.timeout(target, data.timeoutMs, signal);
                         log(
                             target.id,
@@ -144,19 +134,9 @@ export function admin(
                                 ? "恢复原休眠设置"
                                 : `自动休眠：${data.timeoutMs / 1000} 秒`,
                         );
-                        return;
                     } else throw Error("无效屏幕操作");
-                    log(
-                        target.id,
-                        {
-                            wake: "唤醒屏幕",
-                            swipe: "唤醒并上滑",
-                            stay: "启用充电常亮",
-                            restore: "恢复原充电常亮设置",
-                        }[data.action],
-                    );
                 } finally {
-                    release();
+                    controlling.delete(target.hardware);
                 }
                 return;
             }
@@ -195,7 +175,7 @@ export function admin(
                     data.device,
                     data.serial,
                     data.modes,
-                    id => !!sessions.assigned(id) || sessions.controlled(id),
+                    id => !!sessions.assigned(id) || controlled(id),
                 );
                 log(data.device, data.modes ? "已确认多模式身份" : "已解除多模式关联");
                 return;
@@ -316,8 +296,7 @@ export function admin(
                         "Android",
                     online: d.state === "device" && !!tools.scrcpy,
                     control: pair.control,
-                    controlled: sessions.controlled(d.id),
-                    owner: pair.control ? occupant(d.id, true) : undefined,
+                    controlled: controlled(d.id),
                 };
                 return res
                     .writeHead(200, { "Content-Type": "application/json" })
@@ -354,7 +333,7 @@ export function admin(
                     const cancel = new AbortController();
                     res.once("close", () => cancel.abort());
                     try {
-                        const { device, owner, command } = await parseBody(req, 16384);
+                        const { device, command } = await parseBody(req, 16384);
                         if (!auth.valid(login, origin)) return fail(401);
                         if (res.destroyed) return;
                         const target = screens.target(device);
@@ -365,23 +344,18 @@ export function admin(
                             Buffer.byteLength(command) > 4096
                         )
                             return fail(400, "无效的 Shell 命令");
-                        const release = takeControl(device, owner);
-                        try {
-                            log(device, "执行设备 ADB Shell");
-                            const signal = AbortSignal.any([target.signal, cancel.signal]);
-                            const result = await runShell(
-                                devices.port,
-                                target.transport,
-                                command,
-                                signal,
-                            );
-                            if (!auth.valid(login, origin)) return fail(401);
-                            return res
-                                .writeHead(200, { "Content-Type": "application/json" })
-                                .end(JSON.stringify(result));
-                        } finally {
-                            release();
-                        }
+                        log(device, "执行设备 ADB Shell");
+                        const signal = AbortSignal.any([target.signal, cancel.signal]);
+                        const result = await runShell(
+                            devices.port,
+                            target.transport,
+                            command,
+                            signal,
+                        );
+                        if (!auth.valid(login, origin)) return fail(401);
+                        return res
+                            .writeHead(200, { "Content-Type": "application/json" })
+                            .end(JSON.stringify(result));
                     } catch (error) {
                         if (res.destroyed) return;
                         return fail(
@@ -449,8 +423,8 @@ export function admin(
                         return {
                             ...d,
                             screen: screens.view(d, req.headers["x-admin-active"] === "1"),
-                            controlled: sessions.controlled(d.id),
-                            occupant: occupant(d.id, false, grants),
+                            controlled: controlled(d.id),
+                            allocated: !!row,
                             occupants: row?.occupants ?? [],
                             exclusive: row?.exclusive,
                         };
@@ -508,17 +482,15 @@ export function admin(
                         (control && !pair.control) ||
                         [...viewers.values()].filter(v => v.pair === pair.id).length >= 2)) ||
                 device.state !== "device" ||
-                (control &&
-                    (sessions.controlled(id) ||
-                        (query.get("owner") || undefined) !== occupant(id, paired)))
+                (control && controlled(id))
             )
                 return socket.destroy();
-            const transport = device.transport;
+            const { transport, hardware } = device;
             wss.handleUpgrade(req, socket, head, ws => {
-                // A controller owns the pause for exactly its WebSocket lifetime. Manual
-                // pauses are independent and must survive the end of a control session.
-                const release = control ? sessions.startControl(id) : undefined;
-                if (control) log(id, pair ? "开始移动端控制" : "开始人工控制");
+                if (control) {
+                    controlling.add(hardware);
+                    log(id, pair ? "开始移动端控制" : "开始人工控制");
+                }
                 viewers.set(ws, { id, transport, pair: pair?.id, login, origin });
                 ws.on("error", () => ws.terminate());
                 let responsive = true;
@@ -534,51 +506,19 @@ export function admin(
                     clearInterval(timer);
                     viewers.delete(ws);
                     if (control) {
-                        release?.();
+                        controlling.delete(hardware);
                         log(id, "结束人工控制");
                     }
                 });
-                const start = () =>
-                    mirror(
-                        ws,
-                        devices.port,
-                        transport,
-                        control,
-                        scrcpy,
-                        query.get("decoder") === "software",
-                        devices.contact(id),
-                    );
-                if (!control) return start();
-                const target = screens.target(id);
-                const closed = new AbortController();
-                ws.once("close", () => closed.abort());
-                let sending = false;
-                async function screenInput(action: "wake" | "swipe" | "control") {
-                    if (sending) return;
-                    sending = true;
-                    try {
-                        const signal = AbortSignal.any([
-                            target.signal,
-                            closed.signal,
-                            AbortSignal.timeout(4000),
-                        ]);
-                        await screens.input(target, action, signal);
-                    } catch {
-                        if (!closed.signal.aborted)
-                            log(id, "屏幕操作未确认，请检查手机的输入控制权限");
-                    } finally {
-                        sending = false;
-                    }
-                }
-                // These inputs do not depend on scrcpy producing its first video frame.
-                ws.on("message", (raw, binary) => {
-                    if (binary || !Buffer.isBuffer(raw) || raw.length > 5) return;
-                    const action = raw.toString();
-                    if (action === "wake" || action === "swipe") void screenInput(action);
-                });
-                void screenInput("control").then(() => {
-                    if (!target.signal.aborted && !closed.signal.aborted) start();
-                });
+                mirror(
+                    ws,
+                    devices.port,
+                    transport,
+                    control,
+                    scrcpy,
+                    query.get("decoder") === "software",
+                    devices.contact(id),
+                );
             });
         });
     }

@@ -9,7 +9,6 @@ const shortcuts = [
     ["电池信息", "dumpsys battery"],
     ["运行时间", "uptime"],
 ];
-const warning = "此手机已分配给客户端。执行命令会中断该手机的远端通道，可能影响正在运行的测试。";
 type Result = { output: string; exit: number; elapsed: number };
 
 export default function Terminal({ d }: { d: DeviceView }) {
@@ -29,7 +28,6 @@ function ShellDialog({ d }: { d: DeviceView }) {
     const [error, fail] = useState("");
     const [copied, setCopied] = useState("");
     const command = draft.trimStart().replace(/^adb\s+shell(?:\s+|$)/, "");
-    const disabled = running || !!d.controlled;
 
     useEffect(() => () => active.current?.abort(), []);
 
@@ -58,12 +56,11 @@ function ShellDialog({ d }: { d: DeviceView }) {
         }
     }
     async function run() {
-        if (disabled || active.current || !command) return;
+        if (active.current || !command) return;
         if (command.includes("\0") || new TextEncoder().encode(command).length > 4096) {
             fail("请输入有效的 Shell 命令（最多 4096 字节）");
             return;
         }
-        if (d.occupant && !confirm(`${warning}\n确认在 ${d.serial} 上执行本次命令？`)) return;
 
         const controller = new AbortController();
         active.current = controller;
@@ -78,7 +75,7 @@ function ShellDialog({ d }: { d: DeviceView }) {
             const response = await fetch("/api/shell", {
                 method: "POST",
                 headers: { ...adminHeaders(), "Content-Type": "application/json" },
-                body: JSON.stringify({ device: d.id, owner: d.occupant, command }),
+                body: JSON.stringify({ device: d.id, command }),
                 redirect: "error",
                 signal,
             });
@@ -110,7 +107,7 @@ function ShellDialog({ d }: { d: DeviceView }) {
         <>
             <button
                 type="button"
-                disabled={disabled}
+                disabled={running}
                 aria-haspopup="dialog"
                 onClick={() => {
                     panel.current?.showModal();
@@ -140,15 +137,13 @@ function ShellDialog({ d }: { d: DeviceView }) {
                     {d.remote ? "远程 ADB" : "USB"} · {d.serial} · {d.id.slice(0, 8)}
                 </small>
                 <small>每次在手机上独立运行一条非交互命令，限 30 秒、256 KiB 输出。</small>
-                {d.occupant && <p role="alert">{warning}</p>}
-                {d.controlled && !running && <p role="alert">设备控制中，暂时无法执行命令。</p>}
                 <div className="filters">
                     {shortcuts.map(([label, value]) => (
                         <button
                             key={value}
                             type="button"
                             title={`填入 ${value}`}
-                            disabled={disabled}
+                            disabled={running}
                             onClick={() => fill(value)}
                         >
                             {label}
@@ -158,7 +153,7 @@ function ShellDialog({ d }: { d: DeviceView }) {
                 {!!history.length && (
                     <select
                         aria-label="命令历史"
-                        disabled={disabled}
+                        disabled={running}
                         value=""
                         onChange={e => fill(e.target.value)}
                     >
@@ -188,12 +183,12 @@ function ShellDialog({ d }: { d: DeviceView }) {
                             style={{ fontFamily: "monospace" }}
                             placeholder="如 getprop ro.product.model"
                             value={draft}
-                            disabled={disabled}
+                            disabled={running}
                             onChange={e => edit(e.target.value)}
                         />
                     </label>
                     <div className="actions">
-                        <button className="primary" disabled={disabled || !command}>
+                        <button className="primary" disabled={running || !command}>
                             {running ? "运行中…" : "运行"}
                         </button>
                         {running && (

@@ -16,7 +16,7 @@ const pages = ["设备管理", "客户端", "权限组", "常用命令", "活动
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
 type Filter = (typeof filters)[number];
 function matches(filter: Filter, d: DeviceView) {
-    const used = d.controlled || !!d.occupant;
+    const used = d.controlled || !!d.allocated;
     const online = d.state === "device" || d.state === "fastboot";
     switch (filter) {
         case "在线":

@@ -69,16 +69,7 @@ export default function Mobile() {
                                 <button onClick={() => show("view")}>只读投屏</button>
                             )}
                             {data.control && view !== "control" && (
-                                <button
-                                    disabled={data.controlled}
-                                    onClick={() => {
-                                        if (
-                                            !data.owner ||
-                                            confirm("接管会暂停该手机的自动化通道，是否继续？")
-                                        )
-                                            show("control");
-                                    }}
-                                >
+                                <button disabled={data.controlled} onClick={() => show("control")}>
                                     {data.controlled ? "其他页面控制中" : "控制设备"}
                                 </button>
                             )}
@@ -96,7 +87,6 @@ export default function Mobile() {
                                 mobile
                                 id={data.device}
                                 control={view === "control"}
-                                owner={view === "control" ? data.owner : undefined}
                             />
                         </div>
                     )}

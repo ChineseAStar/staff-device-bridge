@@ -233,53 +233,31 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
     const occupants = data.clients.filter(
         c => d.occupants?.includes(c.id) ?? c.devices.includes(d.id),
     );
-    const assigned = !!d.occupant || occupants.length > 0;
+    const assigned = !!d.allocated || occupants.length > 0;
     const exclusive = occupants.find(c => c.id === d.exclusive);
-    const [view, setView] = useState<{ mode: "view" | "control"; owner?: string }>();
+    const [view, setView] = useState<"view" | "control">();
     const [expanded, expand] = useState(false);
     const [editing, edit] = useState(false);
     const [changing, setChanging] = useState(false);
     const [sleep, toggleSleep] = useState(false);
-    async function screen(change: ScreenChange | { action: "wake" } | { action: "swipe" }) {
-        const message =
-            change.action === "wake" || change.action === "swipe"
-                ? ""
-                : `${describe(change)}。将修改手机系统设置。`;
-        if (
-            (message || assigned) &&
-            !confirm(
-                message +
-                    (assigned
-                        ? "操作期间会断开这台手机所有入口的远程通道，是否继续？"
-                        : "是否继续？"),
-            )
-        )
-            return;
+    async function screen(change: ScreenChange) {
+        if (!confirm(`${describe(change)}。将修改手机系统设置，是否继续？`)) return;
         setChanging(true);
         try {
-            await submit({ op: "screen", device: d.id, owner: d.occupant, ...change });
+            await submit({ op: "screen", device: d.id, ...change });
         } finally {
             setChanging(false);
         }
     }
     const active = d.state === "device";
     const canMirror = data.mirror && active;
-    const control = view?.mode === "control";
+    const control = view === "control";
     const busy = d.controlled && !control;
     let access = assigned ? "已分配" : "未分配";
     if (occupants.length === 1) access += ` · ${occupants[0].name}`;
     if (occupants.length > 1) access = `共享 · ${occupants.length} 个实例`;
     function open(mode?: "view" | "control") {
-        if (
-            mode === "control" &&
-            assigned &&
-            !confirm(
-                `控制时将暂停这台手机所有入口上已分配实例的远程访问${occupants.length ? `（${occupants.map(instance).join("、")}）` : ""}。不会停止手机内的测试。结束控制后恢复原访问策略，手动暂停仍然有效。`,
-            )
-        )
-            return;
-        // Polling must not acknowledge a changed assignment on the controller's behalf.
-        setView(mode && { mode, owner: mode === "control" ? d.occupant : undefined });
+        setView(mode);
         if (!mode) expand(false);
     }
     // Losing the transport must still close the mirror without discarding remote edits.
@@ -344,7 +322,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
             )}
             {!expanded && d.note && <p>{d.note}</p>}
             <div className="actions">
-                {canMirror && view?.mode !== "view" && (
+                {canMirror && view !== "view" && (
                     <button onClick={() => open("view")}>
                         {control ? "切回只读" : "只读投屏"}
                     </button>
@@ -368,23 +346,23 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                     </button>
                 )}
             </div>
-            {active && !expanded && !control && !data.limited && (
+            {active && !expanded && !data.limited && (
                 <div className="actions">
-                    <button disabled={busy || changing} onClick={() => screen({ action: "wake" })}>
-                        唤醒
-                    </button>
-                    <button disabled={busy || changing} onClick={() => screen({ action: "swipe" })}>
-                        上滑
-                    </button>
-                    <button
-                        disabled={busy || changing}
-                        onClick={() => screen({ action: d.screen?.managed ? "restore" : "stay" })}
-                    >
-                        {d.screen?.managed ? "恢复原常亮设置" : "充电常亮"}
-                    </button>
-                    <button aria-expanded={sleep} onClick={() => toggleSleep(!sleep)}>
-                        自动休眠
-                    </button>
+                    {!control && (
+                        <>
+                            <button
+                                disabled={busy || changing}
+                                onClick={() =>
+                                    screen({ action: d.screen?.managed ? "restore" : "stay" })
+                                }
+                            >
+                                {d.screen?.managed ? "恢复原常亮设置" : "充电常亮"}
+                            </button>
+                            <button aria-expanded={sleep} onClick={() => toggleSleep(!sleep)}>
+                                自动休眠
+                            </button>
+                        </>
+                    )}
                     <Terminal d={d} />
                 </div>
             )}
@@ -402,7 +380,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                             ? "控制模式 · 点击、滑动或长按画面"
                             : "只读模式 · 不会发送触摸操作"}
                     </div>
-                    <Mirror key={view.mode} id={d.id} control={control} owner={view.owner} />
+                    <Mirror key={view} id={d.id} control={control} />
                 </div>
             )}
             {editing && !expanded && (

@@ -21,7 +21,6 @@ export type ConnectionInfo = ConnectionPolicy & {
 export type ScreenState = {
     awake?: boolean;
     locked?: boolean;
-    secure?: boolean;
     powered?: boolean;
     staying?: boolean;
     managed?: boolean;
@@ -44,7 +43,7 @@ export interface DeviceView {
     android?: string;
     battery?: number;
     controlled?: boolean;
-    occupant?: string;
+    allocated?: boolean;
     occupants: string[];
     exclusive?: string;
     alias?: string;
@@ -98,7 +97,6 @@ export type MobileView = {
     online: boolean;
     control: boolean;
     controlled: boolean;
-    owner?: string;
 };
 export const rememberDays = 90;
 export type WebEntry = "local" | "remote" | "mobile";
@@ -128,9 +126,7 @@ export type ScreenChange =
     { action: "stay" | "restore" } | { action: "timeout"; timeoutMs: number | null };
 export type Action =
     | { op: "createGroup"; group: string; devices: string[]; fastboot: string[] }
-    | ({ op: "screen"; device: string; owner?: string } & (
-          ScreenChange | { action: "wake" | "swipe" }
-      ))
+    | ({ op: "screen"; device: string } & ScreenChange)
     | { op: "management"; password: string; currentPassword: string }
     | { op: "connection"; devices: string[]; policy: Partial<ConnectionPolicy> }
     | { op: "ping"; device: string }
