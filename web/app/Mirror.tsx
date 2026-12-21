@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { adminToken } from "./adminSession";
 import { ScrcpyVideoCodecId, type ScrcpyMediaStreamPacket } from "@yume-chan/scrcpy";
 import type { WebCodecsVideoDecoder } from "@yume-chan/scrcpy-decoder-webcodecs";
 
@@ -162,8 +163,8 @@ export default function Mirror({
         }
 
         async function start() {
-            const token = sessionStorage.getItem(mobile ? "staff.mobile" : "staff.admin");
-            if (!token) return stop("请通过本机管理链接登录");
+            const token = mobile ? sessionStorage.getItem("staff.mobile") : adminToken();
+            if (!token) return stop("请重新登录");
             const reason = await unsupported();
             if (reason) return stop(reason);
             const { WebCodecsVideoDecoder } = await import("@yume-chan/scrcpy-decoder-webcodecs");

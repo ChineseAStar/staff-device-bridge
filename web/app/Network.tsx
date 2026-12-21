@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { Action, Dashboard, Listener } from "../../shared/admin";
+import Management from "./Management";
 import { BrowserCheck } from "./Mirror";
 
 export default function Network({
@@ -57,7 +58,7 @@ export default function Network({
                             </select>
                         </label>
                         <small>
-                            所有网卡包括公网和虚拟网卡。请用防火墙限制来源。管理页始终仅本机可用。
+                            所有网卡包括公网和虚拟网卡。请用防火墙限制来源。远程管理默认关闭，开启后使用相同地址。
                         </small>
                         <label>
                             设备通道端口
@@ -82,6 +83,7 @@ export default function Network({
                     )}
                     <BrowserCheck />
                 </article>
+                <Management data={data} submit={submit} />
                 <article>
                     <strong>手机与平板 · HTTPS</strong>
                     {!mobile ? (

@@ -92,7 +92,16 @@ export type MobileView = {
     controlled: boolean;
     owner?: string;
 };
+export type WebEntry = "local" | "remote" | "mobile";
+export type Management = {
+    local: boolean;
+    configured: boolean;
+    enabled: boolean;
+    sites: { origin: string; fingerprint: string; publicCert?: string }[];
+    error?: string;
+};
 export interface Dashboard {
+    management: Management;
     network: NetworkSettings;
     mobile?: MobileAccess;
     pin: string;
@@ -109,6 +118,7 @@ export interface Dashboard {
     limited?: boolean;
 }
 export type Action =
+    | { op: "management"; enabled: boolean; password?: string; currentPassword?: string }
     | { op: "connection"; devices: string[]; policy: Partial<ConnectionPolicy> }
     | { op: "ping"; device: string }
     | { op: "network"; listener: Listener }

@@ -82,4 +82,8 @@ tls.listen(port, host, () => {
         console.log(`Client: ${clientCommand(`${address.host}:${port}`)}`);
     }
 });
-webUI.http.listen(web, "127.0.0.1", () => console.log(`Admin: http://127.0.0.1:${web}/#${secret}`));
+await webUI.remote.start();
+webUI.http.listen(web, "127.0.0.1", () => {
+    console.log(`Admin: ${webUI.url}`);
+    for (const site of webUI.remote.view(true).sites) console.log(`Remote admin: ${site.origin}/`);
+});

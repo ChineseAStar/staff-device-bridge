@@ -11,10 +11,10 @@ import { ipv4Interfaces } from "./settings.js";
 
 const usage = `Usage: staff-device-server [options]
 
-  --host IPv4          Client listener (DEVICE_HOST, default 127.0.0.1).
-                       0.0.0.0 binds ALL IPv4 interfaces, not the admin page.
+  --host IPv4          Device and optional remote admin IP (DEVICE_HOST, default 127.0.0.1).
+                       0.0.0.0 selects ALL IPv4 interfaces. Remote admin is off by default.
   --port PORT          Client TLS port (DEVICE_PORT, default 9528)
-  --web-port PORT      Local admin port (WEB_PORT, default 9527, loopback only)
+  --web-port PORT      Admin port (WEB_PORT, default 9527; remote HTTPS opt-in)
   --adb-port PORT      Host ADB server (ANDROID_ADB_SERVER_PORT, default 5037)
   --home DIR           Config and identity (STAFF_DEVICE_HOME, ~/.staff-device)
   --adb-path FILE      Host adb executable (ADB_PATH)

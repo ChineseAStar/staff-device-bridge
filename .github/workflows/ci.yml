@@ -99,6 +99,8 @@ jobs:
                   node --input-type=module <<'JS'
                   import assert from 'node:assert/strict';
                   import { spawn } from 'node:child_process';
+                  import { randomBytes } from 'node:crypto';
+                  import { request as httpsRequest } from 'node:https';
                   import { once } from 'node:events';
                   import { existsSync, readFileSync } from 'node:fs';
                   import { connect, createServer } from 'node:net';
@@ -222,6 +224,42 @@ jobs:
                       const cleared = await api({ op: 'revoke', client: member.id });
                       assert(!cleared.clients.length && cleared.groups.length === 1);
                       assert.equal((await finished)[0], 0);
+
+                      // A second loopback IP exercises remote HTTPS without exposing a runner to the LAN.
+                      const ip = '127.0.0.2', local = `http://${host}:19557`, remote = `https://${ip}:19557`;
+                      const consoleServer = start('server', adb, '--home', resolve('admin-home'), '--host', ip,
+                          '--web-port', '19557', '--port', '19558');
+                      const [, bootstrap] = await wait('local bootstrap', () => consoleServer.output.match(/Admin: \S+\/#([a-f0-9]{64})/));
+                      const admin = (token, action) => fetch(local + (action ? '/api/action' : '/api/state'), {
+                          method: action ? 'POST' : 'GET', body: JSON.stringify(action),
+                          headers: { origin: local, authorization: `Bearer ${token}` },
+                      });
+                      assert.equal((await (await admin(bootstrap)).json()).management.enabled, false);
+                      const password = randomBytes(24).toString('hex');
+                      const enabled = await admin(bootstrap, { op: 'management', enabled: true, password });
+                      assert.equal(enabled.status, 200);
+                      const localToken = enabled.headers.get('x-admin-session');
+                      const [site] = (await enabled.json()).management.sites;
+                      assert.equal(site.origin, remote);
+                      assert.equal((await admin(bootstrap)).status, 401);
+                      const https = (token, body) => new Promise((resolve, reject) => {
+                          const req = httpsRequest(remote + (body ? '/api/login' : '/api/state'), {
+                              ca: site.publicCert, method: body ? 'POST' : 'GET', agent: false,
+                              headers: { origin: remote, authorization: `Bearer ${token}` },
+                          }, res => {
+                              let text = '';
+                              res.on('data', chunk => text += chunk);
+                              res.on('end', () => resolve({ status: res.statusCode, text }));
+                          });
+                          req.on('error', reject).end(body && JSON.stringify(body));
+                      });
+                      assert.equal((await https(localToken)).status, 401);
+                      const login = await https('', { password, remember: true });
+                      assert.equal(login.status, 200);
+                      assert.equal((await https(login.text)).status, 200);
+                      assert.equal((await admin(login.text)).status, 401);
+                      assert.equal((await admin(localToken, { op: 'management', enabled: false })).status, 200);
+                      await assert.rejects(https(login.text), { code: 'ECONNREFUSED' });
                   });
                   JS
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

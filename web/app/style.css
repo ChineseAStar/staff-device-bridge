@@ -14,6 +14,18 @@ main {
     padding: 24px;
     margin: auto;
 }
+.login {
+    max-width: 432px;
+    padding-top: 12vh;
+}
+.login article {
+    margin-top: 20px;
+}
+input[type="password"] {
+    display: block;
+    width: 100%;
+    margin-top: 6px;
+}
 header {
     border-bottom: 1px solid #dce1e8;
     padding-bottom: 16px;

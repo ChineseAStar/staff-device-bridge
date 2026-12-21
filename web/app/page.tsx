@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { Action, Dashboard, DeviceView } from "../../shared/admin";
+import type { Action, Dashboard, DeviceView, WebEntry } from "../../shared/admin";
 import { clientCommand } from "../../shared/client";
 import Clients from "./Clients";
 import Device from "./Device";
@@ -8,6 +8,8 @@ import { BatchKeepAlive } from "./KeepAlive";
 import Tools from "./Tools";
 import Network from "./Network";
 import Mobile from "./Mobile";
+import Login from "./Login";
+import { adminToken, adminHeaders, saveLogin, clearLogin } from "./adminSession";
 
 const pages = ["设备管理", "客户端", "活动记录", "设置"] as const;
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
@@ -33,12 +35,54 @@ function matches(filter: Filter, d: DeviceView) {
     }
 }
 export default function Home() {
-    const [mobile, set] = useState<boolean>();
-    useEffect(() => set(location.protocol === "https:"), []);
-    if (mobile === undefined) return null;
-    return mobile ? <Mobile /> : <Admin />;
+    const [entry, setEntry] = useState<{ mode: WebEntry; password: boolean }>();
+    const [loggedIn, setLogin] = useState(false);
+    const [error, fail] = useState(false);
+    useEffect(() => {
+        if (entry) return;
+        const controller = new AbortController();
+        async function start() {
+            try {
+                const response = await fetch("/api/entry", { signal: controller.signal });
+                if (!response.ok) throw Error();
+                const info = await response.json();
+                if (controller.signal.aborted) return;
+                if (info.mode !== "mobile") {
+                    const key = location.hash.slice(1);
+                    if (/^[a-f0-9]{64}$/.test(key)) {
+                        if (info.mode === "local" && !info.password) saveLogin(key);
+                        history.replaceState(null, "", "/");
+                    }
+                    setLogin(!!adminToken());
+                }
+                setEntry(info);
+            } catch {
+                if (!controller.signal.aborted) fail(true);
+            }
+        }
+        void start();
+        return () => controller.abort();
+    }, [entry]);
+    if (error)
+        return (
+            <main>
+                <p role="alert">无法连接管理服务，请刷新页面重试。</p>
+            </main>
+        );
+    if (!entry) return null;
+    if (entry.mode === "mobile") return <Mobile />;
+    if (!loggedIn) return <Login password={entry.password} ready={() => setLogin(true)} />;
+    return (
+        <Admin
+            expired={() => {
+                clearLogin();
+                setLogin(false);
+                setEntry(undefined);
+            }}
+        />
+    );
 }
-function Admin() {
+function Admin({ expired }: { expired: () => void }) {
     const [page, show] = useState<(typeof pages)[number]>("设备管理");
     const [filter, setFilter] = useState<Filter>("全部");
     const [query, search] = useState("");
@@ -61,13 +105,21 @@ function Admin() {
         try {
             const response = await fetch(action ? "/api/action" : "/api/state", {
                 method: action ? "POST" : "GET",
-                headers: { Authorization: `Bearer ${sessionStorage.getItem("staff.admin")}` },
+                headers: adminHeaders(),
                 body: action && JSON.stringify(action),
                 signal: AbortSignal.timeout(
-                    action?.op === "check" ? 40000 : action?.op === "configure" ? 30000 : 5000,
+                    action?.op === "check"
+                        ? 40000
+                        : action?.op === "configure" || action?.op === "management"
+                          ? 30000
+                          : 5000,
                 ),
             });
             if (current !== rev.current) return false;
+            if (response.status === 401) {
+                expired();
+                return false;
+            }
             if (!response.ok) {
                 const message = await response.text();
                 if (action && (response.status === 400 || response.status === 403)) {
@@ -76,24 +128,24 @@ function Admin() {
                 }
                 throw Error(message || "管理服务不可用");
             }
+            const session = response.headers.get("X-Admin-Session");
+            if (session) saveLogin(session);
             const state = await response.json();
             if (current !== rev.current) return false;
             set(state);
             error("");
             return true;
         } catch (e) {
-            if (current === rev.current) error(e instanceof Error ? e.message : "请求失败");
+            if (current === rev.current) {
+                if (location.protocol === "https:") set(undefined);
+                error(e instanceof Error ? e.message : "请求失败");
+            }
             return false;
         } finally {
             if (current === rev.current) busy.current = false;
         }
     };
     useEffect(() => {
-        const key = location.hash.slice(1);
-        if (/^[a-f0-9]{64}$/.test(key)) {
-            sessionStorage.setItem("staff.admin", key);
-            history.replaceState(null, "", "/");
-        }
         let stop = false;
         let timer: number;
         async function poll() {
@@ -146,15 +198,36 @@ function Admin() {
         <main>
             <header className="row">
                 <h1>Staff Device Bridge</h1>
-                <span className={data?.adbOnline && !fault ? "tag ok" : "tag"}>
-                    {fault
-                        ? "管理连接异常"
-                        : !data
-                          ? "连接中"
-                          : data.adbOnline
-                            ? "ADB 已连接"
-                            : "等待本机 ADB"}
-                </span>
+                <div className="actions">
+                    <span className={data?.adbOnline && !fault ? "tag ok" : "tag"}>
+                        {fault
+                            ? "管理连接异常"
+                            : !data
+                              ? "连接中"
+                              : data.adbOnline
+                                ? "ADB 已连接"
+                                : "等待本机 ADB"}
+                    </span>
+                    {data?.management.configured && (
+                        <button
+                            onClick={async () => {
+                                try {
+                                    const response = await fetch("/api/logout", {
+                                        method: "POST",
+                                        headers: adminHeaders(),
+                                        signal: AbortSignal.timeout(5000),
+                                    });
+                                    if (!response.ok && response.status !== 401) throw Error();
+                                    expired();
+                                } catch {
+                                    alert("退出失败，请检查管理连接后重试");
+                                }
+                            }}
+                        >
+                            退出登录
+                        </button>
+                    )}
+                </div>
             </header>
             {fault && <p role="alert">{fault}</p>}
             {data && (

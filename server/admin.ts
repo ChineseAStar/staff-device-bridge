@@ -1,4 +1,6 @@
 import { createServer, type Server, type IncomingMessage } from "node:http";
+import { AdminAuth } from "./admin-auth.js";
+import { RemoteAdmin } from "./remote-admin.js";
 import { Mobile } from "./mobile.js";
 import { fingerprint } from "../shared/wire.js";
 import { extname, resolve } from "node:path";
@@ -10,6 +12,7 @@ import {
     type Dashboard,
     type Activity,
     type MobileView,
+    type WebEntry,
 } from "../shared/admin.js";
 import type { Devices } from "./devices.js";
 import type { Sessions } from "./session.js";
@@ -25,14 +28,14 @@ const types: Record<string, string> = {
     ".svg": "image/svg+xml",
     ".png": "image/png",
 };
-async function parseAction(req: IncomingMessage) {
+async function parseBody(req: IncomingMessage, limit = 96 * 1024) {
     let body = "";
     req.setEncoding("utf8");
     for await (const chunk of req) {
         body += chunk;
-        if (body.length > 96 * 1024) throw Error("请求过长");
+        if (body.length > limit) throw Error("请求过长");
     }
-    return JSON.parse(body) as Action;
+    return JSON.parse(body);
 }
 export function admin(
     devices: Devices,
@@ -52,7 +55,21 @@ export function admin(
         activity.unshift({ time: Date.now(), device, message });
         if (activity.length > 100) activity.pop();
     }
-    const viewers = new Map<WebSocket, { id: string; transport: number; pair?: string }>();
+    const local = new URL(`http://127.0.0.1:${port}`).origin;
+    const auth = new AdminAuth(home, local, secret);
+    const remote = new RemoteAdmin(home, tools.network.host, port, auth, (server, origin) =>
+        attach(server, origin, "remote"),
+    );
+    const viewers = new Map<
+        WebSocket,
+        { id: string; transport: number; pair?: string; login?: string; origin: string }
+    >();
+    function expireViewers() {
+        for (const [ws, viewer] of viewers) {
+            if (viewer.login && !auth.valid(viewer.login, viewer.origin)) ws.terminate();
+        }
+    }
+    setInterval(expireViewers, 1000).unref();
     const mobile = new Mobile(home, pair => {
         for (const [ws, viewer] of viewers) if (viewer.pair === pair) ws.terminate();
     });
@@ -102,7 +119,7 @@ export function admin(
                 return tools.saveNetwork(data.listener);
             case "mobile":
                 return mobile.listen(data.listener, (server, address) =>
-                    attach(server, address, true),
+                    attach(server, `https://${address}`, "mobile"),
                 );
             case "invite":
                 if (!tools.scrcpy || devices.entries.get(data.device)?.state !== "device")
@@ -198,8 +215,10 @@ export function admin(
         throw Error("无效操作");
     }
     const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
-    function attach(http: Server, host: string, paired: boolean) {
-        const origin = `${paired ? "https" : "http"}://${host}`;
+    function attach(http: Server, origin: string, mode: WebEntry) {
+        const host = new URL(origin).host;
+        const paired = mode === "mobile";
+        const secure = mode !== "local";
         http.on("request", async (req, res) => {
             res.setHeader("Cache-Control", "no-store");
             res.setHeader("X-Frame-Options", "DENY");
@@ -207,13 +226,18 @@ export function admin(
             res.setHeader("Referrer-Policy", "no-referrer");
             res.setHeader(
                 "Content-Security-Policy",
-                `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${paired ? "wss" : "ws"}://${host}; img-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'`,
+                `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${secure ? "wss" : "ws"}://${host}; img-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'`,
             );
             const fail = (status: number, message = "") =>
                 res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" }).end(message);
             if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== origin))
                 return fail(403);
             const path = req.url?.split("?")[0] || "/";
+            if (mode === "remote" && !auth.enabled) return fail(403);
+            if (path === "/api/entry" && req.method === "GET")
+                return res
+                    .writeHead(200, { "Content-Type": "application/json" })
+                    .end(JSON.stringify({ mode, password: !paired && auth.configured }));
             if (path.startsWith("/api/") && paired) {
                 const auth = req.headers.authorization;
                 if (!auth?.startsWith("Bearer ")) return fail(401);
@@ -248,24 +272,54 @@ export function admin(
                     .end(JSON.stringify(view));
             }
             if (path.startsWith("/api/")) {
-                if (req.headers.authorization !== `Bearer ${secret}`)
-                    return fail(401, "请通过服务端终端输出的本机链接登录");
-                if (
-                    path === "/api/action" &&
-                    req.method === "POST" &&
-                    req.headers.origin === origin
-                ) {
+                const post = req.method === "POST" && req.headers.origin === origin;
+                if (post && path === "/api/login") {
                     try {
-                        await act(await parseAction(req));
+                        const { password, remember } = await parseBody(req, 2048);
+                        const session = await auth.login(
+                            origin,
+                            req.socket.remoteAddress ?? "unknown",
+                            password,
+                            remember,
+                        );
+                        if (session === "busy") return fail(429, "登录过于频繁，请一分钟后重试");
+                        if (!session) return fail(401, "管理密码不正确");
+                        expireViewers();
+                        return res.writeHead(200, { "Content-Type": "text/plain" }).end(session);
+                    } catch {
+                        return fail(400, "无法登录，请检查请求和设置目录权限");
+                    }
+                }
+                const token = req.headers.authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+                const login = auth.authorize(origin, token);
+                if (!login) return fail(401, "请重新登录管理页面");
+                if (post && path === "/api/logout") {
+                    try {
+                        auth.logout(login);
+                        expireViewers();
+                        return res.writeHead(204).end();
+                    } catch {
+                        return fail(400, "退出失败，请检查设置目录权限");
+                    }
+                }
+                if (path === "/api/action" && post) {
+                    try {
+                        const action: Action = await parseBody(req);
+                        if (!auth.valid(login, origin)) return fail(401);
+                        if (action.op === "management") {
+                            if (mode !== "local") return fail(403, "请在本机设置远程管理");
+                            const session = await remote.configure(login, action);
+                            if (session) res.setHeader("X-Admin-Session", session);
+                            expireViewers();
+                            log("", action.enabled ? "已更新远程管理设置" : "远程管理已关闭");
+                        } else {
+                            await act(action);
+                        }
                         refresh();
                     } catch (e) {
                         return fail(400, e instanceof Error ? e.message : "请求失败");
                     }
-                } else if (
-                    path === "/api/detect" &&
-                    req.method === "POST" &&
-                    req.headers.origin === origin
-                ) {
+                } else if (path === "/api/detect" && post) {
                     try {
                         const detected = await tools.detect();
                         return res
@@ -279,6 +333,7 @@ export function admin(
                 const state: Dashboard = {
                     pin,
                     endpoint,
+                    management: remote.view(mode === "local"),
                     network: tools.network,
                     mobile: mobile.view,
                     adbOnline: devices.online,
@@ -327,11 +382,15 @@ export function admin(
                 paired && protocol?.startsWith("mobile.")
                     ? mobile.authorize(protocol.slice(7))
                     : undefined;
+            const login =
+                !paired && protocol?.startsWith("admin.")
+                    ? auth.authorize(origin, protocol.slice(6))
+                    : undefined;
             if (
                 !scrcpy ||
                 req.headers.host !== host ||
                 req.headers.origin !== origin ||
-                (paired ? !pair : protocol !== `admin.${secret}`) ||
+                (paired ? !pair : !login) ||
                 !req.url?.startsWith("/api/mirror?")
             )
                 return socket.destroy();
@@ -358,7 +417,7 @@ export function admin(
                 // pauses are independent and must survive the end of a control session.
                 const release = control ? sessions.startControl(id) : undefined;
                 if (control) log(id, pair ? "开始移动端控制" : "开始人工控制");
-                viewers.set(ws, { id, transport, pair: pair?.id });
+                viewers.set(ws, { id, transport, pair: pair?.id, login, origin });
                 ws.on("error", () => ws.terminate());
                 let responsive = true;
                 ws.on("pong", () => {
@@ -382,6 +441,6 @@ export function admin(
         });
     }
     const http = createServer();
-    attach(http, `127.0.0.1:${port}`, false);
-    return { http, refresh };
+    attach(http, local, "local");
+    return { http, refresh, remote, url: auth.configured ? `${local}/` : `${local}/#${secret}` };
 }

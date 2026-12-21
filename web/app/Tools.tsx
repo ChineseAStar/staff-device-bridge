@@ -1,3 +1,4 @@
+import { adminHeaders } from "./adminSession";
 import { useState } from "react";
 import type { ToolConfig, ToolName, ToolsView } from "../../shared/tools";
 
@@ -27,7 +28,7 @@ export default function Tools({
         try {
             const response = await fetch("/api/detect", {
                 method: "POST",
-                headers: { Authorization: `Bearer ${sessionStorage.getItem("staff.admin")}` },
+                headers: adminHeaders(),
                 signal: AbortSignal.timeout(18000),
             });
             if (!response.ok) throw Error();

@@ -5,18 +5,26 @@ Host for [Staff Device Bridge](https://github.com/ChineseAStar/staff-device-brid
 After checking the publisher and release, run on the computer connected to the phones:
 
 ```sh
-npx -y staff-device-server@0.2.0 --list-interfaces
-npx -y staff-device-server@0.2.0 --host 192.168.1.100 --port 9528 --web-port 9527
+npx -y staff-device-server@0.2.1 --list-interfaces
+npx -y staff-device-server@0.2.1 --host 192.168.1.100 --port 9528 --web-port 9527
 ```
 
-Replace the example with your local IPv4 address. By default both services bind to loopback. `--host 0.0.0.0` exposes the device service on all IPv4 interfaces; clients must use a real address. The Web console remains on loopback. Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` and `--show-pin` exit without starting any services.
+Replace the example with your local IPv4 address. By default both services bind to loopback. `--host 0.0.0.0` exposes the device service on all IPv4 interfaces; clients must use a real address. The console remains local unless you explicitly enable remote administration. Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` and `--show-pin` exit without starting any services.
 
-Before public release, use `npx -y --package ./staff-device-server-0.2.0.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
+Before public release, use `npx -y --package ./staff-device-server-0.2.1.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
 
 1. Keep the server running. Open the **private** `Admin:` URL locally. Do not share the URL, startup logs or `~/.staff-device/identity.json`.
 2. Allow USB debugging on the test phones. Check the tools in Settings. Fastboot is optional. The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone and requires a browser with WebCodecs H.264 support.
-3. By default both listeners are loopback-only. For remote clients choose the reachable LAN IPv4 address and device port in Settings, save and restart. Allow only trusted test hosts to reach TCP 9528. Do not expose the admin or ADB server ports.
+3. By default both listeners are loopback-only. For remote clients choose the reachable LAN IPv4 address and device port in Settings, save and restart. Allow only trusted test hosts to reach TCP 9528. Do not expose the ADB server port.
 4. Share only the `Client:` command. Since 0.1.1, clients trust and remember the first server certificate unless `--pin` is supplied. For untrusted first connections or ephemeral containers, provide the existing certificate fingerprint from `staff-device-server --show-pin` via a trusted channel. Compare the pending fingerprint with the one printed by `staff-device-client` before granting devices. A grant gives the entire test environment broad ADB shell access.
+
+## Remote HTTPS administration (optional, Server 0.2.1+)
+
+- `--host` selects the address for both device access and optional remote management. Upgrades do not enable remote administration. Keep the separate `--web-port` (default 9527) restricted to trusted admin computers. Do not expose it directly to the internet.
+- Open the full private `Admin:` link locally. In Settings → Network and mobile access, set a unique 12–128 character password and enable remote management. The bootstrap secret stops working. Local access stays at `http://127.0.0.1:9527`; use the displayed HTTPS URL, e.g. `https://192.168.1.100:9527`, on the admin computer. Never use `0.0.0.0` as a destination. With that bind option, the server listens separately on IPv4 addresses available at startup or enable time, excluding the local console address. Restart after interface changes.
+- Verify the SHA256 fingerprint locally and trust the generated public certificate on supported browsers **before** signing in. Alternatively supply an internal CA certificate chain `admin.crt` (PEM, IP SAN) and matching `admin.key` under `--home` before startup. Only covered IPs are enabled with a custom certificate. Never bypass warnings or distribute private keys or `admin-IP.json`.
+- Sign in per browser origin. Sessions last up to 8 hours in one tab or 7 days with Remember me, including across restarts. Sign out to revoke a session. Use the local console to change the password (revokes other admin sessions) or disable remote administration (disconnects remote admin sessions and their mirrors, not the device service).
+- Protect `admin.json`, which stores the switch, salted scrypt password hash and session digests. For password recovery stop the server, move this file to a secure location, restart locally and use the new private bootstrap link. Do not restore old sessions.
 
 ## Approvals and sharing
 
