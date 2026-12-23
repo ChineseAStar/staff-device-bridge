@@ -82,9 +82,10 @@ export function admin(
         const grants = sessions.allocations();
         for (const d of devices.entries.values()) {
             const owners = d.hardware ? grants.get(d.hardware) : undefined;
+            const mode = sessions.usb?.view(d.id);
             const status = [
-                labels[d.state],
-                d.readiness && readinessLabels[d.readiness],
+                mode ? `${labels.usb} · ${mode === "adb" ? "ADB" : "Fastboot"}` : labels[d.state],
+                !mode && d.readiness && readinessLabels[d.readiness],
                 owners && `授权 ${owners.occupants.length} 个客户端`,
                 owners?.exclusive && `独占 ${owners.exclusive.slice(0, 8)}`,
                 d.paused ? "已暂停" : "",
@@ -98,10 +99,24 @@ export function admin(
         }
         for (const [ws, { id, transport }] of viewers) {
             const d = devices.entries.get(id);
-            if (d?.transport !== transport || d.state !== "device" || !tools.scrcpy) ws.terminate();
+            if (
+                d?.transport !== transport ||
+                d.state !== "device" ||
+                sessions.usbBusy(id) ||
+                !tools.scrcpy
+            )
+                ws.terminate();
         }
     }
     async function act(data: Action) {
+        if (
+            (data.op === "check" ||
+                data.op === "screen" ||
+                data.op === "invite" ||
+                data.op === "ping") &&
+            sessions.usbBusy(data.device)
+        )
+            throw Error("设备已交给 USB 独占客户端");
         switch (data.op) {
             case "createGroup":
                 sessions.createGroup(data.group, data.devices, data.fastboot);
@@ -224,7 +239,7 @@ export function admin(
                         data.fastboot.some(id => typeof id !== "string"))
                 )
                     break;
-                return sessions.assign(data.client, data.devices, data.fastboot);
+                return sessions.assign(data.client, data.devices, data.fastboot, data.usb);
             case "revoke":
                 return sessions.revoke(data.client);
             case "add":
@@ -294,7 +309,7 @@ export function admin(
                         (d.hardware && devices.profiles.get(d.hardware)?.alias) ||
                         d.model ||
                         "Android",
-                    online: d.state === "device" && !!tools.scrcpy,
+                    online: d.state === "device" && !sessions.usbBusy(d.id) && !!tools.scrcpy,
                     control: pair.control,
                     controlled: controlled(d.id),
                 };
@@ -336,6 +351,7 @@ export function admin(
                         const { device, command } = await parseBody(req, 16384);
                         if (!auth.valid(login, origin)) return fail(401);
                         if (res.destroyed) return;
+                        if (sessions.usbBusy(device)) throw Error("设备已交给 USB 独占客户端");
                         const target = screens.target(device);
                         if (
                             typeof command !== "string" ||
@@ -420,9 +436,14 @@ export function admin(
                     devices: devices.list().map(d => {
                         const serial = devices.entries.get(d.id)?.hardware;
                         const row = serial ? grants.get(serial) : undefined;
+                        const usbMode = sessions.usb?.view(d.id);
                         return {
                             ...d,
-                            screen: screens.view(d, req.headers["x-admin-active"] === "1"),
+                            state: usbMode ? "usb" : d.state,
+                            usbMode,
+                            screen: sessions.usbBusy(d.id)
+                                ? undefined
+                                : screens.view(d, req.headers["x-admin-active"] === "1"),
                             controlled: controlled(d.id),
                             allocated: !!row,
                             occupants: row?.occupants ?? [],
@@ -482,6 +503,7 @@ export function admin(
                         (control && !pair.control) ||
                         [...viewers.values()].filter(v => v.pair === pair.id).length >= 2)) ||
                 device.state !== "device" ||
+                sessions.usbBusy(id) ||
                 (control && controlled(id))
             )
                 return socket.destroy();

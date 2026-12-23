@@ -13,7 +13,7 @@ import { usbAvailable } from "./fastboot-usb.js";
 import { admin } from "./admin.js";
 import { AdminAuth } from "./admin-auth.js";
 
-const { home, web, adbPort, listInterfaces } = serverOptions();
+const { home, web, adbPort, listInterfaces, usbip } = serverOptions();
 const sources = await prepareWsl(home, adbPort, listInterfaces);
 if (listInterfaces) {
     for (const { name, host } of ipv4Interfaces()) console.log(`${host}\t${name}`);
@@ -31,7 +31,13 @@ const devices: Devices = new Devices(
     },
     home,
 );
-const sessions = new Sessions(devices, home);
+if (usbip) {
+    if (process.platform !== "linux") throw Error("--usbip requires the native Linux server");
+    // Affects only new daemons. Never kill a running ADB service to change its backend.
+    process.env.ADB_LIBUSB = "1";
+    console.log("USB/IP preview enabled. Only approve trusted, isolated Docker hosts.");
+}
+const sessions: Sessions = new Sessions(devices, home, usbip ? () => webUI.refresh() : undefined);
 const tools = await loadSettings(
     home,
     ({ config, resolved: { adb, fastboot } }) => {

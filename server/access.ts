@@ -10,6 +10,7 @@ interface Member {
     name: string;
     group?: string;
     personal?: Grant;
+    usb?: true;
 }
 type GroupAction = Extract<Action, { op: "join" | "group" | "deleteGroup" }>;
 
@@ -35,7 +36,7 @@ export class Access {
         if (data?.version !== 1 || !Array.isArray(data.groups) || !Array.isArray(data.members))
             throw Error("无效的授权记录");
         for (const row of data.groups) {
-            if (!validGroup(row?.name) || this.groups.has(row.name))
+            if (!validGroup(row?.name) || this.groups.has(row.name) || row.usb !== undefined)
                 throw Error("权限组无效或重复");
             this.groups.set(row.name, {
                 name: row.name,
@@ -52,15 +53,33 @@ export class Access {
                 !/^[-\w.]{1,64}$/.test(row.name)
             )
                 throw Error("授权身份无效或重复");
-            const { id, name, group } = row;
+            const { id, name, group, usb } = row;
+            if (usb !== undefined && (usb !== true || group !== undefined))
+                throw Error("无效的 USB 独占授权");
             if (group === undefined) {
                 const personal = this.restore(row.targets);
-                if (!personal.devices.length) throw Error("独立授权缺少设备");
-                this.members.set(id, { id, name, personal });
+                this.members.set(id, { id, name, personal, usb });
             } else {
                 if (!this.groups.has(group) || row.targets !== undefined)
                     throw Error("成员的组授权不一致");
                 this.members.set(id, { id, name, group });
+            }
+        }
+        this.checkMembers(this.members);
+    }
+    private checkMembers(members: Map<string, Member>) {
+        const reserved = new Set<string>();
+        for (const { personal, usb } of members.values()) {
+            if (!personal) continue;
+            if (!usb) {
+                if (!personal.devices.length) throw Error("独立授权缺少设备");
+                continue;
+            }
+            for (const id of personal.devices) {
+                const d = this.devices.entries.get(id);
+                if (!d?.hardware || d.remote) throw Error("USB 独占仅可分配本机 USB 设备");
+                if (reserved.has(d.hardware)) throw Error("该手机已授权给其他 USB 独占客户端");
+                reserved.add(d.hardware);
             }
         }
     }
@@ -102,6 +121,7 @@ export class Access {
                 id: m.id,
                 name: m.name,
                 group: m.group,
+                usb: m.usb,
                 targets: m.personal && this.targets(m.personal),
             })),
         };
@@ -133,7 +153,12 @@ export class Access {
         const member = this.members.get(id);
         return member?.group ? this.groups.get(member.group) : member?.personal;
     }
-    validate(previous: Grant | undefined, devices: string[], fastboot: string[] = []): Grant {
+    validate(
+        previous: Grant | undefined,
+        devices: string[],
+        fastboot: string[] = [],
+        exported?: (id: string) => boolean,
+    ): Grant {
         if (
             !Array.isArray(devices) ||
             devices.length > 32 ||
@@ -160,15 +185,26 @@ export class Access {
                 !previous?.devices.includes(id) ||
                 (fastboot.includes(id) && !previous.fastboot.includes(id))
             ) {
-                if (d.state !== "device" && d.state !== "fastboot") throw Error("请先确认设备在线");
+                if (d.state !== "device" && d.state !== "fastboot" && !exported?.(id))
+                    throw Error("请先确认设备在线");
                 if (d.state === "fastboot" && !fastboot.includes(id))
                     throw Error("请单独勾选 Fastboot 权限，或等待设备返回 Android");
             }
         }
         return { devices, fastboot };
     }
-    assign(id: string, name: string, personal: Grant) {
-        this.commit(new Map(this.members).set(id, { id, name, personal }));
+    assign(id: string, name: string, personal: Grant, usb = false) {
+        const previous = this.members.get(id);
+        if (previous && (previous.group || !!previous.usb !== usb))
+            throw Error("接入方式不符，请先撤销原授权");
+        const members = new Map(this.members).set(id, {
+            id,
+            name,
+            personal,
+            usb: usb || undefined,
+        });
+        this.checkMembers(members);
+        this.commit(members);
     }
     revoke(id: string) {
         const member = this.members.get(id);

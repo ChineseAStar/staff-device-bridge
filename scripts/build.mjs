@@ -92,6 +92,9 @@ if (target === "server") {
     await Promise.all([
         bundleWeb(),
         bundleScrcpy(),
+        mkdir(resolve(out, "assets"), { recursive: true }).then(() =>
+            copyFile(resolve(root, "server/usb-export.py"), resolve(out, "assets/usb-export.py")),
+        ),
         build({
             absWorkingDir: root,
             entryPoints: ["server/adb-probe.ts"],

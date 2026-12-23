@@ -6,6 +6,7 @@ import {
     type Action,
     type ClientView,
     type Dashboard,
+    type DeviceView,
     type Grant,
     type GroupView,
 } from "../../shared/admin";
@@ -35,9 +36,33 @@ function Identity({ client }: { client: ClientView }) {
     );
 }
 
+export function UsbNotice({ client }: { client: ClientView }) {
+    return (
+        <>
+            <strong>{client.approved ? "USB 独占客户端" : "申请 USB 独占"}</strong>
+            <p>
+                仅限本机 USB 设备。独占期间，其他客户端暂停访问该手机，网页无法投屏或控制。
+                首次连接需在手机上允许 USB 调试。交出的是完整 ADB 接口，不再限制 ADB
+                服务或进入引导模式的命令。
+            </p>
+        </>
+    );
+}
+
+export function usbRestriction(d: DeviceView, data: Dashboard) {
+    if (d.remote) return "USB 独占不支持远程设备";
+    if (data.clients.some(c => c.usb && (d.occupants?.includes(c.id) ?? c.devices.includes(d.id))))
+        return "已分配给其他 USB 独占客户端";
+    if (d.exclusive) return "请先解除临时独占";
+}
+
 function Revoke({ client, submit }: Pick<Props, "submit"> & { client: ClientView }) {
     let label = client.approved ? "撤权" : "拒绝";
     let question = `撤销 ${client.name} 的全部授权？`;
+    if (client.approved && client.usb) {
+        label = "撤销身份";
+        question = `撤销 ${client.name} 的 USB 独占身份和全部设备授权？再次接入需重新审批。`;
+    }
     if (client.approved && client.group) {
         label = "移除成员";
         question = `从权限组 ${client.group} 移除 ${client.name} 并撤销其授权？不影响其他成员。`;
@@ -61,11 +86,13 @@ function toggle(ids: string[], id: string, checked: boolean) {
 function Permissions({
     data,
     grant,
+    usb,
     draft,
     change,
 }: {
     data: Dashboard;
     grant: Grant;
+    usb?: boolean;
     draft?: Grant;
     change?: (selection: Grant) => void;
 }) {
@@ -85,8 +112,13 @@ function Permissions({
                     {name} · ADB · Fastboot {boot ? "允许" : "未授权"}
                 </p>
             );
-        const available = d?.state === "device" || d?.state === "fastboot";
-        const canBoot = data.fastbootEnabled && d && !d.remote;
+        const restriction = usb && d && !grant.devices.includes(id) && usbRestriction(d, data);
+        const available = !restriction && (d?.state === "device" || d?.state === "fastboot");
+        const canBoot =
+            data.fastbootEnabled &&
+            d &&
+            !d.remote &&
+            (d.state !== "usb" || (usb && grant.devices.includes(id)));
         return (
             <div key={id}>
                 <label>
@@ -104,8 +136,9 @@ function Permissions({
                         }
                     />
                     {name}
+                    {restriction && ` · ${restriction}`}
                 </label>
-                {checked && (canBoot || boot) && (
+                {checked && (canBoot || grant.fastboot.includes(id)) && (
                     <label>
                         <input
                             type="checkbox"
@@ -134,11 +167,16 @@ function Client({ client, data, submit }: Props & { client: ClientView }) {
     const group = data.groups.find(g => g.name === client.group);
     const existing = group ? members(data, group.name) : [];
     const { devices, fastboot } = draft ?? client;
+    const clear = client.usb && client.approved && client.devices.length > 0 && !devices.length;
     let action = client.approved ? "更新分配" : "允许接入";
     if (client.group) action = group ? "批准并加入" : "批准并创建组";
+    if (client.usb && !client.approved) action = "允许 USB 独占";
+    if (clear) action = "清空设备";
     function approve() {
         const id = client.id;
-        if (!client.group) return submit({ op: "assign", client: id, devices, fastboot });
+        if (clear && !confirm(`清空 ${client.name} 的全部设备？保留 USB 独占客户端身份。`)) return;
+        if (!client.group)
+            return submit({ op: "assign", client: id, usb: client.usb, devices, fastboot });
         if (group)
             return submit({ op: "join", client: id, group: group.name, revision: group.revision });
         return submit({
@@ -153,7 +191,11 @@ function Client({ client, data, submit }: Props & { client: ClientView }) {
     return (
         <article className="client">
             <Identity client={client} />
-            <strong>{client.group ? `申请组 · ${client.group}` : "独立客户端"}</strong>
+            {client.usb ? (
+                <UsbNotice client={client} />
+            ) : (
+                <strong>{client.group ? `申请组 · ${client.group}` : "独立客户端"}</strong>
+            )}
             {group ? (
                 <>
                     <p>已有 {existing.length} 名成员</p>
@@ -172,6 +214,7 @@ function Client({ client, data, submit }: Props & { client: ClientView }) {
                     <Permissions
                         data={data}
                         grant={client}
+                        usb={client.usb}
                         draft={draft}
                         change={client.saved ? undefined : edit}
                     />
@@ -182,7 +225,7 @@ function Client({ client, data, submit }: Props & { client: ClientView }) {
                     <button
                         key={group?.revision}
                         className="primary"
-                        disabled={!client.online || (!group && !devices.length)}
+                        disabled={!client.online || (!group && !devices.length && !clear)}
                         onClick={approve}
                     >
                         {action}
@@ -327,7 +370,14 @@ export default function Clients({ data, submit }: Props) {
             <div className="grid">
                 {clients.map(c => (
                     <Client
-                        key={JSON.stringify([c.id, c.group, c.approved, c.devices, c.fastboot])}
+                        key={JSON.stringify([
+                            c.id,
+                            c.group,
+                            c.usb,
+                            c.approved,
+                            c.devices,
+                            c.fastboot,
+                        ])}
                         data={data}
                         client={c}
                         submit={submit}

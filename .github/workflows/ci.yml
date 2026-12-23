@@ -62,7 +62,7 @@ jobs:
                           if [[ $part == client ]]; then
                               diff <(LC_ALL=C sort expected) <(LC_ALL=C sort "$part.list")
                           else
-                              printf '%s\n' package/scrcpy-LICENSE.txt package/dist/THIRD-PARTY-NOTICES.txt package/dist/web/index.html package/dist/assets/adb-probe.js >> expected
+                              printf '%s\n' package/scrcpy-LICENSE.txt package/dist/THIRD-PARTY-NOTICES.txt package/dist/web/index.html package/dist/assets/adb-probe.js package/dist/assets/usb-export.py >> expected
                               grep -Ex 'package/dist/assets/scrcpy-server-v[0-9.]+' "$part.list"
                               grep -E 'package/dist/web/_next/static/.+\.js$' "$part.list"
                               grep -Fvx -f expected "$part.list" | grep -Ev '^package/dist/(assets/scrcpy-server-v[0-9.]+|web/_next/static/[A-Za-z0-9_./-]+\.(js|css))$' > extra || true

@@ -20,8 +20,17 @@ export type Attached = {
     model?: string;
 };
 // Fastboot uses its own signed channel name.
+export const usbChannel = /^usb:([0-9a-f-]{36}):(adb|fastboot):((?!00)[0-7][a-f0-9]{7})$/;
+export const usbControl = "usb:control";
+export type UsbMode = "adb" | "fastboot";
+export type UsbTarget = { id: string; serial: string; mode: UsbMode };
 export const fastbootPrefix = "fastboot:";
-export type Update = { v: number; state: "pending" | "approved" | "revoked"; devices: Attached[] };
+export type Update = {
+    v: number;
+    state: "pending" | "approved" | "revoked";
+    devices: Attached[];
+    usb?: UsbTarget[];
+};
 export const fingerprint = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 // One random challenge per TCP connection. Sign the complete request, including
 // the target channel, so a control signature cannot be reused to open a device.
@@ -31,7 +40,7 @@ export function proof(challenge: string, hello: Omit<Hello, "signature">) {
         JSON.stringify(["staff-device", v, challenge, key, name, device, group ?? null]),
     );
 }
-export function writeMessage(socket: Socket, message: Challenge | Hello | Update) {
+export function writeMessage(socket: Socket, message: Challenge | Hello | Update | UsbTarget) {
     socket.write(JSON.stringify(message) + "\n");
 }
 // One signed header on a data socket. Only control sockets keep exchanging JSON.

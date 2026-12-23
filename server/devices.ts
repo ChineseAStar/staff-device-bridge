@@ -6,7 +6,7 @@ import { adb } from "../shared/adb.js";
 import type { ConnectionInfo, ConnectionPolicy, DeviceView, ModeSerials } from "../shared/admin.js";
 import { Profiles, validSerial } from "./profiles.js";
 import { Remotes } from "./remotes.js";
-import { heartbeat, probe, selfCheck } from "./checks.js";
+import { heartbeat, probe, selfCheck } from "../shared/adb-checks.js";
 import { Fastboot } from "./fastboot.js";
 
 interface Entry extends Omit<DeviceView, "occupants"> {

@@ -1,5 +1,5 @@
 import { createConnection } from "node:net";
-import type { Check, Readiness, Report } from "../shared/checks.js";
+import type { Check, Readiness, Report } from "./checks.js";
 
 // Use the existing server only. Never open a service before it accepts this transport.
 async function request(port: number, transport: number, signal: AbortSignal, service: string) {

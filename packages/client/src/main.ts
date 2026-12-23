@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { validGroup } from "../../../shared/client.js";
 import { execFile } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { UsbClient } from "./usb-client.js";
+import { receiverPath, receiveUsb } from "./usb-receiver.js";
 import { sign } from "node:crypto";
 import { connect, createServer, type Socket } from "node:net";
 import { parseArgs, promisify } from "node:util";
@@ -13,6 +16,7 @@ import { backgroundLog, launch, showLogs } from "./background.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     fastbootPrefix,
+    usbControl,
     fingerprint,
     proof,
     protocolVersion,
@@ -26,10 +30,14 @@ import {
 const command = process.argv[2];
 if (command === "status" || command === "wait-ready") process.exit(await query(command));
 function clientOptions() {
+    const receiver = command === "usb-receiver";
     const localCommand = command === "stop" || command === "logs" ? command : undefined;
     const { values } = parseArgs({
-        args: process.argv.slice(localCommand ? 3 : 2),
+        args: process.argv.slice(localCommand || receiver ? 3 : 2),
         options: {
+            usbip: { type: "boolean" },
+            slot: { type: "string" },
+            uid: { type: "string" },
             daemon: { type: "boolean", short: "d" },
             server: { type: "string" },
             name: { type: "string" },
@@ -44,9 +52,12 @@ function clientOptions() {
         process.exit(0);
     }
     const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
+    if (!receiver && (values.slot !== undefined || values.uid !== undefined))
+        throw Error("--slot and --uid are only for usb-receiver");
     if (localCommand) {
         if (
             values.daemon ||
+            values.usbip ||
             values.server !== undefined ||
             values.name !== undefined ||
             values.group !== undefined
@@ -64,7 +75,19 @@ function clientOptions() {
         throw Error(
             "Invalid --group (1-64 ASCII letters, digits, dots, hyphens or underscores; start with a letter or digit)",
         );
+    if (
+        receiver &&
+        (values.daemon || values.group || values.name || values.usbip || values["adb-port"])
+    )
+        throw Error("usb-receiver only accepts --server, --slot, --uid");
+    const usbip = !receiver && (values.usbip || process.env.STAFF_DEVICE_USBIP === "1");
+    if (usbip && (values.group || process.platform !== "linux"))
+        throw Error("USB/IP requires an independent Linux client");
     return {
+        usbip,
+        receiver,
+        slot: values.slot ?? "",
+        uid: Number(values.uid),
         localCommand: undefined,
         daemon: !!values.daemon,
         adbPort,
@@ -85,7 +108,17 @@ if (options.localCommand) {
     const port = options.adbPort;
     process.exit(options.localCommand === "stop" ? await requestStop(port) : showLogs(port));
 }
-const { host, port, adbPort, name, group, daemon } = options;
+const { host, port, adbPort, name, group, daemon, usbip } = options;
+if (options.receiver) {
+    try {
+        await receiveUsb(host, port, options.slot, options.uid);
+    } catch (error) {
+        console.error(`USB receiver: ${(error as Error).message}`);
+        process.exit(1);
+    }
+    // Keep the receiver in the foreground. Do not start a host ADB daemon.
+    process.exit(0);
+}
 if (daemon) {
     if (!process.send || !process.env.STAFF_DEVICE_LAUNCHER) process.exit(await launch(adbPort));
     if (process.env.STAFF_DEVICE_LAUNCHER !== String(process.ppid)) process.exit(1);
@@ -116,6 +149,7 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
         env: { ...process.env, ANDROID_SERIAL: undefined, FASTBOOT_DEVICE: undefined },
     });
 }
+const usb = usbip ? new UsbClient(adbPort, open, log) : undefined;
 const listeners = new Map<string, Endpoint>();
 let control: Socket | undefined;
 let latest: Update | undefined;
@@ -128,7 +162,7 @@ function report(message: string) {
     log(message);
 }
 function open(device: string | null, ready: (socket: Socket) => void) {
-    const socket = connect({ host, port });
+    const socket = usb ? connect(receiverPath) : connect({ host, port });
     let stage = "TCP connect";
     const timer = setTimeout(
         () => socket.destroy(Error("handshake timeout; check Server version")),
@@ -145,7 +179,9 @@ function open(device: string | null, ready: (socket: Socket) => void) {
     messages(
         socket,
         input => {
-            const offer = input as Challenge;
+            const offer = input as Challenge & { address?: string };
+            if (usb && offer?.address !== address)
+                return socket.destroy(Error("USB receiver --server mismatch"));
             if (
                 offer?.v !== protocolVersion ||
                 typeof offer.challenge !== "string" ||
@@ -291,8 +327,17 @@ function update(input: unknown) {
         (state === "pending" && devices.length)
     )
         throw Error("Invalid server state");
+    usb?.sync(devices, (input as Update).usb);
     latest = { v, state, devices };
     lastUpdate = Date.now();
+    if (usb) {
+        report(
+            state === "pending"
+                ? "Waiting for USB approval"
+                : `USB approved: ${devices.length} assigned`,
+        );
+        return;
+    }
     const online = devices.filter(d => d.online || d.fastboot).length;
     const statuses = devices.filter(d => d.status).map(d => `[${d.id.slice(0, 8)}] ${d.status}`);
     report(
@@ -321,7 +366,7 @@ function update(input: unknown) {
 }
 function dial() {
     if (stopping) return;
-    const socket = open(null, stream => {
+    const socket = open(usb ? usbControl : null, stream => {
         lastUpdate = Date.now();
         messages(stream, update);
         const beat = setInterval(() => {
@@ -334,6 +379,7 @@ function dial() {
     control = socket;
     socket.once("close", () => {
         latest = undefined;
+        usb?.sync([], []);
         if (stopping) return;
         for (const endpoint of listeners.values()) endpoint.setOnline(false);
         report(`Server ${address} disconnected, retrying in 3s`);
@@ -343,6 +389,7 @@ function dial() {
 async function stop(code: number, reply?: Socket) {
     if (stopping) return reply?.destroy();
     stopping = true;
+    usb?.sync([], []);
     const current = control;
     // EOT distinguishes a deliberate shutdown from a reconnectable network drop.
     const closing = [...listeners.values()].map(e => e.close());
@@ -371,6 +418,18 @@ function snapshot(): Snapshot {
     return {
         state: "approved",
         devices: latest.devices.map(({ id, online, fastboot, status, model, bootId }) => {
+            if (usb)
+                return {
+                    id,
+                    model: model ?? "",
+                    online: false,
+                    fastboot: false,
+                    status: status ?? "waiting",
+                    bootId: "",
+                    adb: "",
+                    active: false,
+                    ...usb.view(id),
+                };
             const endpoint = listeners.get(id)!;
             return {
                 id,
@@ -396,7 +455,7 @@ await once(lock, "listening").catch(() => {
 });
 let identity;
 try {
-    identity = clientIdentity(address, adbPort, group);
+    identity = clientIdentity(address, adbPort, usb ? usbControl : group);
 } catch {
     failStartup(
         "Cannot load or save client identity. Check STAFF_DEVICE_HOME/client, key integrity and owner-only permissions.",
@@ -414,6 +473,11 @@ await enableStop(adbPort, reply => void stop(0, reply)).catch(() => {
         "Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions or use SIGTERM.",
     );
 });
+if (usb) {
+    if (!lstatSync(receiverPath, { throwIfNoEntry: false })?.isSocket())
+        failStartup("Mount the dedicated USB receiver slot at /dev/bus/usb first.");
+    process.env.ADB_LIBUSB = "0";
+}
 try {
     await local("start-server");
     if (

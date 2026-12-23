@@ -15,12 +15,18 @@ npx -y staff-device-server@latest --host 192.168.1.100 --port 9528 --web-port 95
 
 Replace the example with your local IPv4 address. The device and admin services listen on the same address (loopback by default). Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` exits without starting any services.
 
-Before public release, use `npx -y --package ./staff-device-server-0.2.7.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
+Before public release, use `npx -y --package ./staff-device-server-0.2.8.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
 
 1. Keep the server running. Use the `Admin:` or `Remote admin:` address and your existing password or the generated password in `~/.staff-device/admin-password.txt`. Never share credentials.
 2. Allow USB debugging on the test phones. Check the tools in Settings. Fastboot is optional. The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone. Local browsers prefer WebCodecs. Remote browsers without WebCodecs fall back to software decoding for H.264 Baseline.
 3. For remote access choose the reachable LAN IPv4 address and device port in Settings, save and restart. Restrict the device port to trusted test hosts and the admin port to trusted management computers. Do not expose the ADB server port.
 4. Share only the `Client:` command. Before granting devices, compare the pending client fingerprint with the SHA256 fingerprint printed by `staff-device-client`. A grant gives the entire test environment broad ADB shell access.
+
+## Exclusive Linux USB preview (0.2.8, Client 0.2.3+)
+
+Opt in with `staff-device-server --usbip --host HOST` on native Linux with Python 3.9+, USB device permissions and an authorized phone. Check `adb server-status` for LIBUSB and single-device attach/detach support. The option does not switch an already running ADB server. Follow the [receiver and Docker setup](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md) using verified builds. Never expose raw USB/IP or ADB ports. Use only trusted, isolated hosts and networks; USB traffic reaches the receiver kernel.
+
+Approve the separate USB identity explicitly. No groups or remote addresses. The client gets the full ADB interface, including reboot requests, not shared-mode service filtering. Fastboot requires a separate grant and only allows getvar and reboot commands. Register different mode serials in advance. While exclusive, web control and shared access are suspended; clearing the devices preserves approval. New container ADB keys require on-phone authorization.
 
 ## WSL2 (Server 0.2.5+)
 

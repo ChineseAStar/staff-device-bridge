@@ -16,8 +16,8 @@ const pages = ["设备管理", "客户端", "权限组", "常用命令", "活动
 const filters = ["全部", "在线", "使用中", "空闲", "异常", "USB", "远程 ADB"] as const;
 type Filter = (typeof filters)[number];
 function matches(filter: Filter, d: DeviceView) {
-    const used = d.controlled || !!d.allocated;
-    const online = d.state === "device" || d.state === "fastboot";
+    const used = d.controlled || !!d.allocated || d.state === "usb";
+    const online = d.state === "device" || d.state === "fastboot" || d.state === "usb";
     switch (filter) {
         case "在线":
             return online;
@@ -176,7 +176,10 @@ function Admin({ expired }: { expired: () => void }) {
                     .toLowerCase()
                     .includes(query.trim().toLowerCase()),
         ) ?? [];
-    const remotes = list.filter(d => d.remote);
+    // A remote entry for the same phone can still report an online ADB transport.
+    const webAvailable = (d: DeviceView) =>
+        !d.exclusive || !data?.clients.some(c => c.usb && c.id === d.exclusive);
+    const remotes = list.filter(d => d.remote && webAvailable(d));
     const selected = remotes.filter(d => batch?.has(d.id));
     // A selection is a snapshot, not a rule for future matches. Drop hidden IDs permanently.
     if (batch && (data?.limited || page !== "设备管理")) select(undefined);
@@ -295,7 +298,9 @@ function Admin({ expired }: { expired: () => void }) {
                                     submit={load}
                                 />
                             )}
-                            {!data.limited && !batch && <BatchScreen list={list} submit={load} />}
+                            {!data.limited && !batch && (
+                                <BatchScreen list={list.filter(webAvailable)} submit={load} />
+                            )}
                             {!data.mirror && <p>投屏不可用，请在设置中检查 scrcpy-server。</p>}
                             <div className="grid">
                                 {!list.length && (
@@ -384,7 +389,12 @@ function Admin({ expired }: { expired: () => void }) {
                                 limited={!!data.limited}
                                 save={config => load({ op: "configure", config })}
                             />
-                            {!data.limited && <Network data={data} submit={load} />}
+                            {!data.limited && (
+                                <Network
+                                    data={{ ...data, devices: data.devices.filter(webAvailable) }}
+                                    submit={load}
+                                />
+                            )}
                         </section>
                     )}
                 </div>

@@ -1,0 +1,449 @@
+"""One Linux USB interface, one USB/IP import on stdin/stdout. No listener."""
+
+import ctypes as ct
+import errno
+import json
+import os
+import re
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from struct import pack, unpack, unpack_from
+
+
+SYSFS = Path('/sys/bus/usb/devices')
+MAX_TRANSFER = 1 << 20
+MAX_PENDING = 64
+MAX_BYTES = 8 << 20
+
+
+class ExportError(Exception):
+    """Only fixed diagnostics, never device, peer or subprocess text."""
+
+
+def require(ok, message):
+    if not ok:
+        raise ExportError(message)
+
+
+def options(line):
+    require(len(line) <= 8192 and line.endswith(b'\n'), 'invalid configuration')
+    cfg = json.loads(line)
+    require(isinstance(cfg, dict) and cfg.get('mode') in ('adb', 'fastboot'), 'invalid mode')
+    require(isinstance(cfg.get('aliases'), list), 'invalid aliases')
+    for value in [cfg.get('serial'), *cfg['aliases']]:
+        require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,126}', value)
+                and not re.fullmatch(r'unknown|0+|emulator-.*', value, re.I), 'invalid identity')
+    cfg['aliases'] = set(cfg['aliases']) | {cfg['serial']}
+    bus = cfg.get('busId')
+    require(isinstance(bus, str) and re.fullmatch(r'[0-7][0-9a-f]{7}', bus)
+            and not bus.startswith('00'), 'invalid bus ID')
+    require(isinstance(cfg.get('adb'), str) and os.path.isabs(cfg['adb'])
+            and '\0' not in cfg['adb'], 'invalid adb path')
+    require(type(cfg.get('port')) is int and 0 < cfg['port'] <= 65535, 'invalid port')
+    if cfg['mode'] == 'adb' or 'transport' in cfg:
+        require(type(cfg.get('transport')) is int and 0 < cfg['transport'] < 2**53,
+                'invalid transport')
+    return cfg
+
+
+@dataclass(frozen=True)
+class Target:
+    path: Path
+    inode: int
+    node: str
+    rdev: int
+    interface: int
+    endpoints: tuple
+    ids: tuple
+
+
+def hex_attr(path, name):
+    return int((path / name).read_bytes(), 16)
+
+
+def locate(cfg):
+    # Count aliases before filtering by mode, interface, speed or permissions.
+    matches = []
+    for path in SYSFS.iterdir():
+        if ':' in path.name:
+            continue
+        try:
+            serial = (path / 'serial').read_bytes().removesuffix(b'\n')
+        except FileNotFoundError:
+            continue
+        if serial.decode('utf-8', 'replace') in cfg['aliases']:
+            matches.append((path, serial))
+    require(len(matches) == 1 and matches[0][1] == cfg['serial'].encode(),
+            'USB identity missing or ambiguous')
+    path = matches[0][0]
+    inode = path.stat().st_ino
+    bus = int((path / 'busnum').read_bytes())
+    dev = int((path / 'devnum').read_bytes())
+    major, minor = map(int, (path / 'dev').read_bytes().split(b':'))
+    speed = int((path / 'speed').read_bytes())
+    require(speed in (480, 5000, 10000, 20000), 'unsupported USB speed')
+
+    # Use only the active sysfs interface and its own endpoint directories.
+    proto = 1 if cfg['mode'] == 'adb' else 3
+    fields = ('bInterfaceClass', 'bInterfaceSubClass', 'bInterfaceProtocol')
+    interfaces = []
+    for child in path.iterdir():
+        if child.name.startswith(path.name + ':'):
+            signature = tuple(hex_attr(child, k) for k in fields)
+            if signature in ((0xff, 0x42, 1), (0xff, 0x42, 3)):
+                interfaces.append((child, signature[2]))
+    require(len(interfaces) == 1 and interfaces[0][1] == proto, 'USB interface missing or ambiguous')
+    iface = interfaces[0][0]
+    number = hex_attr(iface, 'bInterfaceNumber')
+    require(0 <= number < 32 and hex_attr(iface, 'bAlternateSetting') == 0
+            and hex_attr(iface, 'bNumEndpoints') == 2, 'unsupported USB interface')
+    endpoints = []
+    for ep in iface.glob('ep_*'):
+        addr = hex_attr(ep, 'bEndpointAddress')
+        require(1 <= (addr & 0x7f) <= 15 and hex_attr(ep, 'bmAttributes') == 2
+                and hex_attr(ep, 'wMaxPacketSize') == (512 if speed == 480 else 1024),
+                'unsupported USB endpoint')
+        endpoints.append(addr)
+    require(len(endpoints) == 2 and {ep >> 7 for ep in endpoints} == {0, 1},
+            'expected bulk IN and OUT')
+    ids = tuple(hex_attr(path, k) for k in ('idVendor', 'idProduct', 'bcdDevice'))
+    return Target(path, inode, f'/dev/bus/usb/{bus:03}/{dev:03}', os.makedev(major, minor),
+                  number, tuple(sorted(endpoints)), ids)
+
+
+class Adb:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.transport = str(cfg['transport'])
+        self.env = os.environ.copy()
+        for key in ('ANDROID_SERIAL', 'ADB_SERVER_SOCKET', 'ANDROID_ADB_SERVER_ADDRESS'):
+            self.env.pop(key, None)
+        version = re.match(rb'Android Debug Bridge version 1\.0\.(\d+)', self.run('version'))
+        require(version, 'unknown adb version')
+        self.version = int(version[1])
+
+    def run(self, *args):
+        port = self.cfg['port']
+        if args != ('version',):
+            # The CLI can start or replace a missing/incompatible daemon. Fail closed first.
+            with socket.create_connection(('127.0.0.1', port), timeout=1) as sock:
+                sock.sendall(b'000chost:version')
+                with sock.makefile('rb') as stream:
+                    reply = stream.read(12)
+                require(reply[:8] == b'OKAY0004' and len(reply) == 12
+                        and int(reply[8:], 16) == self.version, 'adb server mismatch')
+        cmd = [self.cfg['adb'], '-H', '127.0.0.1', '-P', str(port), *args]
+        return subprocess.run(cmd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=4, check=True).stdout
+
+    def state(self, target):
+        status = self.run('server-status').splitlines()
+        require([v for v in status if v.startswith(b'usb_backend:')] == [b'usb_backend: LIBUSB'],
+                'LIBUSB required')
+        usb = 'usb:' + target.path.name
+        transport = 'transport_id:' + self.transport
+        lines = self.run('devices', '-l').decode().splitlines()
+        require(lines and lines[0] == 'List of devices attached', 'invalid adb device list')
+        matches = []
+        for line in lines[1:]:
+            row = line.split()
+            if row and (row[0] in self.cfg['aliases'] or usb in row or transport in row):
+                matches.append(row)
+        require(len(matches) == 1, 'adb identity missing or ambiguous')
+        row = matches[0]
+        require(len(row) >= 4 and row[0] == self.cfg['serial']
+                and [v for v in row[2:] if v.startswith('usb:')] == [usb]
+                and [v for v in row[2:] if v.startswith('transport_id:')] == [transport],
+                'adb transport mismatch')
+        return row[1]
+
+
+def usb_string(text):
+    data = text.encode('utf-16le')
+    return bytes((len(data) + 2, 3)) + data
+
+
+def descriptors(cfg, target):
+    # Present a high-speed USB 2.0 device, even for a SuperSpeed source. No IAD,
+    # other functions, host paths, companion descriptors or physical bus numbers.
+    adb = cfg['mode'] == 'adb'
+    device = pack('<BBH4B3H4B', 18, 1, 0x200, 0, 0, 0, 64, *target.ids, 1, 2, 3, 1)
+    config = bytes((9, 2, 32, 0, 1, 1, 0, 0x80, 50,
+                    9, 4, 0, 0, 2, 0xff, 0x42, 1 if adb else 3, 4))
+    for ep in target.endpoints:
+        config += pack('<4BHB', 7, 5, ep, 2, 512, 0)
+    return {0x100: device, 0x200: config, 0x300: b'\x04\x03\x09\x04',
+            0x301: usb_string('Android'), 0x302: usb_string('Android'),
+            0x303: usb_string(cfg['serial']), 0x304: usb_string('ADB Interface' if adb else 'Fastboot')}
+
+
+# Linux usbdevice_fs.h. Keep the URB and buffer at stable addresses until reap
+# or close. Blocking poll on usbfs lets UNLINK and EOF interrupt even idle INs.
+class Urb(ct.Structure):
+    _fields_ = [('type', ct.c_ubyte), ('endpoint', ct.c_ubyte), ('status', ct.c_int),
+                ('flags', ct.c_uint), ('buffer', ct.c_void_p), ('length', ct.c_int),
+                ('actual', ct.c_int), ('start_frame', ct.c_int), ('stream_id', ct.c_uint),
+                ('error_count', ct.c_int), ('signr', ct.c_uint), ('context', ct.c_void_p)]
+
+
+DROP_PRIVILEGES = 0x4004551e
+CLAIM_INTERFACE = 0x8004550f
+SUBMIT_URB = 0x8000550a | ct.sizeof(Urb) << 16
+DISCARD_URB = 0x550b
+REAP_URB = 0x4000550d | ct.sizeof(ct.c_void_p) << 16
+libc = ct.CDLL(None, use_errno=True)
+
+
+def ioctl(fd, request, arg):
+    if libc.ioctl(fd, ct.c_ulong(request), ct.byref(arg)) < 0:
+        raise OSError(ct.get_errno(), 'usbfs')
+
+
+class Export:
+    def __init__(self, cfg, target, fd):
+        self.cfg, self.target, self.fd = cfg, target, fd
+        self.bus = cfg['busId'].encode()
+        self.devid = int(self.bus, 16)
+        self.desc = descriptors(cfg, target)
+        self.fastboot = cfg['mode'] == 'fastboot'
+        self.awaiting_response = False
+        self.pending = {}
+        self.output = bytearray()
+
+    def import_device(self, request):
+        require(request == pack('!HHI32s', 0x111, 0x8003, 0, self.bus), 'invalid USB/IP import')
+        self.output += pack('!HHI', 0x111, 3, 0)
+        self.output += pack('!256s32sIIIHHH6B', b'/usb/' + self.bus, self.bus,
+                            self.devid >> 16, self.devid & 0xffff, 3, *self.target.ids,
+                            0, 0, 0, 1, 1, 1)
+
+    def reply(self, cmd, seq, status, count=0, data=b''):
+        self.output += pack('!5IiI20x', cmd, seq, 0, 0, 0, status, count)
+        self.output += data
+
+    def control(self, setup, direction, size):
+        # Emulate enumeration locally. No physical control transfers, even resets.
+        kind, req, value, index, length = unpack('<BBHHH', setup)
+        if direction != kind >> 7 or size != length:
+            return None
+        if (kind, req) == (0x80, 6):
+            return self.desc.get(value)
+        if req == 0 and kind in (0x80, 0x81, 0x82):
+            return bytes(2)
+        if (kind, req) == (0x80, 8):
+            return b'\x01'
+        if (kind, req) == (0x81, 10) and index == 0:
+            return b'\0'
+        if size == 0 and ((kind, req) == (0, 5) or (kind, req, value) == (0, 9, 1)
+                          or (kind, req, value, index) == (1, 11, 0, 0)
+                          or ((kind, req, value) == (2, 1, 0) and index in self.target.endpoints)):
+            return b''
+        return None
+
+    def bulk(self, seq, ep, flags, size, data):
+        require(ep in self.target.endpoints, 'invalid endpoint')
+        require(len(self.pending) < MAX_PENDING
+                and sum(u.length for u in self.pending.values()) + size <= MAX_BYTES, 'USB queue full')
+        if self.fastboot:
+            # One short command packet, no continuation, download or private command.
+            if ep & 0x80:
+                require(self.awaiting_response and size >= 4, 'unexpected Fastboot read')
+            else:
+                require(not self.awaiting_response and 0 < size <= 64
+                        and re.fullmatch(rb'getvar:[\w.][\w.:-]*|reboot(?:-bootloader)?', data),
+                        'Fastboot command denied')
+                self.awaiting_response = True
+        urb = Urb(type=3, endpoint=ep, length=size)
+        urb.data = ct.create_string_buffer(data, max(1, size))
+        urb.buffer = ct.addressof(urb.data)
+        urb.flags = flags & (1 if ep & 0x80 else 0x40)  # SHORT_NOT_OK / ZERO_PACKET only
+        urb.cancelled = False
+        self.pending[seq] = urb
+        ioctl(self.fd, SUBMIT_URB, urb)
+
+    def unlink(self, seq, original):
+        urb = self.pending.get(original)
+        if not urb or urb.cancelled:
+            self.reply(4, seq, 0)
+            return
+        try:
+            ioctl(self.fd, DISCARD_URB, urb)
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:  # Already completed, not reaped yet.
+                raise
+        urb.cancelled = True
+        self.reply(4, seq, -errno.ECONNRESET)
+
+    def reap(self):
+        address = ct.c_void_p()
+        ioctl(self.fd, REAP_URB, address)
+        seq = next(s for s, u in self.pending.items() if ct.addressof(u) == address.value)
+        urb = self.pending.pop(seq)
+        if urb.cancelled:
+            return
+        require(0 <= urb.actual <= urb.length, 'invalid USB completion')
+        data = urb.data[:urb.actual] if urb.endpoint & 0x80 else b''
+        if self.fastboot:
+            require(urb.status == 0, 'Fastboot transfer failed')
+            if urb.endpoint & 0x80:
+                require(data[:4] in (b'INFO', b'TEXT', b'OKAY', b'FAIL'), 'bad Fastboot response')
+                self.awaiting_response = data[:4] in (b'INFO', b'TEXT')
+            else:
+                require(urb.actual == urb.length, 'short Fastboot write')
+        self.reply(3, seq, urb.status, urb.actual, data)
+
+    def request(self, frame):
+        cmd, seq, devid, direction, number, flags, size, _, packets = unpack_from('!9I', frame)
+        require(devid == self.devid and seq not in self.pending, 'invalid USB/IP request')
+        if cmd == 2:
+            self.unlink(seq, flags)  # CMD_UNLINK carries the original seqnum here.
+            return 48
+        require(cmd == 1 and direction in (0, 1) and number < 16 and size <= MAX_TRANSFER
+                and packets in (0, 0xffffffff), 'unsupported USB/IP transfer')
+        if not direction and len(frame) < 48 + size:
+            return 48 + size
+        if number:
+            self.bulk(seq, number | direction << 7, flags, size, bytes(frame[48:]))
+        else:
+            result = self.control(frame[40:48], direction, size)
+            data = (result or b'')[:size]
+            self.reply(3, seq, -errno.EPIPE if result is None else 0, len(data), data)
+        return 48
+
+    def serve(self, stopped):
+        poll = select.poll()
+        os.set_blocking(1, False)
+        frame = bytearray()
+        need = 40
+        verify_at = time.monotonic() + 1
+        os.write(2, b'READY\n')
+        while not stopped():
+            # Backpressure both producers. Keep hangup detection even with blocked stdout.
+            paused = len(self.output) >= MAX_TRANSFER
+            poll.register(0, select.POLLRDHUP | (0 if paused else select.POLLIN))
+            poll.register(1, select.POLLOUT if self.output else 0)
+            poll.register(self.fd, 0 if paused else select.POLLOUT)
+            events = dict(poll.poll(1000))
+            if stopped() or events.get(0, 0) & (select.POLLHUP | select.POLLRDHUP | select.POLLERR):
+                return
+            require(not events.get(self.fd, 0) & (select.POLLHUP | select.POLLERR | select.POLLNVAL),
+                    'USB disconnected')
+            if time.monotonic() >= verify_at:
+                require(locate(self.cfg) == self.target, 'USB identity changed')
+                verify_at = time.monotonic() + 1
+            if 1 in events:
+                if not events[1] & select.POLLOUT:
+                    return
+                del self.output[:os.write(1, self.output)]
+            if self.fd in events:
+                self.reap()
+            if 0 in events:
+                chunk = os.read(0, need - len(frame))
+                if not chunk:
+                    return
+                frame.extend(chunk)
+                if len(frame) == need:
+                    if need == 40:
+                        self.import_device(frame)
+                        need = 48
+                    else:
+                        need = self.request(frame)
+                    if need == 48:
+                        frame.clear()
+
+
+def main():
+    cfg = options(sys.stdin.buffer.raw.readline(8193))
+    stopping = False
+
+    def stop(*_):
+        # Don't interrupt detach between the server action and the cleanup guard.
+        nonlocal stopping
+        stopping = True
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, stop)
+    # A revoked request can lose its pipe while we are checking the local server.
+    parent = select.poll()
+    parent.register(0, select.POLLRDHUP)
+    parent.register(1, 0)
+    if stopping or parent.poll(0):
+        return
+    target = locate(cfg)
+    adb = Adb(cfg) if cfg['mode'] == 'adb' else None
+    detached = False
+    fd = os.open(target.node, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISCHR(info.st_mode) and info.st_rdev == target.rdev, 'wrong USB node')
+        # Restrict even implicit usbfs claims to this interface on this fd only.
+        ioctl(fd, DROP_PRIVILEGES, ct.c_uint(1 << target.interface))
+        if adb:
+            require(adb.state(target) == 'device', 'adb device not online')
+        require(locate(cfg) == target, 'USB identity changed')
+        if stopping or parent.poll(0):
+            return
+        if adb:
+            try:
+                adb.run('-t', adb.transport, 'detach')
+                detached = True
+            except subprocess.TimeoutExpired:
+                detached = True  # Outcome unknown; check before restoring, never replay.
+                raise
+            require(adb.state(target) == 'detached', 'adb detach not confirmed')
+            require(locate(cfg) == target, 'USB identity changed')
+            if stopping or parent.poll(0):
+                return
+        # A local USB probe may hold a freshly enumerated interface briefly.
+        # Wait only for this handle, never detach a driver or retry a command.
+        until = time.monotonic() + 6
+        while True:
+            try:
+                ioctl(fd, CLAIM_INTERFACE, ct.c_uint(target.interface))
+                break
+            except OSError as exc:
+                if exc.errno != errno.EBUSY or time.monotonic() >= until:
+                    raise
+                if stopping or parent.poll(150):
+                    return
+                require(locate(cfg) == target, 'USB identity changed')
+        require(locate(cfg) == target, 'USB identity changed')
+        export = Export(cfg, target, fd)
+        if not stopping and not parent.poll(0):
+            export.serve(lambda: stopping)
+    finally:
+        os.close(fd)  # Cancels outstanding URBs and releases the claim before attach.
+        if detached:
+            try:
+                if locate(cfg) == target and adb.state(target) == 'detached':
+                    adb.run('-t', adb.transport, 'attach')
+                    # Some ADB versions acknowledge attach even when still detached.
+                    for _ in range(10):
+                        time.sleep(.2)
+                        if locate(cfg) != target or adb.state(target) != 'detached':
+                            break
+                    else:
+                        raise ExportError('adb restore not confirmed')
+            except Exception:
+                raise ExportError('adb restore not confirmed') from None
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Exception, KeyboardInterrupt) as exc:
+        message = str(exc) if isinstance(exc, ExportError) else 'USB export failed'
+        if isinstance(exc, OSError):
+            message = 'USB system error %s' % exc.errno
+        try:
+            os.write(2, (message + '\n').encode())
+        except OSError:
+            pass
+        sys.exit(1)

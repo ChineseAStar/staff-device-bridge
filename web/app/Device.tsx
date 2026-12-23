@@ -8,6 +8,7 @@ import {
     type ScreenChange,
 } from "../../shared/admin";
 import { describe, duration, ScreenTimeout } from "./ScreenTimeout";
+import { UsbNotice, usbRestriction } from "./Clients";
 import Terminal from "./Terminal";
 import Mirror from "./Mirror";
 import { KeepAlive } from "./KeepAlive";
@@ -61,56 +62,72 @@ function Profile({ d, submit }: { d: DeviceView; submit: Submit }) {
 }
 function instance(client: ClientView) {
     const group = client.group ? ` · 组 ${client.group}` : "";
-    return `${client.name} · ${client.id.slice(0, 8)}${group}`;
+    return `${client.name} · ${client.id.slice(0, 8)}${group}${client.usb ? " · USB 独占" : ""}`;
 }
 function Independent({ d, data, submit, client }: Props & { client: ClientView }) {
     const assigned = client.devices.includes(d.id);
     const [boot, allow] = useState(client.fastboot.includes(d.id));
-    const canBoot = !d.remote && data.fastbootEnabled;
+    const restriction = client.usb && !assigned && usbRestriction(d, data);
+    if (restriction) return <p>{restriction}</p>;
+    const canBoot =
+        !d.remote && data.fastbootEnabled && (d.state !== "usb" || (client.usb && assigned));
+    const authorize = client.usb ? "允许 USB 独占" : "授权此设备";
     async function assign(remove: boolean) {
         const devices = client.devices.filter(key => key !== d.id);
         const fastboot = client.fastboot.filter(key => key !== d.id);
         if (remove) {
-            if (
-                !confirm(
-                    devices.length
-                        ? "撤销此手机的访问权？"
-                        : "这是该客户端的最后一台手机，撤销后将断开客户端。",
-                )
-            )
-                return;
-            if (!devices.length) return submit({ op: "revoke", client: client.id });
+            let question = "撤销此手机的访问权？";
+            if (!devices.length)
+                question = client.usb
+                    ? "移除最后一台手机？仅清空设备，保留 USB 独占客户端身份。"
+                    : "这是该客户端的最后一台手机，撤销后将断开客户端。";
+            if (!confirm(question)) return;
+            if (!devices.length && !client.usb) return submit({ op: "revoke", client: client.id });
         } else {
             devices.push(d.id);
             if (boot) fastboot.push(d.id);
         }
-        await submit({ op: "assign", client: client.id, devices, fastboot });
+        await submit({ op: "assign", client: client.id, usb: client.usb, devices, fastboot });
     }
     return (
         <>
-            <div>ADB · 已含设备操作权限</div>
-            {(canBoot || boot) && (
+            {!client.usb && <div>ADB · 已含设备操作权限</div>}
+            {(canBoot || client.fastboot.includes(d.id)) && (
                 <label>
                     <input type="checkbox" checked={boot} onChange={e => allow(e.target.checked)} />
                     另允许 Fastboot 查询和重启
                 </label>
             )}
             <div className="actions">
-                <button disabled={!client.online} onClick={() => assign(false)}>
-                    {assigned ? "更新权限" : "授权此设备"}
+                <button
+                    disabled={!client.online || (!assigned && d.state === "usb")}
+                    onClick={() => assign(false)}
+                >
+                    {assigned ? "更新权限" : authorize}
                 </button>
-                {assigned && <button onClick={() => assign(true)}>撤销权限</button>}
+                {assigned && (
+                    <button onClick={() => assign(true)}>
+                        {client.usb ? "移除设备" : "撤销权限"}
+                    </button>
+                )}
             </div>
         </>
     );
 }
-function Permissions({ d, data, submit, occupants }: Props & { occupants: ClientView[] }) {
+function Permissions({
+    d,
+    data,
+    submit,
+    occupants,
+    usbBusy,
+}: Props & { occupants: ClientView[]; usbBusy: boolean }) {
     const owner = occupants.find(c => c.devices.includes(d.id));
     const [id, choose] = useState(owner?.id ?? "");
     const locked = !!data.limited && !!owner;
     const client = locked ? owner : data.clients.find(c => c.id === id);
     const assigned = client && occupants.includes(client);
     const here = client?.devices.includes(d.id);
+    const canExtend = !data.limited && !usbBusy && !client?.usb && here;
     function exclusive(target: ClientView) {
         if (
             confirm(
@@ -132,7 +149,7 @@ function Permissions({ d, data, submit, occupants }: Props & { occupants: Client
             <strong>访问权限</strong>
             {!data.limited && (
                 <>
-                    <small>设备默认共享。入组审批在「客户端」，组权限修改在「权限组」。</small>
+                    <small>普通授权默认共享。入组审批在「客户端」，组权限修改在「权限组」。</small>
                     {data.groups
                         .filter(g => g.devices.includes(d.id))
                         .map(g => (
@@ -151,18 +168,22 @@ function Permissions({ d, data, submit, occupants }: Props & { occupants: Client
                                 {d.exclusive === c.id && " · 独占中"}
                                 {d.exclusive && d.exclusive !== c.id && " · 独占期间暂停"}
                             </small>
-                            {d.exclusive === c.id ? (
-                                <button
-                                    onClick={() =>
-                                        submit({ op: "exclusive", device: d.id, client: null })
-                                    }
-                                >
-                                    解除独占
-                                </button>
-                            ) : (
-                                c.online &&
-                                c.approved && <button onClick={() => exclusive(c)}>临时独占</button>
-                            )}
+                            {!usbBusy &&
+                                !c.usb &&
+                                (d.exclusive === c.id ? (
+                                    <button
+                                        onClick={() =>
+                                            submit({ op: "exclusive", device: d.id, client: null })
+                                        }
+                                    >
+                                        解除独占
+                                    </button>
+                                ) : (
+                                    c.online &&
+                                    c.approved && (
+                                        <button onClick={() => exclusive(c)}>临时独占</button>
+                                    )
+                                ))}
                         </div>
                     ))}
                 </>
@@ -182,7 +203,9 @@ function Permissions({ d, data, submit, occupants }: Props & { occupants: Client
                             <option
                                 key={c.id}
                                 value={c.id}
-                                disabled={!c.online && !occupants.includes(c)}
+                                disabled={
+                                    (d.remote && c.usb) || (!c.online && !occupants.includes(c))
+                                }
                             >
                                 {data.limited ? c.name : instance(c)}
                                 {occupants.includes(c) && " · 已分配"}
@@ -196,6 +219,7 @@ function Permissions({ d, data, submit, occupants }: Props & { occupants: Client
                 <>
                     <small>{client.address} · 请核对 SHA256</small>
                     <code>{client.id}</code>
+                    {client.usb && <UsbNotice client={client} />}
                     {client.group ? (
                         !data.limited &&
                         assigned &&
@@ -206,14 +230,14 @@ function Permissions({ d, data, submit, occupants }: Props & { occupants: Client
                         <p>同一手机已通过其他入口分配，请在原入口管理授权。</p>
                     ) : (
                         <Independent
-                            key={`${client.id}:${here}:${client.fastboot.includes(d.id)}`}
+                            key={`${client.id}:${client.usb}:${here}:${client.fastboot.includes(d.id)}`}
                             d={d}
                             data={data}
                             submit={submit}
                             client={client}
                         />
                     )}
-                    {!data.limited && here && client.online && client.approved && (
+                    {canExtend && client.online && client.approved && (
                         <Extensions
                             key={`${client.id}:${client.fastboot.includes(d.id)}:${JSON.stringify(client.extensions?.[d.id])}`}
                             d={d}
@@ -234,7 +258,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
         c => d.occupants?.includes(c.id) ?? c.devices.includes(d.id),
     );
     const assigned = !!d.allocated || occupants.length > 0;
-    const exclusive = occupants.find(c => c.id === d.exclusive);
+    const exclusive = data.clients.find(c => c.id === d.exclusive);
     const [view, setView] = useState<"view" | "control">();
     const [expanded, expand] = useState(false);
     const [editing, edit] = useState(false);
@@ -249,13 +273,15 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
             setChanging(false);
         }
     }
-    const active = d.state === "device";
+    const usbBusy = d.state === "usb" || !!exclusive?.usb;
+    const active = d.state === "device" && !usbBusy;
     const canMirror = data.mirror && active;
     const control = view === "control";
     const busy = d.controlled && !control;
     let access = assigned ? "已分配" : "未分配";
     if (occupants.length === 1) access += ` · ${occupants[0].name}`;
     if (occupants.length > 1) access = `共享 · ${occupants.length} 个实例`;
+    if (usbBusy && exclusive) access = `USB 独占 · ${exclusive.name} · ${exclusive.id.slice(0, 8)}`;
     function open(mode?: "view" | "control") {
         setView(mode);
         if (!mode) expand(false);
@@ -266,13 +292,16 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
         <article className={"phone" + (expanded ? " expanded" : "")}>
             <div className="row">
                 <strong>{d.alias || d.model || "Android"}</strong>
-                <span className={active ? "tag ok" : "tag"}>{labels[d.state]}</span>
+                <span className={active || d.state === "usb" ? "tag ok" : "tag"}>
+                    {labels[d.state]}
+                    {d.usbMode && (d.usbMode === "adb" ? " · ADB" : " · Fastboot")}
+                </span>
             </div>
             <small>
                 {d.alias && d.model ? d.model + " · " : ""}
                 {d.remote ? "远程 ADB" : "USB"} · {d.serial} · {d.id.slice(0, 8)}
             </small>
-            {batch && d.remote && !data.limited && !expanded && (
+            {batch && d.remote && !usbBusy && !data.limited && !expanded && (
                 <label>
                     <input
                         type="checkbox"
@@ -311,9 +340,9 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                         <span>休眠：{duration(d.screen.timeoutMs)}</span>
                     )}
                     <span>{access}</span>
-                    {exclusive && <span>临时独占 · {exclusive.name}</span>}
+                    {exclusive && !usbBusy && <span>临时独占 · {exclusive.name}</span>}
                     {d.paused && <span>已暂停远程访问</span>}
-                    {d.readiness && <span>{readinessLabels[d.readiness]}</span>}
+                    {!usbBusy && d.readiness && <span>{readinessLabels[d.readiness]}</span>}
                     {d.bootSerial && d.serial !== d.bootSerial && (
                         <span>当前序列号：{d.bootSerial}</span>
                     )}
@@ -386,7 +415,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
             {editing && !expanded && (
                 <div className="manage">
                     <Profile d={d} submit={submit} />
-                    {!data.limited && (
+                    {!data.limited && !usbBusy && (
                         <>
                             {d.remote && <KeepAlive d={d} submit={submit} />}
                             <Compatibility d={d} submit={submit} />
@@ -403,7 +432,13 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                     {data.limited && assigned && !occupants.some(c => c.devices.includes(d.id)) ? (
                         <p>同一手机已通过其他入口分配，请在原入口管理授权。</p>
                     ) : (
-                        <Permissions d={d} data={data} occupants={occupants} submit={submit} />
+                        <Permissions
+                            d={d}
+                            data={data}
+                            occupants={occupants}
+                            usbBusy={usbBusy}
+                            submit={submit}
+                        />
                     )}
                     <div className="actions">
                         <button

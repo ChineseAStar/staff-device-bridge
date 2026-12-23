@@ -4,7 +4,8 @@ import { parseArgs } from "node:util";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP] [--adb-port PORT]
+export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP|--usbip] [--adb-port PORT]
+       staff-device-client usb-receiver --server HOST[:PORT] --slot NAME --uid UID
        staff-device-client logs [--adb-port PORT]
        staff-device-client stop [--adb-port PORT]
        staff-device-client status [--device ID|ADB_ADDRESS] [--json] [--adb-port PORT]
@@ -16,6 +17,7 @@ export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--na
   --group GROUP         Request a permission group. Omit for an independent client.
                         1-64 ASCII letters, digits, dots, hyphens or underscores;
                         start with a letter or digit. The host must approve the request.
+  --usbip               Linux USB slot (or STAFF_DEVICE_USBIP=1); requires Server 0.2.8+ --usbip
   --adb-port PORT       Dedicated local ADB daemon (ANDROID_ADB_SERVER_PORT, default 5037)
   --device ID|ADDRESS   Device ID, unique ID prefix (8+ characters) or loopback ADB address
   --timeout SECONDS     wait-ready deadline (default 180). Select one device if there are several.
@@ -97,7 +99,7 @@ async function readLock(port: number, signal: AbortSignal) {
         snapshot.devices.some(
             d =>
                 typeof d.adb !== "string" ||
-                (d.adb && !isAddress(d.adb)) ||
+                (d.adb && !isAddress(d.adb) && !/^[\w.-]{1,128}$/.test(d.adb)) ||
                 typeof d.active !== "boolean" ||
                 typeof d.status !== "string" ||
                 typeof d.model !== "string" ||

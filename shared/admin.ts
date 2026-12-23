@@ -34,7 +34,16 @@ export interface DeviceView {
     serial: string;
     model: string;
     remote: boolean;
-    state: "device" | "fastboot" | "offline" | "unauthorized" | "checking" | "conflict" | "changed";
+    usbMode?: "adb" | "fastboot";
+    state:
+        | "device"
+        | "usb"
+        | "fastboot"
+        | "offline"
+        | "unauthorized"
+        | "checking"
+        | "conflict"
+        | "changed";
     paused: boolean;
     modes?: ModeSerials;
     bootSerial?: string;
@@ -58,6 +67,7 @@ export interface GroupView extends Grant {
     revision: string;
 }
 export interface ClientView extends Grant {
+    usb?: boolean;
     group?: string;
     persistent: boolean;
     approved: boolean;
@@ -145,7 +155,7 @@ export type Action =
     | { op: "group"; group: string; revision: string; devices: string[]; fastboot: string[] }
     | { op: "deleteGroup"; group: string; revision: string }
     | { op: "exclusive"; device: string; client: string | null }
-    | { op: "assign"; client: string; devices: string[]; fastboot?: string[] }
+    | { op: "assign"; usb?: boolean; client: string; devices: string[]; fastboot?: string[] }
     | { op: "revoke"; client: string }
     | { op: "pause"; device: string; paused: boolean }
     | { op: "profile"; device: string; alias: string; note: string }
@@ -158,6 +168,7 @@ export type Action =
 
 export const labels: Record<DeviceView["state"], string> = {
     device: "在线",
+    usb: "USB 独占中",
     fastboot: "Fastboot",
     offline: "离线",
     unauthorized: "等待手机授权",

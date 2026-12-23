@@ -18,11 +18,17 @@ npx -y staff-device-client@latest --server HOST:9528 --name test-1 --group mobil
 
 `--name` is a display label only (default: hostname). Omitting `--group` always requests independent access, even if the name matches a group. A group request does not grant access by itself. Use 1–64 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit.
 
-Before public release, replace `npx -y staff-device-client@latest` with `npx --offline -y --package ./staff-device-client-0.2.2.tgz staff-device-client` using a verified tarball. Use `--help` / `-h` or `--version` / `-v` without starting ADB.
+Before public release, replace `npx -y staff-device-client@latest` with `npx --offline -y --package ./staff-device-client-0.2.3.tgz staff-device-client` using a verified tarball. Use `--help` / `-h` or `--version` / `-v` without starting ADB.
 
 Before approving a request on the local management page, verify the requested group and compare the **client** fingerprint with the SHA256 printed to stderr. Leave this process running. After approval, use `adb devices` and `adb -s 127.0.0.1:PORT shell`. Each authorized device has a separate loopback address.
 
 Each new identity needs one approval, including when joining an existing group. Group devices and optional USB Fastboot permissions are shared and updated together. Vendor extensions are session-specific and never inherited. Device access is shared by default. The operator may temporarily give one client exclusive access or pause all clients for manual control. These actions can disconnect existing streams without revoking approval; interrupted commands are not replayed.
+
+## Exclusive Linux USB preview (0.2.3, Server 0.2.8+)
+
+Use only verified local builds on isolated, trusted machines. The Docker host must trust the server: its USB/IP stream reaches the host kernel. Load `vhci_hcd`, install `usbip` and `mknod`, and supervise `staff-device-client usb-receiver --server HOST --slot lab1 --uid 1000` as root on that host. Run one receiver per slot. Do not give Docker API access or host privileges to the application.
+
+At container creation use `--user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --device-cgroup-rule='c 189:* rw' -v /dev/staff-device/lab1:/dev/bus/usb:ro -e ADB_LIBUSB=0 -e STAFF_DEVICE_USBIP=1`. Persist separate, private, writable volumes for `STAFF_DEVICE_HOME` and `$HOME/.android` per environment. Never copy the host ADB key. Inside the container run `staff-device-client -d --server HOST` once (same endpoint; use `--usbip` if the environment flag is unset). The USB identity is separate from shared mode; no groups. Compare fingerprints, approve USB access and authorize the container on the phone. Use `adb devices -l` and `fastboot devices` with real serials, not loopback registrations. In USB mode `status` reports the Android serial in `adb`; mounted does not mean authorized. Add or remove devices without restarting the container; clearing all assignments keeps approval. See the [setup and limitations](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md).
 
 ## Persistent client identity
 
