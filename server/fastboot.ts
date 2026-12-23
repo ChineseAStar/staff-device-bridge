@@ -54,7 +54,8 @@ export class Fastboot {
         const { stdout } = await this.invoke(["devices", "-l"], signal);
         const counts = new Map<string, number>();
         for (const line of stdout.split(/\r?\n/)) {
-            const serial = /^([\w.-]+)\s+fastboot(?:\s|$)/.exec(line)?.[1];
+            // The USB interface label can be "Fastboot". Keep the serial case-sensitive.
+            const serial = /^([\w.-]+)\s+fastboot(?:\s|$)/i.exec(line)?.[1];
             if (!validSerial(serial)) continue;
             counts.set(serial, (counts.get(serial) ?? 0) + 1);
         }

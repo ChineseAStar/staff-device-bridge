@@ -154,7 +154,7 @@ npm pack -w packages/server
 npm pack -w packages/client
 
 # 办公电脑
-npx -y --package ./staff-device-server-0.2.6.tgz staff-device-server
+npx -y --package ./staff-device-server-0.2.7.tgz staff-device-server
 
 # 测试环境
 npx --offline -y --package ./staff-device-client-0.2.2.tgz staff-device-client --server HOST:9528 --name test-1

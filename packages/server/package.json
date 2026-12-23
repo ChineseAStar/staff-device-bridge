@@ -1,6 +1,6 @@
 {
     "name": "staff-device-server",
-    "version": "0.2.6",
+    "version": "0.2.7",
     "type": "module",
     "description": "Staff Device Bridge host for sharing Android devices with ADB, Fastboot and a Web console for trusted networks",
     "license": "Apache-2.0",
