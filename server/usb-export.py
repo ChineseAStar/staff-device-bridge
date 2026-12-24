@@ -1,6 +1,7 @@
 """One Linux USB interface, one USB/IP import on stdin/stdout. No listener."""
 
 import ctypes as ct
+from contextlib import suppress
 import errno
 import json
 import os
@@ -44,12 +45,17 @@ def options(line):
     bus = cfg.get('busId')
     require(isinstance(bus, str) and re.fullmatch(r'[0-7][0-9a-f]{7}', bus)
             and not bus.startswith('00'), 'invalid bus ID')
-    require(isinstance(cfg.get('adb'), str) and os.path.isabs(cfg['adb'])
-            and '\0' not in cfg['adb'], 'invalid adb path')
-    require(type(cfg.get('port')) is int and 0 < cfg['port'] <= 65535, 'invalid port')
-    if cfg['mode'] == 'adb' or 'transport' in cfg:
+    # A direct recovery must never run an ADB command or detach another owner.
+    if cfg.get('unclaimed') is True:
+        require(cfg['mode'] == 'adb' and 'transport' not in cfg, 'invalid recovery')
+    elif cfg['mode'] == 'adb':
+        require(isinstance(cfg.get('adb'), str) and os.path.isabs(cfg['adb'])
+                and '\0' not in cfg['adb'], 'invalid adb path')
+        require(type(cfg.get('port')) is int and 0 < cfg['port'] <= 65535, 'invalid port')
         require(type(cfg.get('transport')) is int and 0 < cfg['transport'] < 2**53,
                 'invalid transport')
+    else:
+        require('transport' not in cfg, 'unexpected transport')
     return cfg
 
 
@@ -60,6 +66,7 @@ class Target:
     node: str
     rdev: int
     interface: int
+    driver: Path
     endpoints: tuple
     ids: tuple
 
@@ -115,7 +122,7 @@ def locate(cfg):
             'expected bulk IN and OUT')
     ids = tuple(hex_attr(path, k) for k in ('idVendor', 'idProduct', 'bcdDevice'))
     return Target(path, inode, f'/dev/bus/usb/{bus:03}/{dev:03}', os.makedev(major, minor),
-                  number, tuple(sorted(endpoints)), ids)
+                  number, iface / 'driver', tuple(sorted(endpoints)), ids)
 
 
 class Adb:
@@ -164,6 +171,43 @@ class Adb:
                 'adb transport mismatch')
         return row[1]
 
+    def restore(self, target):
+        # Only this enumeration and the transport we detached may be reattached.
+        # An attach acknowledgement precedes authentication, sometimes by seconds.
+        deadline = time.monotonic() + 6
+        attempts = 0
+        retry_at = 0
+        failure = 'unconfirmed'
+        while time.monotonic() < deadline:
+            failure = 'unconfirmed'
+            try:
+                if target.path.stat().st_ino != target.inode:
+                    return  # A new enumeration belongs to discovery.
+                if locate(self.cfg) == target:
+                    state = self.state(target)
+                    if state == 'device':
+                        if self.run('-t', self.transport, 'shell', 'echo', 'ok').strip() == b'ok':
+                            return
+                    elif state == 'unauthorized':
+                        break
+                    elif state == 'detached':
+                        # A driver link proves occupancy, not which process owns it.
+                        # Never reset USB, force a release or restart the daemon.
+                        failure = 'busy' if target.driver.is_symlink() else 'detached'
+                        if (failure == 'detached' and attempts < 2 and time.monotonic() >= retry_at
+                                and locate(self.cfg) == target):
+                            attempts += 1
+                            failure = 'unconfirmed'
+                            retry_at = time.monotonic() + 2
+                            self.run('-t', self.transport, 'attach')
+            except (OSError, ExportError, subprocess.SubprocessError):
+                # A reset can briefly hide the node or the tracker row. Check the
+                # original identity again on the next poll, not just the port.
+                if not target.path.exists():
+                    return
+            time.sleep(.2)
+        raise ExportError('adb restore not confirmed: ' + failure)
+
 
 def usb_string(text):
     data = text.encode('utf-16le')
@@ -193,8 +237,15 @@ class Urb(ct.Structure):
                 ('error_count', ct.c_int), ('signr', ct.c_uint), ('context', ct.c_void_p)]
 
 
+class BulkRead(ct.Structure):
+    _fields_ = [('endpoint', ct.c_uint), ('length', ct.c_uint), ('timeout_ms', ct.c_uint),
+                ('buffer', ct.c_void_p)]
+
+
+BULK = 0xc0005502 | ct.sizeof(BulkRead) << 16
 DROP_PRIVILEGES = 0x4004551e
 CLAIM_INTERFACE = 0x8004550f
+RELEASE_INTERFACE = 0x80045510
 SUBMIT_URB = 0x8000550a | ct.sizeof(Urb) << 16
 DISCARD_URB = 0x550b
 REAP_URB = 0x4000550d | ct.sizeof(ct.c_void_p) << 16
@@ -317,6 +368,31 @@ class Export:
             self.reply(3, seq, -errno.EPIPE if result is None else 0, len(data), data)
         return 48
 
+    def drain_adb(self):
+        # A disconnect can split an ADB reply between its header and payload.
+        # Don't leave that payload for the next host to interpret as a header.
+        # Only read the old session's bulk IN, while we still own this interface.
+        if self.fastboot:
+            return
+        for urb in self.pending.values():
+            if not urb.cancelled:
+                try:
+                    ioctl(self.fd, DISCARD_URB, urb)
+                except OSError as exc:
+                    if exc.errno != errno.EINVAL:  # Completion may already be queued.
+                        raise
+        buf = ct.create_string_buffer(65536)
+        endpoint = next(ep for ep in self.target.endpoints if ep & 0x80)
+        request = BulkRead(endpoint, len(buf), 40, ct.addressof(buf))
+        until = time.monotonic() + .2
+        while time.monotonic() < until:
+            try:
+                ioctl(self.fd, BULK, request)
+            except OSError as exc:
+                if exc.errno == errno.ETIMEDOUT:  # Quiet endpoint.
+                    return
+                raise
+
     def serve(self, stopped):
         poll = select.poll()
         os.set_blocking(1, False)
@@ -377,8 +453,8 @@ def main():
     if stopping or parent.poll(0):
         return
     target = locate(cfg)
-    adb = Adb(cfg) if cfg['mode'] == 'adb' else None
-    detached = False
+    adb = Adb(cfg) if 'transport' in cfg else None
+    detached = claimed = False
     fd = os.open(target.node, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
@@ -407,8 +483,11 @@ def main():
         while True:
             try:
                 ioctl(fd, CLAIM_INTERFACE, ct.c_uint(target.interface))
+                claimed = True
                 break
             except OSError as exc:
+                if exc.errno == errno.EBUSY and cfg.get('unclaimed'):
+                    raise ExportError('USB interface busy') from None
                 if exc.errno != errno.EBUSY or time.monotonic() >= until:
                     raise
                 if stopping or parent.poll(150):
@@ -417,22 +496,19 @@ def main():
         require(locate(cfg) == target, 'USB identity changed')
         export = Export(cfg, target, fd)
         if not stopping and not parent.poll(0):
-            export.serve(lambda: stopping)
-    finally:
-        os.close(fd)  # Cancels outstanding URBs and releases the claim before attach.
-        if detached:
             try:
-                if locate(cfg) == target and adb.state(target) == 'detached':
-                    adb.run('-t', adb.transport, 'attach')
-                    # Some ADB versions acknowledge attach even when still detached.
-                    for _ in range(10):
-                        time.sleep(.2)
-                        if locate(cfg) != target or adb.state(target) != 'detached':
-                            break
-                    else:
-                        raise ExportError('adb restore not confirmed')
-            except Exception:
-                raise ExportError('adb restore not confirmed') from None
+                export.serve(lambda: stopping)
+            finally:
+                # Unplugging also ends the session, but leaves no endpoint to drain.
+                with suppress(OSError):
+                    export.drain_adb()
+    finally:
+        if claimed:
+            with suppress(OSError):  # Close still drops an unplugged device's claim.
+                ioctl(fd, RELEASE_INTERFACE, ct.c_uint(target.interface))
+        os.close(fd)
+        if detached:
+            adb.restore(target)
 
 
 if __name__ == '__main__':

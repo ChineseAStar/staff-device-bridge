@@ -35,6 +35,15 @@ export class Access {
         }
         if (data?.version !== 1 || !Array.isArray(data.groups) || !Array.isArray(data.members))
             throw Error("无效的授权记录");
+        // USB grants keep the ID used by wait-ready across a Server restart.
+        // Restore these entries first: a shared grant may reference the same phone.
+        for (const row of data.members) {
+            if (row?.usb !== true || !Array.isArray(row.targets)) continue;
+            for (const target of row.targets) {
+                if (target?.deviceId !== undefined)
+                    this.devices.restore(target.serial, target.hardware, target.deviceId);
+            }
+        }
         for (const row of data.groups) {
             if (!validGroup(row?.name) || this.groups.has(row.name) || row.usb !== undefined)
                 throw Error("权限组无效或重复");
@@ -102,11 +111,12 @@ export class Access {
         }
         return { devices, fastboot };
     }
-    private targets(grant: Grant) {
+    private targets(grant: Grant, usb = false) {
         return grant.devices.map(id => {
             const d = this.devices.entries.get(id);
             if (!d?.hardware) throw Error("找不到已授权的设备");
             return {
+                deviceId: usb ? d.id : undefined,
                 serial: d.serial,
                 hardware: d.hardware,
                 fastboot: grant.fastboot.includes(id),
@@ -122,7 +132,7 @@ export class Access {
                 name: m.name,
                 group: m.group,
                 usb: m.usb,
-                targets: m.personal && this.targets(m.personal),
+                targets: m.personal && this.targets(m.personal, m.usb),
             })),
         };
         const temp = `${this.path}.${randomUUID()}.tmp`;

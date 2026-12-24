@@ -6,7 +6,7 @@ A standalone Node.js 24+ client for [Staff Device Bridge](https://github.com/Chi
 
 **Protocol v2 requires Client 0.2.1+ and Server 0.2.3+.** Device protocol v2 uses TCP (default port 9528) and is incompatible with v1. TLS, certificates, `--pin` and `--show-pin` are no longer supported. Neither side automatically reads, migrates or deletes old certificate or `.pin` files.
 
-After checking the publisher and release, choose one command in a dedicated environment:
+For **shared mode**, check the publisher and release, then choose one command in a dedicated environment:
 
 ```sh
 # Independent client
@@ -26,20 +26,27 @@ Each new identity needs one approval, including when joining an existing group. 
 
 ## Exclusive Linux USB preview (0.2.3, Server 0.2.8+)
 
-Use only verified local builds on isolated, trusted machines. The Docker host must trust the server: its USB/IP stream reaches the host kernel. Load `vhci_hcd`, install `usbip` and `mknod`, and supervise `staff-device-client usb-receiver --server HOST --slot lab1 --uid 1000` as root on that host. Run one receiver per slot. Do not give Docker API access or host privileges to the application.
+Use the verified local Client package on both the Docker host and in the container, not `@latest`. Check the trusted `SHA256SUMS` first. Use isolated, trusted machines only. The Docker host must trust the server: its USB/IP stream reaches the host kernel. Load `vhci_hcd`, install `usbip` and `mknod`, and supervise `staff-device-client usb-receiver --server HOST --slot lab1 --uid 1000` as root on that host. Wait for the receiver to be ready before starting the container. Use a separate slot per environment; the UID must match the container user. Do not give Docker API access or host privileges to the application.
 
-At container creation use `--user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --device-cgroup-rule='c 189:* rw' -v /dev/staff-device/lab1:/dev/bus/usb:ro -e ADB_LIBUSB=0 -e STAFF_DEVICE_USBIP=1`. Persist separate, private, writable volumes for `STAFF_DEVICE_HOME` and `$HOME/.android` per environment. Never copy the host ADB key. Inside the container run `staff-device-client -d --server HOST` once (same endpoint; use `--usbip` if the environment flag is unset). The USB identity is separate from shared mode; no groups. Compare fingerprints, approve USB access and authorize the container on the phone. Use `adb devices -l` and `fastboot devices` with real serials, not loopback registrations. In USB mode `status` reports the Android serial in `adb`; mounted does not mean authorized. Add or remove devices without restarting the container; clearing all assignments keeps approval. See the [setup and limitations](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md).
+At container creation use `--user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --device-cgroup-rule='c 189:* rw' -v /dev/staff-device/lab1:/dev/bus/usb:ro -e ADB_LIBUSB=0 -e STAFF_DEVICE_USBIP=1`. Persist separate, private, writable volumes for `STAFF_DEVICE_HOME` and `$HOME/.android` per environment. Never copy the host ADB key. Inside the container run `staff-device-client -d --server HOST` once (same endpoint; use `--usbip` if the environment flag is unset). The USB identity is separate from shared mode; no groups. Compare fingerprints, approve USB access and authorize the container on the phone. Use `adb devices -l` and `fastboot devices` with real serials, not loopback registrations. In USB mode `status` reports the Android serial in `adb`; mounted does not mean authorized. Add or remove devices without restarting the container; clearing all assignments keeps approval. Only revoking the identity removes it. See the [setup and limitations](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md).
+
+In USB mode only, `-d` supervises the client worker. The reported PID belongs to the worker and changes on restart. After a successful startup, unexpected worker exits trigger a restart after two seconds, at most three times in 60 seconds. Startup failure, `stop` (including during the delay), SIGINT, SIGTERM and a received revocation do not trigger a restart. Recovery rechecks the current assignment and does not replay commands. If the supervisor, receiver or container exits, restart it externally. Use the foreground client without `-d` under an external process manager.
+
+For acceptance, use the device ID from `staff-device-client status --json` with `staff-device-client wait-ready --device ID --timeout 180`. Use the matching real USB serial with `adb -s SERIAL shell echo ok` and `adb -s SERIAL shell pm path android`. For Fastboot, use the verified serial for that mode, not `fastboot connect`.
+
+To return one phone, unassign it. To return all, run `staff-device-client stop` in the container and confirm the Android devices and shells on the phone host before stopping that slot’s receiver. Keep both private volumes. To resume shared mode, omit `--usbip`, unset `STAFF_DEVICE_USBIP` and use a separately approved shared identity.
 
 ## Persistent client identity
 
 The server sends a fresh random challenge for each connection. The client signs the challenge and the connection request together with its Ed25519 private key.
 
-Keep the existing `*.key` files in `STAFF_DEVICE_HOME/client` (default `~/.staff-device/client`) to retain the same fingerprint and permissions across upgrades and restarts. Each combination of server address (hostname or IP plus port), local ADB port and group (including no group) has its own key. Renaming the client does not change it. A missing file creates a new identity that needs approval. If the key cannot be loaded or saved, startup fails rather than using a temporary identity. The server decides what access is authorized.
+Keep the existing `*.key` files in `STAFF_DEVICE_HOME/client` (default `~/.staff-device/client`) to retain the same fingerprint and permissions across upgrades and restarts. Each combination of server address (hostname or IP plus port), local ADB port and scope (USB, independent shared access or a named group) has its own key. Renaming the client does not change it. A missing file creates a new identity that needs approval. If the key cannot be loaded or saved, startup fails rather than using a temporary identity. The server decides what access is authorized.
 
 Use one client per ADB server (`--adb-port` or `ANDROID_ADB_SERVER_PORT`, default 5037). Do not use a shared ADB server, a public template with untrusted users, or the host ADB server that manages the physical devices. Anyone with shell access to this execution environment can operate the approved phones. The client does not block other network paths or remove existing devices.
 
 ## Non-interactive container startup and stop
 
+The `@latest` examples below are for shared mode. For USB, use the verified local client and select devices by ID.
 Mount a private, writable volume at `STAFF_DEVICE_HOME` (default `~/.staff-device`) for each client environment. Restrict access to the runtime account. **Never bake identity files into an image or share them between containers**: anyone with a copy can act as that client.
 
 Start once at container initialization, not on every shell invocation. If your runtime keeps background processes alive, use `-d` / `--daemon` (Client 0.2.2+):
@@ -95,9 +102,9 @@ npx -y staff-device-client@latest wait-ready --timeout 180 --device 127.0.0.1:PO
 }
 ```
 
-`online` and `status` come from the server; `adbOnline` confirms the local bridge and ADB. Per-device `ready` describes current readiness independent of `--after-boot`. Missing `model`, `adb` or `bootId` is an empty string; missing `status` is `unknown`.
+The JSON example shows shared mode, where `online` and `status` come from the server. In USB mode these describe the container mount and local probes, and `adb` is the Android USB serial while mounted. `adbOnline` also requires local ADB to report `device`. Per-device `ready` describes current readiness independent of `--after-boot`. Missing `model`, `adb` or `bootId` is an empty string; missing `status` is `unknown`.
 
-## Device modes and extensions
+## Shared mode: device modes and extensions
 
 Optional Fastboot recovery requires explicit permission per USB phone (individual or group) and `fastboot` with TCP registration support (PATH or `FASTBOOT_PATH`). Use `fastboot devices`, then `fastboot -s tcp:127.0.0.1:PORT getvar product`. The bridge supports `getvar`, `reboot`, and `reboot bootloader`, not flashing. Registration uses the local user profile, not the ADB server port. Do not share this profile between test environments.
 

@@ -106,6 +106,14 @@ export class Profiles {
     get(serial: string) {
         return this.profiles.get(serial);
     }
+    // A saved USB grant cannot reuse the ID of an offline multi-mode profile.
+    acceptsId(serial: string, id: string) {
+        if (typeof id !== "string" || !deviceId.test(id)) return false;
+        for (const [primary, profile] of this.profiles) {
+            if (profile.id === id) return primary === serial;
+        }
+        return true;
+    }
     primary(serial: string) {
         return this.owners.get(serial) ?? serial;
     }

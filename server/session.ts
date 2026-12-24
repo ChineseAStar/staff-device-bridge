@@ -365,6 +365,7 @@ export class Sessions {
             writeMessage(lease.control, {
                 v: protocolVersion,
                 state: lease.approved ? "approved" : "pending",
+                usbFeedback: lease.usb ? true : undefined,
                 usb: lease.usb
                     ? lease.devices.flatMap(id => this.usbTarget(lease, id) ?? [])
                     : undefined,
@@ -490,17 +491,33 @@ export class Sessions {
                     expires: approved ? Infinity : Date.now() + 300000,
                 };
                 this.leases.set(id, lease);
+                // Expire a silent USB owner before its client starts reconnecting.
+                // Only complete inbound heartbeats count, not our outbound updates.
                 let lastBeat = Date.now();
-                const check = setInterval(() => {
-                    if (Date.now() - lastBeat > 20000) socket.destroy();
-                }, 5000);
+                const check = setInterval(
+                    () => {
+                        if (Date.now() - lastBeat > (usb ? 15000 : 20000)) socket.destroy();
+                    },
+                    usb ? 1000 : 5000,
+                );
+                // A newline is a legacy heartbeat; USB clients may include a bounded
+                // status snapshot. TCP can split or coalesce either with the final EOT.
+                let partial = "";
                 socket.on("data", chunk => {
-                    // EOT is only valid on the authenticated control socket of this lease.
-                    if (this.leases.get(id) === lease && /^\n*\x04$/.test(chunk.toString())) {
+                    if (this.leases.get(id) !== lease) return socket.destroy();
+                    const lines = (partial + chunk.toString()).split("\n");
+                    partial = lines.pop()!;
+                    for (const line of lines) {
+                        if (line) {
+                            if (!usb || line.length > 4096 || !this.usb?.feedback(id, line))
+                                return socket.destroy();
+                        }
+                        lastBeat = Date.now();
+                    }
+                    if (partial === "\x04") {
                         this.disconnect(lease);
                         this.sync();
-                    } else if (!/^\n+$/.test(chunk.toString())) socket.destroy();
-                    else lastBeat = Date.now();
+                    } else if (partial && (!usb || partial.length > 4096)) socket.destroy();
                 });
                 socket.once("close", () => {
                     clearInterval(check);

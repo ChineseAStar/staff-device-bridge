@@ -26,7 +26,13 @@ function matches(filter: Filter, d: DeviceView) {
         case "空闲":
             return online && !used && !d.paused;
         case "异常":
-            return !online;
+            return (
+                !online ||
+                (!!d.usbReturn && d.usbReturn !== "pending") ||
+                d.usbStatus === "unauthorized" ||
+                d.usbStatus === "offline" ||
+                d.usbStatus === "unavailable"
+            );
         case "USB":
             return !d.remote;
         case "远程 ADB":

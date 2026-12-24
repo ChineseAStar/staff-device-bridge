@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
     labels,
+    usbReturnLabels,
     type Action,
     type Dashboard,
     type Activity,
@@ -16,7 +17,7 @@ import {
 import type { Devices } from "./devices.js";
 import type { Sessions } from "./session.js";
 import type { ToolSettings } from "./settings.js";
-import { readinessLabels } from "../shared/checks.js";
+import { readinessLabels, usbStatusLabels } from "../shared/checks.js";
 import { Screens } from "./screen.js";
 import { runShell } from "./shell.js";
 import { mirror } from "./mirror.js";
@@ -83,8 +84,12 @@ export function admin(
         for (const d of devices.entries.values()) {
             const owners = d.hardware ? grants.get(d.hardware) : undefined;
             const mode = sessions.usb?.view(d.id);
+            const usbStatus = sessions.usb?.status(d.id);
+            const handback = sessions.usb?.returnState(d.id);
             const status = [
                 mode ? `${labels.usb} · ${mode === "adb" ? "ADB" : "Fastboot"}` : labels[d.state],
+                usbStatus && usbStatusLabels[usbStatus],
+                handback && usbReturnLabels[handback],
                 !mode && d.readiness && readinessLabels[d.readiness],
                 owners && `授权 ${owners.occupants.length} 个客户端`,
                 owners?.exclusive && `独占 ${owners.exclusive.slice(0, 8)}`,
@@ -441,6 +446,8 @@ export function admin(
                             ...d,
                             state: usbMode ? "usb" : d.state,
                             usbMode,
+                            usbStatus: sessions.usb?.status(d.id),
+                            usbReturn: sessions.usb?.returnState(d.id),
                             screen: sessions.usbBusy(d.id)
                                 ? undefined
                                 : screens.view(d, req.headers["x-admin-active"] === "1"),

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
     labels,
+    usbReturnLabels,
     type Action,
     type ClientView,
     type Dashboard,
@@ -12,7 +13,7 @@ import { UsbNotice, usbRestriction } from "./Clients";
 import Terminal from "./Terminal";
 import Mirror from "./Mirror";
 import { KeepAlive } from "./KeepAlive";
-import { readinessLabels } from "../../shared/checks";
+import { readinessLabels, usbStatusLabels } from "../../shared/checks";
 import { Compatibility, Identity, Extensions } from "./Compatibility";
 
 type Submit = (action: Action) => Promise<boolean>;
@@ -342,6 +343,12 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                     <span>{access}</span>
                     {exclusive && !usbBusy && <span>临时独占 · {exclusive.name}</span>}
                     {d.paused && <span>已暂停远程访问</span>}
+                    {d.usbReturn && <span>{usbReturnLabels[d.usbReturn]}</span>}
+                    {d.usbMode && (
+                        <span>
+                            {d.usbStatus ? usbStatusLabels[d.usbStatus] : "等待容器确认挂载"}
+                        </span>
+                    )}
                     {!usbBusy && d.readiness && <span>{readinessLabels[d.readiness]}</span>}
                     {d.bootSerial && d.serial !== d.bootSerial && (
                         <span>当前序列号：{d.bootSerial}</span>

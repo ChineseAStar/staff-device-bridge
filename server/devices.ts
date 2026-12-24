@@ -14,6 +14,7 @@ interface Entry extends Omit<DeviceView, "occupants"> {
     bootId?: string;
     inspection?: AbortController;
     adbSeen?: boolean;
+    adbListed?: boolean;
     features: string;
     hardware?: string;
     retry: number;
@@ -127,9 +128,9 @@ export class Devices {
             }),
         );
     }
-    private register(serial: string, remote: boolean) {
+    private register(serial: string, remote: boolean, savedId?: string) {
         const item: Entry = {
-            id: (!remote && this.profiles.get(serial)?.id) || randomUUID(),
+            id: (!remote && this.profiles.get(serial)?.id) || savedId || randomUUID(),
             remote,
             connection: remote ? { ...this.remotes.policy(serial), reconnects: 0 } : undefined,
             serial,
@@ -145,19 +146,25 @@ export class Devices {
     }
     // Resolve a stored grant only to its original, pinned connection. A USB phone
     // may not yet be enumerated when the service starts. TCP must still be registered.
-    restore(serial: string, hardware: string) {
+    restore(serial: string, hardware: string, savedId?: string) {
         if (
             !validSerial(hardware) ||
             typeof serial !== "string" ||
             this.profiles.primary(hardware) !== hardware
         )
             throw Error("授权中的设备标识无效");
+        if (
+            savedId !== undefined &&
+            (serial !== hardware || !this.profiles.acceptsId(serial, savedId))
+        )
+            throw Error("USB 授权的设备编号无效");
         let entry = [...this.entries.values()].find(d => d.serial === serial);
         if (!entry && serial === hardware) {
-            entry = this.register(serial, false);
+            if (savedId && this.entries.has(savedId)) throw Error("USB 授权的设备编号重复");
+            entry = this.register(serial, false, savedId);
             entry.hardware = hardware;
         }
-        if (!entry || entry.hardware !== hardware)
+        if (!entry || entry.hardware !== hardware || (savedId && savedId !== entry.id))
             throw Error("授权与原设备身份不符，请检查远程登记和档案");
         return entry.id;
     }
@@ -382,6 +389,7 @@ export class Devices {
         for (const entry of this.entries.values()) {
             const matches = byDevice.get(entry.serial) ?? [];
             const row = matches[0];
+            entry.adbListed = !!row;
             const transport = Number(row?.transportId);
             const boot = entry.remote ? [] : (boots.get(entry.serial) ?? []);
             if (

@@ -2,6 +2,7 @@ import { randomInt } from "node:crypto";
 import type { Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { adb } from "../../../shared/adb.js";
+import type { UsbStatus } from "../../../shared/checks.js";
 import { probe } from "../../../shared/adb-checks.js";
 import { messages, type Attached, type UsbTarget } from "../../../shared/wire.js";
 
@@ -13,7 +14,8 @@ interface Mount {
     target: UsbTarget;
     socket: Socket;
     mounted: boolean;
-    status: string;
+    bus: string;
+    status: UsbStatus;
     bootId?: string;
 }
 
@@ -23,6 +25,7 @@ export class UsbClient {
         private port: number,
         private open: (device: string, ready: (stream: Socket) => void) => Socket,
         private log: (message: string) => void,
+        private changed: () => void,
     ) {}
 
     sync(devices: Attached[], targets: UsbTarget[] | undefined) {
@@ -56,11 +59,12 @@ export class UsbClient {
                 messages(stream, input => {
                     if (mount.mounted || !same(input as UsbTarget, target)) return stream.destroy();
                     mount.mounted = true;
+                    this.changed();
                     this.log(`USB ${mode} mounted [${id.slice(0, 8)}]`);
                     if (mode === "adb") void this.monitor(mount, controller.signal);
                 });
             });
-            const mount: Mount = { target, socket, mounted: false, status: "waiting" };
+            const mount: Mount = { target, socket, bus, mounted: false, status: "mounted" };
             this.mounts.set(id, mount);
             // Retry on the next control update, never from stale cached grants.
             socket.once("close", () => {
@@ -79,6 +83,7 @@ export class UsbClient {
 
     private async monitor(mount: Mount, signal: AbortSignal) {
         while (!signal.aborted) {
+            const previous = mount.status;
             try {
                 const rows = (await adb(this.port, "devices", "-l"))
                     .split("\n")
@@ -99,17 +104,27 @@ export class UsbClient {
                     mount.status = result.readiness;
                     mount.bootId = result.bootId;
                 } else {
-                    mount.status = row?.[1] === "unauthorized" ? "unauthorized" : "waiting";
+                    mount.status = row?.[1] === "unauthorized" ? "unauthorized" : "offline";
                     mount.bootId = undefined;
                 }
             } catch {
-                mount.status = "waiting";
+                mount.status = "unavailable";
                 mount.bootId = undefined;
             }
-            await delay(mount.status === "ready" ? 30000 : 3000, undefined, { signal }).catch(
+            if (!signal.aborted && previous !== mount.status) this.changed();
+            await delay(mount.status === "ready" ? 10000 : 3000, undefined, { signal }).catch(
                 () => {},
             );
         }
+    }
+
+    feedback() {
+        const reports = [];
+        for (const [id, mount] of this.mounts) {
+            if (mount.mounted && !mount.socket.destroyed)
+                reports.push({ id, bus: mount.bus, status: mount.status });
+        }
+        return JSON.stringify(reports) + "\n";
     }
 
     view(id: string) {

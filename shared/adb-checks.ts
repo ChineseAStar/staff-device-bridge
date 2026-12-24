@@ -66,10 +66,22 @@ IFS= read -r id < /proc/sys/kernel/random/boot_id && printf 'boot_id:%s\\n' "$id
 boot=$(getprop sys.boot_completed) && [ "$boot" = 1 ] && echo boot || ${failed}
 path=$(pm path android) || path=
 case "$path" in package:/?*.apk) echo package;; *) ${failed};; esac
-user=$(cmd activity get-current-user) || exit
-case "$user" in ''|*[!0-9]*) exit;; esac
-state=$(cmd activity get-started-user-state "$user") || exit
-current=$(cmd activity get-current-user) && [ "$current" = "$user" ] || exit
+# Android 7 lacks the activity shell queries. Filter its user state on the phone.
+case "$(getprop ro.build.version.sdk)" in
+    24|25)
+        user=$(am get-current-user) || exit
+        case "$user" in ''|*[!0-9]*) exit;; esac
+        state=$(dumpsys activity processes | sed -n "s/^ *User #$user: state=//p") || exit
+        current=$(am get-current-user) || exit
+        ;;
+    *)
+        user=$(cmd activity get-current-user) || exit
+        case "$user" in ''|*[!0-9]*) exit;; esac
+        state=$(cmd activity get-started-user-state "$user") || exit
+        current=$(cmd activity get-current-user) || exit
+        ;;
+esac
+[ "$current" = "$user" ] || exit
 case "$state" in RUNNING_UNLOCKED|RUNNING_LOCKED) echo "$state";; esac`;
     const result = await request(port, transport, signal, script);
     const lines = result?.split("\n") ?? [];

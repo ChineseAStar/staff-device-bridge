@@ -30,6 +30,7 @@ export type Update = {
     state: "pending" | "approved" | "revoked";
     devices: Attached[];
     usb?: UsbTarget[];
+    usbFeedback?: true;
 };
 export const fingerprint = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 // One random challenge per TCP connection. Sign the complete request, including

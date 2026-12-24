@@ -12,7 +12,7 @@ import { once } from "node:events";
 import pkg from "../package.json" with { type: "json" };
 import { adb, portNumber } from "../../../shared/adb.js";
 import { clientIdentity, enableStop, requestStop } from "./local.js";
-import { backgroundLog, launch, showLogs } from "./background.js";
+import { backgroundLog, launch, showLogs, superviseUsb } from "./background.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     fastbootPrefix,
@@ -119,10 +119,19 @@ if (options.receiver) {
     // Keep the receiver in the foreground. Do not start a host ADB daemon.
     process.exit(0);
 }
+const supervised = daemon && usbip;
 if (daemon) {
     if (!process.send || !process.env.STAFF_DEVICE_LAUNCHER) process.exit(await launch(adbPort));
     if (process.env.STAFF_DEVICE_LAUNCHER !== String(process.ppid)) process.exit(1);
     delete process.env.STAFF_DEVICE_LAUNCHER;
+    if (supervised && process.env.STAFF_DEVICE_USB_WORKER !== "1") {
+        try {
+            process.exit(await superviseUsb(adbPort));
+        } catch (error) {
+            failStartup(`USB background startup failed: ${(error as Error).message}`);
+        }
+    }
+    delete process.env.STAFF_DEVICE_USB_WORKER;
 }
 function failStartup(error: string): never {
     if (daemon && process.connected) process.send?.({ error });
@@ -134,7 +143,7 @@ function log(message: string) {
     try {
         backgroundLog(adbPort, message);
     } catch {
-        if (process.connected)
+        if (process.connected && !control)
             failStartup("Cannot write private background log. Check STAFF_DEVICE_HOME/client.");
         // A full log volume must not interrupt a running device session.
     }
@@ -149,7 +158,7 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
         env: { ...process.env, ANDROID_SERIAL: undefined, FASTBOOT_DEVICE: undefined },
     });
 }
-const usb = usbip ? new UsbClient(adbPort, open, log) : undefined;
+const usb = usbip ? new UsbClient(adbPort, open, log, sendUsbStatus) : undefined;
 const listeners = new Map<string, Endpoint>();
 let control: Socket | undefined;
 let latest: Update | undefined;
@@ -328,7 +337,12 @@ function update(input: unknown) {
     )
         throw Error("Invalid server state");
     usb?.sync(devices, (input as Update).usb);
-    latest = { v, state, devices };
+    latest = {
+        v,
+        state,
+        devices,
+        usbFeedback: (input as Update).usbFeedback === true ? true : undefined,
+    };
     lastUpdate = Date.now();
     if (usb) {
         report(
@@ -364,17 +378,29 @@ function update(input: unknown) {
         endpoint.setOnline(online);
     }
 }
+function sendUsbStatus() {
+    if (usb && latest?.usbFeedback && !stopping && control?.writable) control.write(usb.feedback());
+}
 function dial() {
     if (stopping) return;
     const socket = open(usb ? usbControl : null, stream => {
         lastUpdate = Date.now();
-        messages(stream, update);
+        // A challenge alone isn't a lease. The remote may still be draining a
+        // previous session and some proxies do not propagate its close promptly.
+        const first = usb && setTimeout(() => stream.destroy(), 6000);
+        messages(stream, input => {
+            clearTimeout(first);
+            update(input);
+        });
         const beat = setInterval(() => {
             if (stopping) return;
             if (Date.now() - lastUpdate > 20000) stream.destroy();
             else stream.write("\n");
         }, 5000);
-        stream.once("close", () => clearInterval(beat));
+        stream.once("close", () => {
+            clearTimeout(first);
+            clearInterval(beat);
+        });
     });
     control = socket;
     socket.once("close", () => {
@@ -466,13 +492,15 @@ const encoded = publicKey.export({ format: "der", type: "spki" });
 const key = encoded.toString("base64");
 process.on("SIGTERM", () => void stop(0));
 process.on("SIGINT", () => void stop(0));
-await enableStop(adbPort, reply => void stop(0, reply)).catch(() => {
-    if (daemon)
-        failStartup("Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions.");
-    console.error(
-        "Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions or use SIGTERM.",
-    );
-});
+if (supervised) process.once("disconnect", () => void stop(0));
+else
+    await enableStop(adbPort, reply => void stop(0, reply)).catch(() => {
+        if (daemon)
+            failStartup("Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions.");
+        console.error(
+            "Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions or use SIGTERM.",
+        );
+    });
 if (usb) {
     if (!lstatSync(receiverPath, { throwIfNoEntry: false })?.isSocket())
         failStartup("Mount the dedicated USB receiver slot at /dev/bus/usb first.");
@@ -502,6 +530,6 @@ if (daemon) {
     if (!process.connected) await stop(1);
     process.send!({ fingerprint: clientFingerprint }, (error: Error | null) => {
         if (error) void stop(1);
-        else if (process.connected) process.disconnect();
+        else if (!supervised && process.connected) process.disconnect();
     });
 }

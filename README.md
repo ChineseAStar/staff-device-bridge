@@ -4,6 +4,8 @@
 
 ## 快速开始
 
+以下命令用于**普通共享**。需要真实 USB 序列号时，直接看下方「Linux USB 独占预览」，不要使用共享模式的 `@latest` 命令。
+
 **仅限可信、隔离的网络，绝不直接暴露到公网。** 设备连接、管理页和手机投屏均不验证服务器身份，也不提供传输加密。管理密码、令牌、设备命令和投屏内容都可能在传输途中被查看或篡改。
 
 **协议 v2 要求 Server 0.2.3+ 和 Client 0.2.1+。** 设备协议 v2 使用 TCP（默认端口 9528），与 v1 不兼容。两端不再使用 TLS 或证书，已移除客户端的 `--pin` 和服务端的 `--show-pin`。程序不会自动读取、迁移或删除旧证书文件或 `.pin` 文件。保留原客户端私钥和服务端配置即可沿用已有权限和管理密码。
@@ -24,7 +26,7 @@ npx -y staff-device-client@latest --server 192.168.1.100:9528 --group android-te
 
 首次登录用 Server 运行账号读取 `~/.staff-device/admin-password.txt`，已设置密码的用户继续使用原密码。只分享 `Client:` 命令。客户端不会弹出确认框，仍需在管理页核对申请并批准，之后在测试环境使用 `adb devices` 查看设备。两端均支持 `--help` / `-h`、`--version` / `-v`。
 
-### Docker 初始化脚本
+### Docker 初始化脚本（共享模式）
 
 Client 0.2.2 起，容器有其他主进程时可用 `-d`（`--daemon`）在后台启动一次，无需 `nohup` 或 `&`。`-y` 让 npx 无需安装确认。使用镜像内同一个运行账号，为每个执行环境单独挂载私有、可写的 `STAFF_DEVICE_HOME` 持久卷（默认 `~/.staff-device`）。**不要把身份文件打进镜像或让多个容器共用一个卷**，持有私钥就能以该客户端身份接入。只需独立授权时删掉示例中的 `--group android-test`。
 
@@ -46,26 +48,46 @@ npx -y staff-device-client@latest stop
 
 Server 为每个连接生成随机挑战。Client 用原有的 Ed25519 私钥对挑战和接入请求一起签名。审批时核对的是客户端公钥指纹。
 
-私钥保存在 `STAFF_DEVICE_HOME/client/*.key`，按服务端主机名或 IP 和端口、本地 ADB 端口、组名（或不分组）分别保存。相同组合保留原文件即可在重启后恢复已批准的权限；切换组合使用对应身份。只改 `--name` 不改变身份。新容器没有原文件会生成新身份，必须重新审批；密钥损坏或无法读写时不会退回临时身份。
+私钥保存在 `STAFF_DEVICE_HOME/client/*.key`，按服务端主机名或 IP 和端口、本地 ADB 端口、接入范围（USB 独占、独立共享或指定权限组）分别保存。相同组合保留原文件即可在重启后恢复已批准的权限；切换组合使用对应身份。只改 `--name` 不改变身份。新容器没有原文件会生成新身份，必须重新审批；密钥损坏或无法读写时不会退回临时身份。
 
 ## Linux USB 独占预览（Server 0.2.8 / Client 0.2.3）
 
-需要真实 USB 序列号、`adb -d` 或原生 Fastboot 时使用。默认仍为原来的共享模式。**预览版先使用核验过的本地包**（打包命令见下文），以下假设已安装相应版本。只用于专用、相互信任的隔离环境：接收机会把对端数据交给 Linux USB 内核驱动，协议不验证服务器身份。不要向局域网开放裸 USB/IP、5037 或 Docker API。
+**需要容器看到真实 USB 序列号时才选此模式。** 手机接在 Linux 办公电脑上，另一台 Linux 电脑接收 USB 接口并将它交给指定容器。普通共享仍用上面的快速开始，无需接收器。USB 独占只交接本机手机的标准 ADB 或 Fastboot 接口，不接管 MTP，不开启无线调试。
 
-1. **接手机的 Linux 电脑**：需要 Python 3.9+、可读写对应 USB 节点、支持单设备 detach/attach 的 Platform Tools。`adb server-status` 应显示 `usb_backend: LIBUSB`。`--usbip` 为新启动的 ADB 设置 `ADB_LIBUSB=1`，不会替换已有后端；若仍为 NATIVE，请在无任务时由管理员切换。先让手机授权这台电脑。
+### 部署前检查
+
+- **仅限互信的隔离网络**：接收器会将对端数据交给 Linux 内核，TCP v2、HTTP 和 WS 均不加密、不验证服务器身份。防火墙仅向接收机和受信客户端放行设备端口（默认 9528），向管理机放行管理端口（默认 9527）。不要对局域网开放 ADB 5037、裸 USB/IP 3240 或 Docker API。
+- 三处均需 Node.js 24+；办公电脑和容器另需原版 Platform Tools。升级前在维护窗口停服，私密备份 Server 的设置目录，保留原安装包、启动参数和各环境的身份卷。不要把密钥放进镜像。
+- **预览版不要用 `@latest`**。使用同一批本地包和从可信渠道取得的 `SHA256SUMS`（生成方式见下方「在测试环境运行 Client」）。先在有两个包的目录校验，失败就停止。下列安装命令按角色选择，使用独立安装前缀或专用镜像，避免覆盖已有服务。Server 首次安装须能解析运行依赖，Client 无运行时 npm 依赖。接收器的 Node 和 Client 必须由管理员安装在普通用户不可写的位置。
+
+```sh
+sha256sum -c SHA256SUMS
+
+# 办公电脑
+npm install -g ./staff-device-server-0.2.8.tgz
+staff-device-server --version
+
+# Docker 宿主机和容器镜像各装一次
+npm install -g --offline ./staff-device-client-0.2.3.tgz
+staff-device-client --version
+```
+
+### 一次性部署与日常接入
+
+1. **办公电脑**：服务账号需有 USB 节点读写权限、Python 3.9+ 和支持单设备 `detach` / `attach` 的 ADB。先让手机授权本机，确认 `adb devices -l` 列出目标 USB 手机，`adb server-status` 显示 `usb_backend: LIBUSB`。`--usbip` 为新启动的 ADB 设置 `ADB_LIBUSB=1`，不会替换现有后端；若仍是 NATIVE，请在没有任务时由管理员切换。以下地址替换为办公电脑的内网 IPv4。
 
     ```sh
     staff-device-server --usbip --host 192.168.1.100
     ```
 
-2. **另一台 Linux Docker 宿主机**：安装发行版的 `usbip`、`mknod` 和匹配内核模块，用可信的本地 Client 安装运行下列前台服务，每个工作环境独立一个 slot。宿主机重启后先启动接收器，再启动容器。接收机不要运行会主动抢占虚拟手机的 ADB 服务。
+2. **Docker 宿主机**：安装匹配内核的 `vhci_hcd` 模块、`usbip` 和 `mknod`，不要运行会抢占虚拟手机的 ADB 服务。以 root 为每个工作环境运行一个接收器，固定上游地址、独立 slot 及对应的非 root UID。用系统服务管理器托管 Server 和接收器这两个前台进程；开机先加载模块，等接收器输出 `USB receiver ready` 再启动对应容器。
 
     ```sh
     sudo modprobe vhci_hcd
     sudo staff-device-client usb-receiver --server 192.168.1.100 --slot lab1 --uid 1000
     ```
 
-3. **一次性容器模板**：接收器创建 root 管理的 `/dev/staff-device/lab1`，只将这个目录只读挂入容器。以下为 `docker run` 的附加参数，假设镜像内用户 UID 1000、HOME 为 `/home/lab`，两个挂载点预先建好并仅该用户可写。每个工作环境更换 slot 和两个卷名。不要挂整个宿主机 USB 目录、Docker socket，或给容器特权、创建设备节点的能力。
+3. **一次性容器模板**：接收器创建 `/dev/staff-device/lab1`，只将这个目录只读挂入容器。下列为 `docker run` 附加参数。示例用户 UID 1000，两个卷的根目录须预先设置为仅该用户可读写（目录权限 `0700`）。每个工作环境更换 slot 和两个卷名。不要挂整个宿主 USB 目录或 Docker socket，不给容器特权或创建设备节点的能力。未做此预配置的普通容器不能靠一条 npx 命令获得动态 USB 权限。
 
     ```sh
     --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
@@ -75,19 +97,61 @@ Server 为每个连接生成随机挑战。Client 用原有的 Ed25519 私钥对
     -v lab1-staff:/home/lab/.staff-device -v lab1-adb:/home/lab/.android
     ```
 
-4. **容器内**：使用与接收器一致的 `--server`，启动一次。未设置 `STAFF_DEVICE_USBIP=1` 时显式加 `--usbip`。不支持 `--group`。不要把宿主机私钥复制到容器中。
+4. **容器内只启动一次**：使用独立、初始无设备的 ADB，`--server` 与接收器一致，不指定手机。未设置 `STAFF_DEVICE_USBIP=1` 时显式加 `--usbip`。不支持 `--group`。
 
     ```sh
     staff-device-client -d --server 192.168.1.100
     ```
 
-在「客户端」核对指纹和 **USB 独占** 提示，选择手机后批准。首次连接还要在手机上确认容器的独立调试密钥。`.staff-device` 保留审批身份（与共享模式分开），`.android` 保留 ADB 身份。容器重建后复用原来的两个卷、地址和 ADB 端口。用 `adb devices -l`、`adb -s SERIAL shell`、`fastboot devices` 检查，客户端 `status` 中的 `adb` 为 Android USB 序列号。USB 已挂载不代表手机已授权或 Android 已就绪。
+5. **管理页分配**：在「客户端」核对指纹，选择手机并点击「允许 USB 独占」。首次连接还需在手机上核对并批准容器的独立 ADB 调试密钥。`.staff-device` 保存客户端审批身份（与共享模式分开），`.android` 保存 ADB 身份。重建容器复用该工作环境的两个卷、服务器地址和 ADB 端口，不复制宿主私钥。后台启动成功不等于获批或就绪。
 
-- 不在启动时指定手机。审批后可在线增减设备，清空最后一台仍保留身份，「撤销身份」才删除审批。容器模板已经预留设备目录和规则后，增减设备不用重建；普通未配置容器不能只靠 npx 获得 USB 权限。
-- 只交接本机手机的标准 ADB 或 Fastboot 接口，不接管 MTP。在线独占时同一硬件的共享通道、网页投屏、终端和控制不可用；页面保留设备、占用者及交接模式。暂停或断线会回收通道，重连按最新授权恢复，不重放业务命令。异常强杀接收器时先停止相关容器，重启接收器清理残留节点后再用。
-- **ADB 是完整 USB 接口**，不再过滤 ADB 服务、`reverse` 或切换引导模式的请求。Fastboot 另行勾选，只开放 `getvar`、`reboot` 和 `reboot-bootloader`，不提供厂商扩展。模式序列号不同请先按下方「多模式身份」核验；不按插口推断。Android 重启后等待本机 ADB 核实启动进度再交接，防止误挂启动过程中的临时配置。若归还后仍显示 `detached`，先核实唯一设备并仅针对该设备检查 `adb -s SERIAL attach`，不要自动重启整套 ADB。
+之后在管理页直接增减手机，不用重建容器。**「清空设备」保留审批，「撤销身份」才删除授权。** 一台手机只能分给一个 USB 客户端；在线独占期间，同一硬件的普通共享、网页投屏、终端和控制不可用。卡片显示占用者、模式和容器上报的挂载、调试授权及就绪状态；「异常」可筛选未授权、容器 ADB 异常和归还告警。
 
-**验证边界**：已在 KVM 独立内核和非特权 Docker 上验证真机 USB 识别、动态分配、网络中断恢复及两个身份卷复用。华为真机在容器内完成了 Fastboot 查询和重启，但返回 Android 时有过宿主 ADB 漏枚举、归还后仍为 `detached` 的情况；此时不会猜测身份或重启全局 ADB，请在现场核实并重新连接该手机。尚未完整验证手机确认容器密钥后的跨重建 Shell、真机 Fastbootd 或跨物理主机长稳运行。
+**权限边界**：容器得到完整 ADB 接口，不过滤 `reverse`、切换引导模式等 ADB 请求。Fastboot 需单独勾选「另允许 Fastboot 查询和重启」，仅允许 `getvar`、`reboot` 和 `reboot-bootloader`，无厂商扩展、刷写或解锁。模式序列号不同时，先按下方「多模式身份」核验；不按型号、插口、IP 或 `transport_id` 推断身份。
+
+### 验收与恢复
+
+在容器内检查，`DEVICE_ID` 取自 `status` 的 `devices[].id`，`SERIAL` 为同一设备的真实 Android USB 序列号（挂载后对应 `adb` 字段）。**不要把两者互换**。多设备始终指定目标。
+
+```sh
+staff-device-client status --json
+adb devices -l
+staff-device-client wait-ready --device DEVICE_ID --timeout 180 --json
+adb -s SERIAL shell getprop ro.serialno
+adb -s SERIAL shell echo ok
+adb -s SERIAL shell pm path android
+```
+
+- **Android**：应看到真实序列号、`device` 和 `usb:`，不是回环地址。确认 `ready: true`、序列号一致、Shell 返回 `ok`、包管理器返回 `package:` 路径。挂载不代表授权；`unauthorized` 要核对手机提示，`locked` 可能需要首次解锁。
+- **动态增减**：让另一台手机保持同一个持续 Shell，移除目标，核对下方办公电脑归还结果后重新分配。目标应在原容器恢复，另一台的原会话应持续可用。清空最后一台后重新分配不应重新申请身份。
+- **重启或断网**：只在允许中断目标任务时重启。先用 `staff-device-client status --device DEVICE_ID --json` 记录非空 `devices[0].bootId`，执行一次 `adb -s SERIAL reboot`，再执行 `staff-device-client wait-ready --device DEVICE_ID --after-boot OLD_BOOT_ID --timeout 180`。必须看到新的启动 ID，再复查 Shell 和包管理器。仅断网时恢复网络后使用普通 `wait-ready`，不要求启动 ID 改变。
+- **Fastboot（可选）**：仅在已确认机型支持标准 Fastboot 且能安全退出时验证。用 `fastboot devices` 核对当前模式的 USB 序列号，执行 `fastboot -s BOOT_SERIAL getvar product`，不做 TCP 登记。`wait-ready` 判断的是 Android，不是 Fastboot。
+
+恢复时按最新审批、原序列号和硬件档案核验，**不会重放中断的业务命令**。新保存的 USB 分配在 Server 重启后保留 `wait-ready` 所用的设备 ID。缺少可用 USB 接口、身份冲突或未授权时继续等待。
+
+- **单台数据通道卡住**：容器从 Android 就绪变为 Shell 无响应，且该设备的 USB/IP 通道连续至少 15 秒没有收发，Server 只断开该设备的旧连接，等待重新挂载。正常空闲、仍有流量、等待首次授权或 Fastboot 不触发。
+- **办公电脑 ADB 漏枚举**：仅对已分配、在线且未暂停的 USB 客户端，Server 可按 Linux 当前 USB 信息、原序列号及已登记别名接回唯一空闲的 ADB 接口，不抢占、不替手机确认授权。此路径只释放自己接管的接口，不能保证办公电脑 ADB 随即重新发现它。
+- **后台进程退出**：仅 USB `-d` 有监护，输出的 PID 属于工作进程。成功启动后异常退出，等待 2 秒再启动，60 秒内最多重启 3 次。`stop`（包括等待重启期间）、主动退出、收到撤权、启动失败不会触发重启。监护进程、接收器或容器退出仍需外部启动。前台模式由进程管理器负责。
+
+### 归还与回退
+
+1. **先归还**。仅移除一台时在管理页取消该设备分配，不要停整个 Client。退出整个环境时先结束任务，在容器用原账号执行 `staff-device-client stop`，并停用对应的自动启动项。若需保留审批但避免下次自动接回，可先「清空设备」。不要删除两个身份卷。
+2. **在办公电脑确认**。对返回 Android 的手机执行 `adb devices -l`、`adb -s SERIAL shell getprop ro.serialno` 和 `adb -s SERIAL shell echo ok`，核对原机、`device` 和 `ok`，且管理页无归还告警。`stop` 或 `attach` 返回成功本身不算归还完成。若仍在 Fastboot，先核对该模式的序列号，不能用 Android Shell 判断。
+3. **停用对应接收器**。确认 `sudo find /dev/staff-device/lab1 -type c` 无遗留设备节点后，以正常停止信号结束该 slot 的接收器。不操作其他 slot、VHCI 端口或全局 ADB。接收器曾被强杀时，先停相关容器，重启相同 slot 的接收器清理旧节点，再检查。
+4. **恢复共享**。可保留当前 Server 版本，其他设备继续共享；如需彻底关闭 USB 功能，等所有 USB 设备归还，安排维护窗口去掉 Server 的 `--usbip` 再重启。普通客户端不传 `--usbip`、不设 `STAFF_DEVICE_USBIP=1`，按原共享命令启动，复用原共享身份或单独审批。用 `adb devices` 核对回环入口和 Shell，USB 审批不会变成共享审批。
+5. **如必须降版**，先停服、另存当前配置。用旧版匹配且经核验的备份在独立目录验证，复核授权、撤权及设备映射后再切换。不要让旧版直接改写包含 USB 授权的新配置，不要恢复过期的管理会话。
+
+**归还异常**：导出器在释放 ADB 接口前取消旧请求，限时只读清理可能残留的回复；不向手机写命令，也不对 Fastboot 做此处理。对主动交出的 ADB 设备，释放接口并关闭句柄后，仅在原 USB 枚举和原 transport 仍匹配时尝试接回。约 6 秒内核对实际 Shell；仍为 `detached` 且接口空闲时最多额外重试一次。拔出或重新枚举则停止操作旧连接。
+
+管理页显示「正在归还」时先等待。若提示接口已占用，不能推断占用者；若空闲仍为 `detached` 或未确认，检查目标手机的 USB 连接、权限和调试授权。不要强占接口、执行 `adb reconnect` 或重启全局 ADB：实验中单设备 `reconnect` 也曾导致宿主 ADB 退出并中断其他手机。
+
+### 预览版验证范围
+
+- **连续三机测试**：接收端为独立内核 KVM 中的非特权 Docker。一次连续运行 30 分 6.8 秒，三星 SM-N9860 经历单设备数据断流、6 轮动态归还与重新分配、一次普通重启，均恢复到原容器。容器内华为和办公电脑上另一台三星的长 Shell 分别完成 3163、5619 次收发检查，没有重开。停止 Client 后三机 Shell 均可用，宿主 ADB 进程未变，归还告警为零。
+- **单项验证**：三星已验证复用身份卷重建容器、容器 ADB 退出和手机重启叠加断网及客户端工作进程退出后的恢复。华为 CAZ-AL10（Android 7.0）已验证 Android → Bootloader → 原版 Fastboot 查询及重启 → 核对新启动 ID 并恢复 Shell。故障注入已验证一次无效 `attach` 的定向重试，以及中途断流后清理残留 ADB 回复再归还。
+- **共享模式**：隔离模拟 ADB 回归覆盖 v2 审批、重连、组授权恢复和撤权；在同版本 Server 启用、关闭 `--usbip` 时，离线 USB 授权和清空后的身份均保留，普通共享可独立接入。此项不代表旧版配置兼容性测试。
+
+这些结果不能排除所有宿主 ADB 漏枚举、退出或 `detached` 情况。未验证真机 Fastbootd 或跨物理主机多日稳定性。
 
 ## 从源码运行
 
@@ -131,7 +195,7 @@ npx -y staff-device-server@latest --host 0.0.0.0
 - Windows 来源要求开启 WSL 互操作，WSL 能直接运行 Windows 的 `node.exe`（Node.js 24+），Windows 能访问 WSL 中的安装包及设置目录。由 Windows Node 运行同一份 Server，设备列表、Shell、投屏、桥接和网络监听都使用 Windows 侧，保留 WSL 下的 `~/.staff-device`（或 `--home`，须为私有目录，权限 `0700`）。不需要转发或开放 5037。
 - 通过 `--list-interfaces` 检查所选系统的网卡地址，换系统时注意更新指定的 `--host`。Windows 模式使用 Windows 的内网地址和防火墙规则；`0.0.0.0` 不是客户端连接地址。仅共享给已核对指纹并批准的客户端。
 
-### 接入远程测试环境
+### 接入远程测试环境（共享模式）
 
 管理页跟随设备监听地址，没有独立开关。默认仅监听本机（`--host 127.0.0.1`）。远程 Docker 需要连接时，在「设置 → 网络与移动访问」选择办公电脑可达的**具体内网 IPv4** 和设备端口，保存并重启 Server。也可以修改 `settings.json` 的 `deviceHost`、`devicePort`。`--host 0.0.0.0` 可监听全部 IPv4 网卡，包括公网和虚拟网卡；它不是客户端连接地址。终端按网卡列出命令，选择容器可达的具体地址。防火墙仅向受信任测试机开放 `DEVICE_PORT`（默认 9528），向管理电脑开放 `WEB_PORT`（默认 9527）。不要开放 5037。
 
@@ -172,6 +236,8 @@ npx -y staff-device-server@latest --host 0.0.0.0
 
 ## Web 工作台
 
+以下投屏、控制和终端操作不适用于已交给 USB 独占客户端的手机。
+
 - **设备管理**：按名称、备注、型号或各模式序列号搜索，筛选连接方式、在线及占用状态。Android 版本、电量在上线时读取。点击「管理」为已确认身份的手机保存名称和备注（保存在本机设置目录的 `profiles.json`，不依据 IP 匹配）、分配或撤销客户端权限。
 - **查看和控制**：「只读投屏」不会向手机发送输入；「控制设备」在收到画面后支持单指点击、长按、滑动、鼠标、键盘及下方的安卓导航键。每台手机同时只允许一个网页控制窗口。**Server 0.2.6 起，网页和移动端控制、屏幕操作及网页终端不再自动暂停客户端或断开远程通道。** 人工输入和自动化操作仍可能互相影响，需要隔离时在「管理」中手动暂停远程访问，用完后手动恢复。
 - **ADB 终端**：管理员在在线手机卡片测试 `getprop ro.product.model` 等命令，可带 `adb shell` 前缀。使用选定手机的 Android Shell v2，不运行宿主机 Shell。每次独立执行，输出上限 256 KiB、超时 30 秒，支持停止、复制、清空和最近 20 条内存历史。停止请求只关闭本次命令的通道，不能保证手机上的程序停止。
@@ -188,11 +254,12 @@ npx -y staff-device-server@latest --host 0.0.0.0
 
 ## 在测试环境运行 Client
 
-Client 没有运行时 npm 依赖。未发布时，在已执行 `npm ci` 的仓库根目录运行以下打包命令。将对应 `.tgz` 交给各自的运行环境。
+Client 没有运行时 npm 依赖。未发布时，在已执行 `npm ci` 的仓库根目录运行以下打包命令。保存本次构建的 `.tgz` 和校验清单，单独核对清单来源。以下启动示例为普通共享。
 
 ```sh
 npm pack -w packages/server
 npm pack -w packages/client
+sha256sum staff-device-server-0.2.8.tgz staff-device-client-0.2.3.tgz > SHA256SUMS
 
 # 办公电脑
 npx -y --package ./staff-device-server-0.2.8.tgz staff-device-server
@@ -203,16 +270,16 @@ npx --offline -y --package ./staff-device-client-0.2.3.tgz staff-device-client -
 
 也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 默认是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
 
-两端均支持 `ADB_PATH` 和 `ANDROID_ADB_SERVER_PORT`；Client 可用 `--adb-port` 覆盖。测试程序也必须用同一客户端 ADB Server（默认 5037）。使用独立、初始无设备的环境，不与办公电脑的 ADB Server 共用；启动发现既有设备时客户端会拒绝接入。审批后直接运行 `adb devices`、`adb shell`，多设备请使用 `adb -s 127.0.0.1:端口 …`。
+两端均支持 `ADB_PATH` 和 `ANDROID_ADB_SERVER_PORT`；Client 可用 `--adb-port` 覆盖。测试程序也必须用同一客户端 ADB Server（默认 5037）。使用独立、初始无设备的环境，不与办公电脑的 ADB Server 共用；启动发现既有设备时客户端会拒绝接入。共享模式审批后直接运行 `adb devices`、`adb shell`，多设备请使用 `adb -s 127.0.0.1:端口 …`。
 
 - 本机管理员授权的是**整个执行环境**，包含有权访问其回环地址的 SSH 和 Shell 使用者。程序不隔离整个网络，不阻止执行环境另行连接其它地址。批准 ADB 代表允许广泛设备操作，包括 Shell、文件读写和重启，请用专用测试机。
-- 只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持任意 USB 透传。共享模式下 `adb reverse` 保持禁用：直接转发给办公电脑 ADB Server 不能保证端口回到原容器，也无法保证断线时只清理本会话的映射。不是所有原版命令和测试框架都已验证。
+- 共享模式只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持任意 USB 透传。共享模式下 `adb reverse` 保持禁用：直接转发给办公电脑 ADB Server 不能保证端口回到原容器，也无法保证断线时只清理本会话的映射。不是所有原版命令和测试框架都已验证。
 - 未审批申请约 5 分钟失效。掉线的连接租约保留约 2 分钟，租约到期不删除持久授权。恢复依赖稳定且唯一的设备序列号，不能防止伪造序列号。USB 重枚举时重建桥接，不自动重放中断的业务命令。`adb wait-for-device` 不保证系统就绪或已解锁。
 - 投屏可选。本机优先使用 WebCodecs，远程浏览器没有 WebCodecs 时改用 H.264 Baseline 软件解码。在卡片按需启动，只读模式不会转发输入。投屏会向设备临时推送并运行 scrcpy-server；不要在禁止临时程序的设备上使用。手动暂停远程访问不能停止手机里已运行的测试。键盘仅支持基础功能键和可打印 ASCII。关闭页面不结束授权或解除手动暂停。
 
 ## 重启恢复和只读自检
 
-- **ADB 在线不等于可以开始测试**。重新枚举后，服务端核对设备、重新选择 transport，Client 在同一进程和分配下复用原 ADB 地址。Web 卡片和 Client 日志按设备短编号显示状态：`waiting` 等待 Shell、`booting` 等待 `sys.boot_completed=1`、`package` 等待包管理器、`locked` 等待当前用户首次解锁、`unconfirmed` 无法确认解锁状态、`ready` 基础就绪。就绪前仍可用已授权的 ADB 诊断。状态为周期采样，不代表屏幕未锁或目标应用已恢复。
+- **ADB 在线不等于可以开始测试**。重新枚举后，服务端核对设备、重新选择 transport，共享模式在同一进程和分配下复用原 ADB 地址；USB 独占按已核验的身份重新挂载。Web 卡片和 Client 日志按设备短编号显示状态：`waiting` 等待 Shell、`booting` 等待 `sys.boot_completed=1`、`package` 等待包管理器、`locked` 等待当前用户首次解锁、`unconfirmed` 无法确认解锁状态、`ready` 基础就绪。就绪前仍可用已授权的 ADB 诊断。状态为周期采样，不代表屏幕未锁或目标应用已恢复。
 - 本机「管理 → 只读自检」只检查当前模式。Android 检查上述四项，另查询 `/system/bin/sh` 文件属性和 `logcat -g` 缓冲区信息，不读取日志正文；Fastboot 查询 `product` 与 `is-userspace`。切换设备连接后清除旧结果。自检不切换模式、不代替刷机工具或应用测试。
 - 手机仍须信任办公电脑的 ADB 密钥。普通重启后若手机保留授权，可自动重连；出现 `unauthorized` 需在手机上确认，首次解锁也可能需人工完成。设备离线时不会自行重启、解锁或重试中断的业务命令。
 
@@ -225,21 +292,21 @@ staff-device-client status --json
 staff-device-client wait-ready --device DEVICE_ID --timeout 180 --json
 ```
 
-- `status` 成功查询不等于设备就绪。`wait-ready` 要求审批仍有效、Client 和桥接在线、本地 ADB 确认为 `device`、Android 报告 `ready`；超时、目标不唯一或参数错误返回非零。多设备用 `--device` 指定完整 ID、唯一短 ID（至少八位）或回环 ADB 地址。状态查询只读，本机同一执行环境中的其他用户也可能读到设备状态。
+- `status` 成功查询不等于设备就绪。`wait-ready` 要求审批仍有效、Client 和桥接在线、本地 ADB 确认为 `device`、Android 报告 `ready`；超时、目标不唯一或参数错误返回非零。多设备用 `--device` 指定完整 ID、唯一短 ID（至少八位）或共享模式下的回环 ADB 地址。状态查询只读，本机同一执行环境中的其他用户也可能读到设备状态。
 - **重启场景**：先用 `status --device DEVICE_ID --json` 记录非空的 `devices[0].bootId`，发出重启命令后执行 `staff-device-client wait-ready --device DEVICE_ID --after-boot OLD_BOOT_ID --timeout 180`。此时必须观测到不同的启动 ID；手机不提供时会超时。不加 `--after-boot` 只检查当前就绪，可能读到重启前的状态。完整字段见 [Client 文档](packages/client/README.md)。
 
 ## 可选：Fastboot 故障恢复
 
-服务端找到 Fastboot 后自动枚举，但不会自动授权。两端需安装支持网络设备登记的 Platform Tools；Client 默认通过 PATH 查找 `fastboot`，也可以单独设置 `FASTBOOT_PATH`。
+服务端找到 Fastboot 后自动枚举，但不会自动授权。共享模式需安装支持网络设备登记的 Platform Tools；Client 默认通过 PATH 查找 `fastboot`，也可以单独设置 `FASTBOOT_PATH`。
 
 - 在本机管理页选中 USB 设备，另勾选「另允许 Fastboot 查询和重启」，再批准或更新分配。授权包含该设备返回 Android 后的 ADB 访问。远程 ADB 地址不提供 Fastboot。
 - 默认按相同且唯一的 USB 序列号识别。不同序列号需事先在受控条件下核对，**不按插口、型号或 IP 猜测**。USB ADB 在线时，结束控制并撤销分配，在「管理 → 多模式身份」填入 Bootloader、Fastbootd 各自的序列号（空白沿用 Android 序列号），确认登记后再分配。已登记设备的稳定 ID、名称、备注和映射保留在 `profiles.json`，与客户端授权分别保存。解除关联后只保留名称和备注。
 - 两个引导序列号不同的档案，还需 `getvar is-userspace` 返回匹配的 `no`（Bootloader）或 `yes`（Fastbootd）。无法确认时保持核验，不开放通道。两者相同时仅按登记的唯一引导序列号匹配。未登记的其他序列号不会继承分配；序列号重复、模式不符或同档案多个模式同时出现时停止转发。此机制不能识别伪造或填错的唯一序列号。
 - **未确认机型支持标准 Fastboot 且可远程退出前，不要远程切入引导模式。** 厂商 Download Mode 等私有模式不在支持范围内。
-- 设备进入该模式后，Client 用原版 `fastboot connect` 登记独立回环端口。通过 `fastboot devices` 查看目标，再用 `fastboot -s tcp:127.0.0.1:端口 getvar product` 查询。支持 `getvar`（含 `all`）、`reboot`、`reboot bootloader`，不开放下载、刷写、擦除或解锁，厂商诊断命令需额外审批。原版 ADB 的 `reboot bootloader` 和 `reboot fastboot` 服务也只对该授权开放；这不限制已授权 ADB Shell 本身能执行的操作。
-- 测试脚本应检查 `FAILED` 和返回值，不应只看退出码，也不要自动重放重启。退出 Fastboot、暂停或撤权时客户端移除自己登记的地址；异常强制退出后若有遗留，核对后仅对那个地址执行 `fastboot disconnect tcp:127.0.0.1:端口`。Fastboot 登记跟随客户端用户目录，不随 ADB 端口隔离，务必使用独立执行环境。
+- **仅共享模式**：设备进入该模式后，Client 用原版 `fastboot connect` 登记独立回环端口。通过 `fastboot devices` 查看目标，再用 `fastboot -s tcp:127.0.0.1:端口 getvar product` 查询。支持 `getvar`（含 `all`）、`reboot`、`reboot bootloader`，不开放下载、刷写、擦除或解锁，厂商诊断命令需额外审批。原版 ADB 的 `reboot bootloader` 和 `reboot fastboot` 服务也只对该授权开放；这不限制已授权 ADB Shell 本身能执行的操作。
+- 测试脚本应检查 `FAILED` 和返回值，不应只看退出码，也不要自动重放重启。仅共享模式使用 TCP 登记，退出 Fastboot、暂停或撤权时客户端移除自己登记的地址；异常强制退出后若有遗留，核对后仅对那个地址执行 `fastboot disconnect tcp:127.0.0.1:端口`。Fastboot 登记跟随客户端用户目录，不随 ADB 端口隔离，务必使用独立执行环境。
 
-## 可选：厂商协议扩展
+## 可选：厂商协议扩展（仅共享模式）
 
 在「管理 → 厂商扩展」为**当前在线客户端和指定设备**逐条登记完整协议请求。扩展权限仅限该客户端的当前连接租约，其他组员不继承，正常退出、租约到期或 Server 重启后需重新批准。每类最多 16 条，区分大小写，无通配符。只批准已向厂商确认用途的请求；名称过滤不能保证命令只读。授权 ADB 服务也允许在该服务连接中双向传输数据，不检查其私有负载。
 
@@ -247,7 +314,7 @@ staff-device-client wait-ready --device DEVICE_ID --timeout 180 --json
 - Fastboot：先批准基础 Fastboot 权限，再按需批准 `oem `、`odm:`、`vendor:` 开头的诊断请求，例如 `oem get-version`。仅这些扩展经服务端可选的 `usb` 模块访问标准 Fastboot bulk 接口，支持 `INFO`、`TEXT`、`OKAY`、`FAIL` 响应，不支持 `DATA` 阶段、私有 USB 协议或任意透传。基础查询、重启仍使用宿主机 Fastboot 工具，不依赖此模块。模块加载成功不代表系统驱动或 USB 权限允许访问。
 - 修改或清除扩展会断开受影响的协议通道，包括其上的普通会话；基础权限仍在时可重连。撤销设备分配会清除对应扩展；撤销基础 Fastboot 权限或禁用工具也会清除 Fastboot 扩展，重新启用不会恢复。已发给设备的请求不能撤回。
 
-验证范围：Android 真机验证过普通 ADB 重启恢复和 Android 只读自检。Bootloader/Fastbootd 往返及厂商请求使用原版工具和模拟设备验证，不能据此认定真实 USB 引导模式、Windows 驱动或某厂商定制版工具兼容。
+共享模式验证范围：Android 真机验证过普通 ADB 重启恢复和 Android 只读自检。Bootloader/Fastbootd 往返及厂商请求使用原版工具和模拟设备验证，不能据此认定真实 USB 引导模式、Windows 驱动或某厂商定制版工具兼容。
 
 ## 开发和发布
 

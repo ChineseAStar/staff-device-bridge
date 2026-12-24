@@ -1,4 +1,4 @@
-import type { Readiness, Report } from "./checks.js";
+import type { Readiness, Report, UsbStatus } from "./checks.js";
 import type { ToolConfig, ToolsView } from "./tools.js";
 
 export interface ModeSerials {
@@ -27,7 +27,14 @@ export type ScreenState = {
     timeoutMs?: number | null;
     timeoutManaged?: boolean;
 };
+export const usbReturnLabels = {
+    pending: "正在归还，等待本机 ADB Shell",
+    busy: "归还时 ADB 仍为 detached，USB 接口已被占用",
+    detached: "归还时 USB 接口空闲，但本机 ADB 仍为 detached",
+    unconfirmed: "本机 ADB 归还未确认，请检查该设备的 USB 连接和授权",
+};
 export interface DeviceView {
+    usbReturn?: keyof typeof usbReturnLabels;
     screen?: ScreenState;
     connection?: ConnectionInfo;
     id: string;
@@ -35,6 +42,7 @@ export interface DeviceView {
     model: string;
     remote: boolean;
     usbMode?: "adb" | "fastboot";
+    usbStatus?: UsbStatus;
     state:
         | "device"
         | "usb"

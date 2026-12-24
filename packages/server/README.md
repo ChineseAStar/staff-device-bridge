@@ -6,7 +6,7 @@ Host for [Staff Device Bridge](https://github.com/ChineseAStar/staff-device-brid
 
 **Protocol v2 requires Server 0.2.3+ and Client 0.2.1+.** Device protocol v2 uses TCP (default port 9528) and is incompatible with v1. TLS, certificates, `--pin` and `--show-pin` are no longer supported. Neither side automatically reads, migrates or deletes old certificate or `.pin` files. Existing permissions and the admin password remain valid.
 
-After checking the publisher and release, run on the computer connected to the phones:
+For **shared mode**, check the publisher and release, then run on the computer connected to the phones:
 
 ```sh
 npx -y staff-device-server@latest --list-interfaces
@@ -24,9 +24,13 @@ Before public release, use `npx -y --package ./staff-device-server-0.2.8.tgz sta
 
 ## Exclusive Linux USB preview (0.2.8, Client 0.2.3+)
 
-Opt in with `staff-device-server --usbip --host HOST` on native Linux with Python 3.9+, USB device permissions and an authorized phone. Check `adb server-status` for LIBUSB and single-device attach/detach support. The option does not switch an already running ADB server. Follow the [receiver and Docker setup](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md) using verified builds. Never expose raw USB/IP or ADB ports. Use only trusted, isolated hosts and networks; USB traffic reaches the receiver kernel.
+Verify the local Server and Client packages against a trusted `SHA256SUMS`; do not rely on `@latest`. Opt in with `staff-device-server --usbip --host HOST` on native Linux with Python 3.9+, USB device permissions and an authorized phone. Check `adb server-status` for LIBUSB and single-device attach/detach support. The option does not switch an already running ADB server. Follow the [receiver and Docker setup](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md) using verified builds. Never expose raw USB/IP or ADB ports. Use only trusted, isolated hosts and networks; USB traffic reaches the receiver kernel.
 
 Approve the separate USB identity explicitly. No groups or remote addresses. The client gets the full ADB interface, including reboot requests, not shared-mode service filtering. Fastboot requires a separate grant and only allows getvar and reboot commands. Register different mode serials in advance. While exclusive, web control and shared access are suspended; clearing the devices preserves approval. New container ADB keys require on-phone authorization.
+
+To return one device, remove its assignment. To return all devices, stop the USB client first. For each Android phone, check `adb devices -l` and `adb -s SERIAL shell echo ok` on the phone host before stopping the corresponding receiver. An `attach` acknowledgement alone is insufficient. Check the device card for a pending return, a busy interface, a detached device or an unconfirmed return. Do not force `adb reconnect` or restart global ADB.
+
+Shared clients can continue on other phones. To disable USB globally after all returns, restart this Server without `--usbip` during maintenance. Keep the approvals and volumes; do not open the new USB grant files with an older server without verifying compatibility. See the matching source README for deployment, acceptance and rollback.
 
 ## WSL2 (Server 0.2.5+)
 
@@ -53,7 +57,7 @@ Open 常用命令 in the admin console to copy Docker launch, status, logs, wait
 - Set a separate inactivity timeout (15–86400 seconds, including custom values) on one phone or a batch. The server writes and verifies `system screen_off_timeout` for the current Android user. This does not wake the phone or guarantee indefinite operation; device policies may shorten the interval. Restore the first saved timeout separately before switching Android users or retiring the server. Unexpected external changes block restoration.
 - The admin-only ADB terminal runs one non-interactive Android shell v2 command per request on the selected device, not on the host. Limits: 30 seconds and 256 KiB of output. Cancel closes the channel but may not stop a process on Android. As of Server 0.2.6, web commands, screen actions and interactive control (including mobile) leave client streams connected. Manual input may still affect automation.
 
-## Approvals and sharing
+## Shared mode: approvals and sharing
 
 For each connection the server sends a fresh random challenge. The client signs the challenge and the connection request together with its existing Ed25519 private key. Keys are scoped to the server hostname or IP and port, local ADB port and group (including no group). Each new identity requires one approval. For example:
 
@@ -75,6 +79,6 @@ Remote ADB keep-alive is opt-in per registered endpoint, with bulk editing in th
 
 Mobile access is off by default. Enable it in local Settings and allow only trusted devices to reach its port. Choose one phone and generate a single-use QR invitation (2 minutes, view-only unless explicitly granted control). Keep the code private. Generating a new code invalidates the previous unused code. Pairing grants no admin access. Sessions last up to 8 hours in the current tab. Revoke a session in Settings or close mobile access to revoke all sessions.
 
-Fastboot requires explicit permission per USB device, individually or via a group. Disabling it clears these grants; a missing executable blocks use without erasing them. Concurrent commands on the same device may be rejected as busy. It is not full USB redirection. Only enable mode switching after verifying the device can return to Android. Vendor diagnostics require exact additional grants; Fastboot vendor commands also need compatible USB drivers and the optional `usb` dependency. No Fastboot image transfers or flashing.
+In shared mode, Fastboot requires explicit permission per USB device, individually or via a group. Disabling it clears these grants; a missing executable blocks use without erasing them. Concurrent commands on the same device may be rejected as busy. It is not full USB redirection. Only enable mode switching after verifying the device can return to Android. Vendor diagnostics require exact additional grants; Fastboot vendor commands also need compatible USB drivers and the optional `usb` dependency. No Fastboot image transfers or flashing.
 
 Apache-2.0. See `scrcpy-LICENSE.txt` and `dist/THIRD-PARTY-NOTICES.txt` for third-party components.

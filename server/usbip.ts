@@ -1,13 +1,40 @@
 import { spawn } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { fileURLToPath } from "node:url";
+import { usbReturnLabels } from "../shared/admin.js";
+import { usbStatusLabels, type UsbStatus } from "../shared/checks.js";
 import type { Devices } from "./devices.js";
 import { writeMessage, type UsbTarget } from "../shared/wire.js";
 
 interface Exporting extends UsbTarget {
     owner: string;
+    bus: string;
+    status?: UsbStatus;
+    waiting?: { bytes: number; since: number };
     socket: Socket;
     ready: boolean;
+    transport?: number;
+}
+
+// Discovery is only a hint for existing grants. The exporter rechecks the full
+// alias set, descriptors and USB node before and after claiming the interface.
+async function adbInterfaces() {
+    const root = "/sys/bus/usb/devices";
+    const found = new Set<string>();
+    for (const name of await readdir(root)) {
+        const split = name.indexOf(":");
+        if (split < 0) continue;
+        try {
+            const info = await readFile(`${root}/${name}/uevent`, "utf8");
+            if (!/^INTERFACE=255\/66\/1$/m.test(info) || /^DRIVER=/m.test(info)) continue;
+            const serial = await readFile(`${root}/${name.slice(0, split)}/serial`, "utf8");
+            found.add(serial.replace(/\n$/, ""));
+        } catch {
+            /* USB enumeration changed while reading. */
+        }
+    }
+    return found;
 }
 
 // This is the lifetime of a single physical enumeration, not a saved assignment.
@@ -19,9 +46,80 @@ export class UsbExports {
         private changed: () => void,
     ) {}
 
+    private unconfirmed = new Map<string, "unconfirmed" | "busy" | "detached">();
+
+    returnState(id: string) {
+        const stream = this.active.get(id);
+        if (stream?.transport && stream.ready && stream.socket.destroyed) return "pending";
+        return this.unconfirmed.get(id);
+    }
+
+    private candidates = new Set<string>();
+    private scanAt = 0;
+
+    // Only scan while an approved, online owner is missing a phone. Give the
+    // normal host hotplug path first chance, including after a server restart.
+    private detected(serial: string) {
+        if (Date.now() >= this.scanAt) {
+            this.scanAt = Infinity;
+            setTimeout(async () => {
+                const found = await adbInterfaces().catch(() => new Set<string>());
+                const added = [...found].some(value => !this.candidates.has(value));
+                this.candidates = found;
+                this.scanAt = Date.now() + 2000;
+                if (added) this.changed();
+            }, 1000).unref();
+        }
+        return this.candidates.has(serial);
+    }
+
     view(id: string) {
         const stream = this.active.get(id);
         return stream?.ready && !stream.socket.destroyed ? stream.mode : undefined;
+    }
+
+    status(id: string) {
+        if (this.view(id)) return this.active.get(id)?.status;
+    }
+
+    feedback(owner: string, line: string) {
+        let reports;
+        try {
+            reports = JSON.parse(line);
+        } catch {
+            return false;
+        }
+        if (!Array.isArray(reports) || reports.length > 32) return false;
+        let changed = false;
+        for (const item of reports) {
+            if (typeof item?.status !== "string" || !Object.hasOwn(usbStatusLabels, item.status))
+                return false;
+            const stream = this.active.get(item.id);
+            // A delayed heartbeat must not mark a later enumeration or another owner ready.
+            if (
+                !stream?.ready ||
+                stream.owner !== owner ||
+                stream.bus !== item.bus ||
+                stream.socket.destroyed
+            )
+                continue;
+            if (stream.mode === "fastboot" && item.status !== "mounted") return false;
+            if (stream.status !== item.status) {
+                // A previously usable Shell timed out. The client keeps probing it;
+                // even a slow command should still generate USB/IP traffic.
+                stream.waiting =
+                    stream.status === "ready" && item.status === "waiting"
+                        ? {
+                              bytes: stream.socket.bytesRead + stream.socket.bytesWritten,
+                              since: performance.now(),
+                          }
+                        : undefined;
+                stream.status = item.status;
+                changed = true;
+            }
+        }
+        if (changed) this.changed();
+        return true;
     }
 
     target(owner: string, id: string, allowBoot: boolean): UsbTarget | undefined {
@@ -48,37 +146,67 @@ export class UsbExports {
                     (d.bootSerial && d.bootSerial !== serial))
             )
                 return;
+            // The helper still owns and checks the physical interface if the host
+            // tracker disconnects. A replacement transport needs a fresh handoff.
             if (
                 mode === "adb" &&
-                (d.bootSerial || !this.devices.online || d.state === "unauthorized")
+                (d.bootSerial ||
+                    (active.transport && !active.ready && !this.devices.online) ||
+                    d.state === "unauthorized" ||
+                    (d.transport && d.transport !== active.transport))
             )
                 return;
             return { id, serial, mode };
         }
-        // Android can replace a temporary USB configuration during boot. Leave
-        // that enumeration with host ADB until sys.boot_completed is confirmed.
-        if (
-            d.state === "device" &&
-            d.transport &&
-            d.readiness &&
-            !["waiting", "booting"].includes(d.readiness)
-        )
+        // Hand off the verified transport before Android changes USB configuration
+        // again. Readiness belongs to the container's own ADB connection.
+        if (d.state === "device" && d.transport && d.readiness && d.readiness !== "waiting")
+            return { id, serial: d.serial, mode: "adb" };
+        if (d.state === "offline" && !d.adbListed && this.detected(d.serial))
             return { id, serial: d.serial, mode: "adb" };
         if (d.state === "fastboot" && d.bootSerial && this.devices.fastboot && allowBoot)
             return { id, serial: d.bootSerial, mode: "fastboot" };
     }
 
     reconcile(allowed: (owner: string, id: string) => boolean) {
+        for (const id of this.unconfirmed.keys()) {
+            const entry = this.devices.entries.get(id);
+            if (!entry || entry.bootSerial || (entry.readiness && entry.readiness !== "waiting"))
+                this.unconfirmed.delete(id);
+        }
         for (const stream of this.active.values()) {
-            if (!allowed(stream.owner, stream.id)) stream.socket.destroy();
+            if (!allowed(stream.owner, stream.id)) {
+                stream.socket.destroy();
+                continue;
+            }
+            // A single TCP stream can silently stall while the control lease stays up.
+            // Require two more probe intervals without traffic in either direction.
+            if (!stream.waiting) continue;
+            const bytes = stream.socket.bytesRead + stream.socket.bytesWritten;
+            if (bytes !== stream.waiting.bytes) {
+                stream.waiting = { bytes, since: performance.now() };
+            } else if (performance.now() - stream.waiting.since >= 15000) {
+                console.warn(
+                    `USB/IP ${stream.id.slice(0, 8)}: Shell 无响应且数据停滞，重新挂载该设备`,
+                );
+                stream.socket.destroy();
+            }
         }
     }
 
     open(owner: string, target: UsbTarget, busId: string, socket: Socket) {
         const { id, serial, mode } = target;
         const d = this.devices.entries.get(id)!;
-        if (this.active.has(id) || !process.env.ADB_PATH) return socket.destroy();
-        const stream: Exporting = { ...target, owner, socket, ready: false };
+        if (this.active.has(id) || (d.transport && !process.env.ADB_PATH)) return socket.destroy();
+        const stream: Exporting = {
+            ...target,
+            bus: busId,
+            owner,
+            socket,
+            ready: false,
+            transport: d.transport,
+        };
+        this.candidates.delete(serial);
         this.active.set(id, stream);
         const file = fileURLToPath(new URL("./assets/usb-export.py", import.meta.url));
         const child = spawn("python3", ["-I", "-u", file], {
@@ -97,16 +225,14 @@ export class UsbExports {
         child.stderr.setEncoding("utf8");
         let line = "";
         child.stderr.on("data", text => {
-            if (stream.ready || socket.destroyed) {
-                if (text.includes("adb restore not confirmed"))
-                    console.warn(`USB/IP ${id.slice(0, 8)}: 本机 ADB 归还未确认，请检查该设备`);
-                return;
-            }
-            line += text;
+            // stderr can split a line across reads or deliver the final error with READY.
+            line = (line + text).slice(0, 256);
+            if (stream.ready || socket.destroyed) return;
             if (!line.includes("\n") && line.length < 128) return;
             if (line.split("\n")[0] !== "READY") return fail();
             clearTimeout(timeout);
             stream.ready = true;
+            this.unconfirmed.delete(id);
             writeMessage(socket, target);
             socket.pipe(child.stdin);
             socket.resume();
@@ -117,12 +243,19 @@ export class UsbExports {
             clearTimeout(timeout);
             if (stream.ready) child.kill("SIGTERM");
             child.stdin.end(); // EOF releases the USB handle and reattaches just this transport.
+            if (stream.ready && stream.transport && this.active.get(id) === stream) this.changed();
         });
         child.once("close", () => {
             clearTimeout(timeout);
             socket.destroy();
             this.active.delete(id);
-            if (!stream.ready) {
+            const failure = /^adb restore not confirmed: (\w+)$/m.exec(line)?.[1];
+            if (failure) {
+                const reason =
+                    failure === "busy" || failure === "detached" ? failure : "unconfirmed";
+                this.unconfirmed.set(id, reason);
+                console.warn(`USB/IP ${id.slice(0, 8)}: ${usbReturnLabels[reason]}`);
+            } else if (!stream.ready) {
                 const reason = line.split("\n")[0];
                 const hint = /^[a-zA-Z0-9 ]{1,64}$/.test(reason)
                     ? reason
@@ -144,6 +277,7 @@ export class UsbExports {
                 aliases,
                 busId,
                 transport: d.transport,
+                unclaimed: mode === "adb" && !d.transport,
                 port: this.devices.port,
                 adb: process.env.ADB_PATH,
             }) + "\n",
