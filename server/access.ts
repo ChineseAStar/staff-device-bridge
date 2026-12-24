@@ -80,10 +80,8 @@ export class Access {
         const reserved = new Set<string>();
         for (const { personal, usb } of members.values()) {
             if (!personal) continue;
-            if (!usb) {
-                if (!personal.devices.length) throw Error("独立授权缺少设备");
-                continue;
-            }
+            // A cleared personal assignment can retain an approved identity.
+            if (!usb) continue;
             for (const id of personal.devices) {
                 const d = this.devices.entries.get(id);
                 if (!d?.hardware || d.remote) throw Error("USB 独占仅可分配本机 USB 设备");

@@ -79,11 +79,13 @@ function Independent({ d, data, submit, client }: Props & { client: ClientView }
         if (remove) {
             let question = "撤销此手机的访问权？";
             if (!devices.length)
-                question = client.usb
-                    ? "移除最后一台手机？仅清空设备，保留 USB 独占客户端身份。"
-                    : "这是该客户端的最后一台手机，撤销后将断开客户端。";
+                question =
+                    client.usb || client.adbServer
+                        ? "移除最后一台手机？仅清空设备，保留客户端身份。"
+                        : "这是该客户端的最后一台手机，撤销后将断开客户端。";
             if (!confirm(question)) return;
-            if (!devices.length && !client.usb) return submit({ op: "revoke", client: client.id });
+            if (!devices.length && !client.usb && !client.adbServer)
+                return submit({ op: "revoke", client: client.id });
         } else {
             devices.push(d.id);
             if (boot) fastboot.push(d.id);
@@ -108,7 +110,7 @@ function Independent({ d, data, submit, client }: Props & { client: ClientView }
                 </button>
                 {assigned && (
                     <button onClick={() => assign(true)}>
-                        {client.usb ? "移除设备" : "撤销权限"}
+                        {client.usb || client.adbServer ? "移除设备" : "撤销权限"}
                     </button>
                 )}
             </div>

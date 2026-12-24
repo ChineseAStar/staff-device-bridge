@@ -1,7 +1,7 @@
 import { createConnection, type Socket } from "node:net";
 import { Packets } from "./packet.js";
 
-const FEATURES = [
+export const FEATURES = [
     "shell_v2",
     "cmd",
     "abb",
@@ -21,7 +21,7 @@ const FEATURES = [
 const OKAY = Buffer.from("OKAY");
 const TIMEOUT = 15_000;
 
-function serviceName(
+export function serviceName(
     data: Buffer,
     limit: number,
     allowFastboot: boolean,

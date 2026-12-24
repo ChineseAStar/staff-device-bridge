@@ -361,6 +361,24 @@ export class Devices {
         for (const old of stale) this.entries.delete(old);
         this.refresh(this.latestList);
     }
+    // Preserve only the original device annotations, never a raw host list or its
+    // transport IDs. The client numbers transports in its own namespace.
+    adbDetails(serial: string, transport: number) {
+        for (const line of this.latestList.split("\n")) {
+            const [name, state, ...fields] = line.trim().split(/\s+/);
+            if (
+                name !== serial ||
+                state !== "device" ||
+                !fields.includes(`transport_id:${transport}`)
+            )
+                continue;
+            return fields
+                .filter(s => /^(usb|product|model|device):[\w.:/-]{1,96}$/.test(s))
+                .slice(0, 4)
+                .join(" ");
+        }
+        return "";
+    }
     private refresh(text: string) {
         this.latestList = text;
         const rows = AdbServerClient.parseDeviceList(text, ["device", "offline", "unauthorized"]);

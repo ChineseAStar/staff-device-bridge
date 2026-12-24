@@ -75,6 +75,7 @@ export interface GroupView extends Grant {
     revision: string;
 }
 export interface ClientView extends Grant {
+    adbServer?: boolean;
     usb?: boolean;
     group?: string;
     persistent: boolean;

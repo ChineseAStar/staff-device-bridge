@@ -28,6 +28,7 @@ function Identity({ client }: { client: ClientView }) {
                 <span className="tag">{status}</span>
             </div>
             <small>
+                {client.adbServer && "ADB 序列号共享 · "}
                 {client.persistent ? "持久身份" : "临时身份"} · 来源 {client.address || "未记录"}
             </small>
             <small>核对客户端 SHA256</small>
@@ -167,14 +168,18 @@ function Client({ client, data, submit }: Props & { client: ClientView }) {
     const group = data.groups.find(g => g.name === client.group);
     const existing = group ? members(data, group.name) : [];
     const { devices, fastboot } = draft ?? client;
-    const clear = client.usb && client.approved && client.devices.length > 0 && !devices.length;
+    const clear =
+        (client.usb || client.adbServer) &&
+        client.approved &&
+        client.devices.length > 0 &&
+        !devices.length;
     let action = client.approved ? "更新分配" : "允许接入";
     if (client.group) action = group ? "批准并加入" : "批准并创建组";
     if (client.usb && !client.approved) action = "允许 USB 独占";
     if (clear) action = "清空设备";
     function approve() {
         const id = client.id;
-        if (clear && !confirm(`清空 ${client.name} 的全部设备？保留 USB 独占客户端身份。`)) return;
+        if (clear && !confirm(`清空 ${client.name} 的全部设备？保留客户端身份。`)) return;
         if (!client.group)
             return submit({ op: "assign", client: id, usb: client.usb, devices, fastboot });
         if (group)

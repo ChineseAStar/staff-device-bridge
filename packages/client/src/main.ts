@@ -2,6 +2,7 @@
 import { validGroup } from "../../../shared/client.js";
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
+import { SharedAdb } from "./adb-server.js";
 import { UsbClient } from "./usb-client.js";
 import { receiverPath, receiveUsb } from "./usb-receiver.js";
 import { sign } from "node:crypto";
@@ -15,6 +16,7 @@ import { clientIdentity, enableStop, requestStop } from "./local.js";
 import { backgroundLog, launch, showLogs, superviseUsb } from "./background.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
+    adbControl,
     fastbootPrefix,
     usbControl,
     fingerprint,
@@ -35,6 +37,7 @@ function clientOptions() {
     const { values } = parseArgs({
         args: process.argv.slice(localCommand || receiver ? 3 : 2),
         options: {
+            "adb-server": { type: "boolean" },
             usbip: { type: "boolean" },
             slot: { type: "string" },
             uid: { type: "string" },
@@ -51,11 +54,13 @@ function clientOptions() {
         console.log(values.help ? usage : pkg.version);
         process.exit(0);
     }
+    const adbServer = !!values["adb-server"];
     const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
     if (!receiver && (values.slot !== undefined || values.uid !== undefined))
         throw Error("--slot and --uid are only for usb-receiver");
     if (localCommand) {
         if (
+            adbServer ||
             values.daemon ||
             values.usbip ||
             values.server !== undefined ||
@@ -81,10 +86,13 @@ function clientOptions() {
     )
         throw Error("usb-receiver only accepts --server, --slot, --uid");
     const usbip = !receiver && (values.usbip || process.env.STAFF_DEVICE_USBIP === "1");
+    if (adbServer && (usbip || receiver))
+        throw Error("--adb-server cannot be combined with USB/IP");
     if (usbip && (values.group || process.platform !== "linux"))
         throw Error("USB/IP requires an independent Linux client");
     return {
         usbip,
+        adbServer,
         receiver,
         slot: values.slot ?? "",
         uid: Number(values.uid),
@@ -158,6 +166,7 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
         env: { ...process.env, ANDROID_SERIAL: undefined, FASTBOOT_DEVICE: undefined },
     });
 }
+const shared = options.adbServer ? new SharedAdb(open) : undefined;
 const usb = usbip ? new UsbClient(adbPort, open, log, sendUsbStatus) : undefined;
 const listeners = new Map<string, Endpoint>();
 let control: Socket | undefined;
@@ -337,6 +346,7 @@ function update(input: unknown) {
     )
         throw Error("Invalid server state");
     usb?.sync(devices, (input as Update).usb);
+    shared?.sync(devices, (input as Update).adb);
     latest = {
         v,
         state,
@@ -363,7 +373,7 @@ function update(input: unknown) {
     // registered separately and removed when the mode or authorization changes.
     const targets = new Map<string, boolean>();
     for (const device of devices) {
-        targets.set(device.id, device.online);
+        if (!shared) targets.set(device.id, device.online);
         if (device.fastboot) targets.set(fastbootPrefix + device.id, true);
     }
     for (const [id, endpoint] of listeners) {
@@ -383,11 +393,12 @@ function sendUsbStatus() {
 }
 function dial() {
     if (stopping) return;
-    const socket = open(usb ? usbControl : null, stream => {
+    const channel = shared ? adbControl : null;
+    const socket = open(usb ? usbControl : channel, stream => {
         lastUpdate = Date.now();
         // A challenge alone isn't a lease. The remote may still be draining a
         // previous session and some proxies do not propagate its close promptly.
-        const first = usb && setTimeout(() => stream.destroy(), 6000);
+        const first = (usb || shared) && setTimeout(() => stream.destroy(), 6000);
         messages(stream, input => {
             clearTimeout(first);
             update(input);
@@ -405,6 +416,7 @@ function dial() {
     control = socket;
     socket.once("close", () => {
         latest = undefined;
+        shared?.sync([], []);
         usb?.sync([], []);
         if (stopping) return;
         for (const endpoint of listeners.values()) endpoint.setOnline(false);
@@ -415,6 +427,7 @@ function dial() {
 async function stop(code: number, reply?: Socket) {
     if (stopping) return reply?.destroy();
     stopping = true;
+    shared?.close();
     usb?.sync([], []);
     const current = control;
     // EOT distinguishes a deliberate shutdown from a reconnectable network drop.
@@ -456,7 +469,8 @@ function snapshot(): Snapshot {
                     active: false,
                     ...usb.view(id),
                 };
-            const endpoint = listeners.get(id)!;
+            const endpoint = listeners.get(id);
+            const serial = shared?.serial(id);
             return {
                 id,
                 online,
@@ -464,8 +478,8 @@ function snapshot(): Snapshot {
                 status: status ?? "unknown",
                 model: model ?? "",
                 bootId: online ? (bootId ?? "") : "",
-                adb: endpoint.address,
-                active: endpoint.connected,
+                adb: endpoint?.address ?? serial ?? "",
+                active: endpoint?.connected ?? !!serial,
             };
         }),
     };
@@ -506,20 +520,30 @@ if (usb) {
         failStartup("Mount the dedicated USB receiver slot at /dev/bus/usb first.");
     process.env.ADB_LIBUSB = "0";
 }
-try {
-    await local("start-server");
-    if (
-        (await local("devices"))
-            .split("\n")
-            .slice(1)
-            .some(line => line.trim())
-    ) {
-        failStartup(
-            "Local ADB already has devices. Use a dedicated execution environment or an empty ADB server via --adb-port.",
+if (shared) {
+    await shared
+        .listen(adbPort)
+        .catch(() =>
+            failStartup(
+                `Cannot bind 127.0.0.1:${adbPort}. Leave existing ADB running; choose a free --adb-port or use a dedicated container.`,
+            ),
         );
+} else {
+    try {
+        await local("start-server");
+        if (
+            (await local("devices"))
+                .split("\n")
+                .slice(1)
+                .some(line => line.trim())
+        ) {
+            failStartup(
+                "Local ADB already has devices. Use a dedicated execution environment or an empty ADB server via --adb-port.",
+            );
+        }
+    } catch {
+        failStartup("Cannot start local adb. Check Platform Tools, ADB_PATH and --adb-port.");
     }
-} catch {
-    failStartup("Cannot start local adb. Check Platform Tools, ADB_PATH and --adb-port.");
 }
 const clientFingerprint = `Client ${name} SHA256 ${fingerprint(encoded)}`;
 log(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);

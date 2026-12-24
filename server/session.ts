@@ -2,6 +2,8 @@ import { validGroup } from "../shared/client.js";
 import { createPublicKey, randomBytes, verify } from "node:crypto";
 import type { Socket } from "node:net";
 import {
+    adbControl,
+    type AdbTarget,
     type Hello,
     usbControl,
     usbChannel,
@@ -18,8 +20,10 @@ import type { Action, ClientView, Extensions, Grant } from "../shared/admin.js";
 import { UsbExports } from "./usbip.js";
 import { Devices } from "./devices.js";
 import { bridge } from "./adb/bridge.js";
+import { serveAdbService, sharedFeatures } from "./adb/smart.js";
 
 interface Lease extends ClientView {
+    channels?: Map<string, { device: string; transport: number }>;
     control: Socket;
     streams: Map<Socket, { device: string; transport: number | string; close(): void }>;
     expires: number;
@@ -88,6 +92,7 @@ export class Sessions {
                 name,
                 group,
                 usb,
+                adbServer,
                 persistent,
                 approved,
                 address,
@@ -96,6 +101,7 @@ export class Sessions {
                 fastboot,
                 extensions,
             }) => ({
+                adbServer,
                 id,
                 name,
                 group,
@@ -260,7 +266,8 @@ export class Sessions {
         if (lease?.group || member?.group) throw Error("请通过权限组管理该客户端");
         const previous = lease ?? this.access.grant(id);
         if (usb !== !!(member ?? lease)?.usb) throw Error("客户端类型已变化，请刷新后核对");
-        if (!previous || (!devices.length && !(usb && member))) throw Error("请选择客户端和设备");
+        if (!previous || (!devices.length && !(member && (usb || lease?.adbServer))))
+            throw Error("请选择客户端和设备");
         if (
             usb &&
             devices.some(key => this.exclusive.has(this.devices.entries.get(key)?.hardware ?? ""))
@@ -342,6 +349,33 @@ export class Sessions {
             return;
         return this.usb?.target(lease.id, id, lease.fastboot.includes(id));
     }
+    private adbTargets(lease: Lease): AdbTarget[] | undefined {
+        const channels = lease.channels;
+        if (!channels) return;
+        for (const [channel, target] of channels) {
+            if (this.transport(lease, target.device) !== target.transport) channels.delete(channel);
+        }
+        return lease.devices.flatMap(id => {
+            const transport = this.transport(lease, id);
+            const entry = this.devices.entries.get(id);
+            if (typeof transport !== "number" || !entry?.hardware) return [];
+            let channel = [...channels].find(([, t]) => t.device === id)?.[0];
+            if (!channel) {
+                channel = `adb:${randomBytes(16).toString("hex")}`;
+                channels.set(channel, { device: id, transport });
+            }
+            return [
+                {
+                    id,
+                    serial: entry.hardware,
+                    remote: entry.remote,
+                    channel,
+                    details: this.devices.adbDetails(entry.serial, transport),
+                    features: sharedFeatures(entry.features),
+                },
+            ];
+        });
+    }
     sync() {
         for (const lease of this.leases.values())
             if (Date.now() >= lease.expires) this.disconnect(lease);
@@ -365,6 +399,7 @@ export class Sessions {
             writeMessage(lease.control, {
                 v: protocolVersion,
                 state: lease.approved ? "approved" : "pending",
+                adb: this.adbTargets(lease),
                 usbFeedback: lease.usb ? true : undefined,
                 usb: lease.usb
                     ? lease.devices.flatMap(id => this.usbTarget(lease, id) ?? [])
@@ -403,6 +438,7 @@ export class Sessions {
                 )
                     return socket.destroy();
                 const usb = device === usbControl;
+                const adbServer = device === adbControl;
                 if (device?.startsWith("usb:") && !usb) {
                     const match = usbChannel.exec(device);
                     const target = match && this.usbTarget(prior, match[1]);
@@ -411,9 +447,12 @@ export class Sessions {
                     this.usb.open(id, target, match[3], socket);
                     return;
                 }
-                if (device !== null && !usb) {
+                if (device !== null && !usb && !adbServer) {
                     const boot = device.startsWith(fastbootPrefix);
-                    const key = boot ? device.slice(fastbootPrefix.length) : device;
+                    const channel = prior?.channels?.get(device);
+                    const key = boot
+                        ? device.slice(fastbootPrefix.length)
+                        : (channel?.device ?? device);
                     const entry = this.devices.entries.get(key);
                     const transport = prior && this.transport(prior, key);
                     if (
@@ -421,6 +460,7 @@ export class Sessions {
                         !entry ||
                         !transport ||
                         boot !== (typeof transport === "string") ||
+                        (prior.adbServer && !boot && channel?.transport !== transport) ||
                         prior.streams.size >= 64
                     ) {
                         socket.destroy();
@@ -450,13 +490,14 @@ export class Sessions {
                             rules?.fastboot,
                         );
                     } else {
-                        bridge(
+                        const serve = channel ? serveAdbService : bridge;
+                        serve(
                             socket,
                             transport,
                             this.devices.port,
                             entry.features,
                             () => !!this.devices.fastboot && prior.fastboot.includes(key),
-                            rules?.adb,
+                            rules?.adb ?? [],
                             this.devices.contact(key),
                         );
                     }
@@ -476,6 +517,8 @@ export class Sessions {
                 const approved = !!member || !!prior?.approved;
                 const lease: Lease = {
                     control: socket,
+                    adbServer: adbServer || undefined,
+                    channels: adbServer ? new Map() : undefined,
                     usb: usb || undefined,
                     id,
                     name,

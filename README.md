@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-以下命令用于**普通共享**。需要真实 USB 序列号时，直接看下方「Linux USB 独占预览」，不要使用共享模式的 `@latest` 命令。
+以下命令用于**普通共享**。要用原版 `adb` 按真实序列号访问共享手机，请看「序列号共享预览」；需要原生 USB 节点请看「Linux USB 独占预览」。两项预览均需同一批已校验的本地包，不用 `@latest`。
 
 **仅限可信、隔离的网络，绝不直接暴露到公网。** 设备连接、管理页和手机投屏均不验证服务器身份，也不提供传输加密。管理密码、令牌、设备命令和投屏内容都可能在传输途中被查看或篡改。
 
@@ -50,9 +50,29 @@ Server 为每个连接生成随机挑战。Client 用原有的 Ed25519 私钥对
 
 私钥保存在 `STAFF_DEVICE_HOME/client/*.key`，按服务端主机名或 IP 和端口、本地 ADB 端口、接入范围（USB 独占、独立共享或指定权限组）分别保存。相同组合保留原文件即可在重启后恢复已批准的权限；切换组合使用对应身份。只改 `--name` 不改变身份。新容器没有原文件会生成新身份，必须重新审批；密钥损坏或无法读写时不会退回临时身份。
 
+## 序列号共享预览（Server 0.2.8 / Client 0.2.3）
+
+手机仍由办公电脑原版 ADB 管理。使用本分支配套的本地包，按普通共享方式启动办公电脑 Server；不需 `--usbip`。容器内需 Node.js 24+、原版 adb、可用的私有回环端口和到 Server 的网络。无需在 Docker 宿主机安装接收器、加载模块、给容器挂设备目录或增加特权。重建后保留审批需复用本环境私有的 `STAFF_DEVICE_HOME`，可以用已有持久目录。
+
+```sh
+# 在独立容器中，先于 adb 或其他会启动 ADB 守护进程的工具运行
+staff-device-client -d --adb-server --server 192.168.1.100
+
+# 管理页核对指纹、批准后再执行
+adb devices -l
+adb -s SERIAL shell echo ok
+staff-device-client status --json
+staff-device-client wait-ready --device DEVICE_ID --timeout 180
+```
+
+- 可加 `--group NAME`；使用原共享身份、审批和权限组。移除一台只关闭该设备的通道。在线独立序列号客户端可以清空设备保留审批，撤权则删除身份。掉线时清空本地在线列表，重连后按最新分配恢复，不重放命令。
+- Client 只在 `127.0.0.1` 提供本地 ADB 协议入口。端口（默认 5037）占用则拒绝启动，不会关闭已有服务。也可在启动前为 Client 和每个调用方设置同一 `ANDROID_ADB_SERVER_PORT`，或配合使用 `--adb-port PORT` 和 `adb -P PORT`。只在可信、独立的容器网络命名空间中使用，不要发布该端口。设备通信仍是未加密的 v2。
+- `SERIAL` 是已核验的硬件序列号，`DEVICE_ID` 取自 `status` 的 `devices[].id`。`adb devices -l` 的 USB 信息来自办公电脑，`transport_id` 只标识当前容器内的一次连接，不是物理身份。不会生成 USB 设备节点，仍用办公电脑的手机调试密钥。共享 Fastboot 仍使用下文 TCP 登记，不属于这个 ADB 入口。
+- 此预览仅实现受限的 ADB 协议子集，支持设备跟踪、选择、Shell 和文件同步等设备服务，不透明转发办公电脑 5037。`adb forward`、`reverse`、`kill-server`、`connect`、`disconnect` 等管理请求不可用。依赖未支持命令的工具请先 `staff-device-client stop`，再以相同地址、端口及组启动不带 `--adb-server` 的原共享方式。降级旧 Server 前核对授权备份，旧版不识别清空后保留的独立共享审批。
+
 ## Linux USB 独占预览（Server 0.2.8 / Client 0.2.3）
 
-**需要容器看到真实 USB 序列号时才选此模式。** 手机接在 Linux 办公电脑上，另一台 Linux 电脑接收 USB 接口并将它交给指定容器。普通共享仍用上面的快速开始，无需接收器。USB 独占只交接本机手机的标准 ADB 或 Fastboot 接口，不接管 MTP，不开启无线调试。
+**需要真实 USB 设备节点、独立调试身份或原生 Fastboot 时才选此模式。** 手机接在 Linux 办公电脑上，另一台 Linux 电脑接收 USB 接口并将它交给指定容器。普通共享仍用上面的快速开始，无需接收器。USB 独占只交接本机手机的标准 ADB 或 Fastboot 接口，不接管 MTP，不开启无线调试。
 
 ### 部署前检查
 
@@ -270,7 +290,7 @@ npx --offline -y --package ./staff-device-client-0.2.3.tgz staff-device-client -
 
 也可在源码构建后直接运行 `node packages/client/dist/main.js` 并附上同样参数。Client 默认是前台常驻进程，按容器生命周期单独启动一次，不要放在每次执行的 Shell 初始化脚本里。客户端的 Linux 抽象套接字或 Windows 命名管道用于防止重复启动。
 
-两端均支持 `ADB_PATH` 和 `ANDROID_ADB_SERVER_PORT`；Client 可用 `--adb-port` 覆盖。测试程序也必须用同一客户端 ADB Server（默认 5037）。使用独立、初始无设备的环境，不与办公电脑的 ADB Server 共用；启动发现既有设备时客户端会拒绝接入。共享模式审批后直接运行 `adb devices`、`adb shell`，多设备请使用 `adb -s 127.0.0.1:端口 …`。
+两端均支持 `ADB_PATH` 和 `ANDROID_ADB_SERVER_PORT`；Client 可用 `--adb-port` 覆盖。测试程序也必须用同一客户端 ADB Server（默认 5037）。使用独立、初始无设备的环境，不与办公电脑的 ADB Server 共用；启动发现既有设备时客户端会拒绝接入。默认共享模式审批后直接运行 `adb devices`、`adb shell`，多设备请使用 `adb -s 127.0.0.1:端口 …`。
 
 - 本机管理员授权的是**整个执行环境**，包含有权访问其回环地址的 SSH 和 Shell 使用者。程序不隔离整个网络，不阻止执行环境另行连接其它地址。批准 ADB 代表允许广泛设备操作，包括 Shell、文件读写和重启，请用专用测试机。
 - 共享模式只桥接指定 transport 的设备服务，不转发办公电脑整个 ADB Server。目标为日常 Shell、日志、同步文件、安装及常用设备端 socket；不支持任意 USB 透传。共享模式下 `adb reverse` 保持禁用：直接转发给办公电脑 ADB Server 不能保证端口回到原容器，也无法保证断线时只清理本会话的映射。不是所有原版命令和测试框架都已验证。

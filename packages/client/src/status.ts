@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP|--usbip] [--adb-port PORT]
+export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP] [--adb-server|--usbip] [--adb-port PORT]
        staff-device-client usb-receiver --server HOST[:PORT] --slot NAME --uid UID
        staff-device-client logs [--adb-port PORT]
        staff-device-client stop [--adb-port PORT]
@@ -17,8 +17,9 @@ export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--na
   --group GROUP         Request a permission group. Omit for an independent client.
                         1-64 ASCII letters, digits, dots, hyphens or underscores;
                         start with a letter or digit. The host must approve the request.
+  --adb-server          Preview: serve approved devices by serial on a free local ADB port
   --usbip               Linux USB slot (or STAFF_DEVICE_USBIP=1); requires Server 0.2.8+ --usbip
-  --adb-port PORT       Dedicated local ADB daemon (ANDROID_ADB_SERVER_PORT, default 5037)
+  --adb-port PORT       Dedicated local ADB port (ANDROID_ADB_SERVER_PORT, default 5037)
   --device ID|ADDRESS   Device ID, unique ID prefix (8+ characters) or loopback ADB address
   --timeout SECONDS     wait-ready deadline (default 180). Select one device if there are several.
   --after-boot ID       Require a different boot ID from the one recorded before reboot
@@ -33,7 +34,7 @@ Examples (Windows or Linux):
 Requires Server protocol v2 (0.2.3+). TCP is unencrypted; use a trusted isolated network.
 Keep STAFF_DEVICE_HOME/client private and writable across restarts. Never bake keys into images.
 No prompts. Verify the client fingerprint and approve on the host.
-Use ADB_PATH and FASTBOOT_PATH to override tool paths. Start with an empty local ADB server.
+Use ADB_PATH and FASTBOOT_PATH to override tool paths. With --adb-server, start before local adb.
 Run once per container. Use stop from the same account and ADB port, Ctrl+C or SIGTERM to exit.`;
 
 export function lockPath(port: number) {

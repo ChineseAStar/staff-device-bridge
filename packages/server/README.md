@@ -22,6 +22,12 @@ Before public release, use `npx -y --package ./staff-device-server-0.2.8.tgz sta
 3. For remote access choose the reachable LAN IPv4 address and device port in Settings, save and restart. Restrict the device port to trusted test hosts and the admin port to trusted management computers. Do not expose the ADB server port.
 4. Share only the `Client:` command. Before granting devices, compare the pending client fingerprint with the SHA256 fingerprint printed by `staff-device-client`. A grant gives the entire test environment broad ADB shell access.
 
+## Shared ADB by serial (preview)
+
+Use matching verified local packages from the same build. On the phone host, start the ordinary Server. In a dedicated container, before any local adb daemon starts, run `staff-device-client -d --adb-server --server HOST` (optional `--group NAME`). No USB mount or host receiver is required. This reuses the existing shared identity and approvals. A busy loopback port fails startup without stopping the other service. Do not publish this port. The network trust requirements still apply.
+
+Use `adb devices -l` and `adb -s SERIAL shell echo ok` after approval. Use `devices[].id` from `status --json` for `wait-ready`. The USB metadata describes the phone host, not local USB nodes. Device lists, tracking and selected device services are supported; this is not a transparent daemon proxy. Server management commands and forward/reverse are unavailable. To revert, run `staff-device-client stop` and restart without `--adb-server`.
+
 ## Exclusive Linux USB preview (0.2.8, Client 0.2.3+)
 
 Verify the local Server and Client packages against a trusted `SHA256SUMS`; do not rely on `@latest`. Opt in with `staff-device-server --usbip --host HOST` on native Linux with Python 3.9+, USB device permissions and an authorized phone. Check `adb server-status` for LIBUSB and single-device attach/detach support. The option does not switch an already running ADB server. Follow the [receiver and Docker setup](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md) using verified builds. Never expose raw USB/IP or ADB ports. Use only trusted, isolated hosts and networks; USB traffic reaches the receiver kernel.

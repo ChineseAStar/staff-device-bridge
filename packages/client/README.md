@@ -24,6 +24,12 @@ Before approving a request on the local management page, verify the requested gr
 
 Each new identity needs one approval, including when joining an existing group. Group devices and optional USB Fastboot permissions are shared and updated together. Vendor extensions are session-specific and never inherited. Device access is shared by default. The operator may temporarily give one client exclusive access or pause all clients for manual control. These actions can disconnect existing streams without revoking approval; interrupted commands are not replayed.
 
+## Shared ADB by serial (preview)
+
+Use matching verified local packages from the same build. On the phone host, start the ordinary Server. In a dedicated container, before any local adb daemon starts, run `staff-device-client -d --adb-server --server HOST` (optional `--group NAME`). No USB mount or host receiver is required. This reuses the existing shared identity and approvals. A busy loopback port fails startup without stopping the other service. Do not publish this port. The network trust requirements still apply.
+
+Use `adb devices -l` and `adb -s SERIAL shell echo ok` after approval. Use `devices[].id` from `status --json` for `wait-ready`. The USB metadata describes the phone host, not local USB nodes. Device lists, tracking and selected device services are supported; this is not a transparent daemon proxy. Server management commands and forward/reverse are unavailable. To revert, run `staff-device-client stop` and restart without `--adb-server`.
+
 ## Exclusive Linux USB preview (0.2.3, Server 0.2.8+)
 
 Use the verified local Client package on both the Docker host and in the container, not `@latest`. Check the trusted `SHA256SUMS` first. Use isolated, trusted machines only. The Docker host must trust the server: its USB/IP stream reaches the host kernel. Load `vhci_hcd`, install `usbip` and `mknod`, and supervise `staff-device-client usb-receiver --server HOST --slot lab1 --uid 1000` as root on that host. Wait for the receiver to be ready before starting the container. Use a separate slot per environment; the UID must match the container user. Do not give Docker API access or host privileges to the application.

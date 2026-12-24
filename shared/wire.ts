@@ -19,6 +19,17 @@ export type Attached = {
     bootId?: string;
     model?: string;
 };
+// The local ADB gateway never chooses a host transport. A channel is valid only
+// for one uninterrupted assignment and enumeration on this specific lease.
+export const adbControl = "adb:control";
+export type AdbTarget = {
+    id: string;
+    serial: string;
+    remote: boolean;
+    channel: string;
+    details: string;
+    features: string;
+};
 // Fastboot uses its own signed channel name.
 export const usbChannel = /^usb:([0-9a-f-]{36}):(adb|fastboot):((?!00)[0-7][a-f0-9]{7})$/;
 export const usbControl = "usb:control";
@@ -29,6 +40,7 @@ export type Update = {
     v: number;
     state: "pending" | "approved" | "revoked";
     devices: Attached[];
+    adb?: AdbTarget[];
     usb?: UsbTarget[];
     usbFeedback?: true;
 };
@@ -51,7 +63,7 @@ export function messages(socket: Socket, receive: (value: unknown) => void, once
         buffer = Buffer.concat([buffer, chunk]);
         while (buffer.length) {
             const pos = buffer.indexOf(10);
-            const limit = once ? 8192 : 32768;
+            const limit = once ? 8192 : 65536;
             if (pos > limit || (pos < 0 && buffer.length > limit)) {
                 socket.destroy(Error("Bridge message too large"));
                 return;
