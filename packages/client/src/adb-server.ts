@@ -1,3 +1,4 @@
+import { AdbForwards } from "./adb-forward.js";
 import { once } from "node:events";
 import { createServer, type Socket } from "node:net";
 import { adbAccepted, type AdbTarget, type Attached } from "../../../shared/wire.js";
@@ -58,6 +59,24 @@ export class SharedAdb {
     private devices: Target[] = [];
     private next = 1;
     private readonly listener = createServer(socket => this.accept(socket));
+    private readonly forwards = new AdbForwards((socket, target, service) => {
+        socket.on("error", () => socket.destroy());
+        socket.setTimeout(15000, () => socket.destroy());
+        this.connect(socket, target, stream => {
+            // Don't expose the service status or send any application bytes until
+            // the Server has switched out of ADB request parsing.
+            stream.write(frame(service));
+            stream.on("readable", function status() {
+                const ack: Buffer | null = stream.read(4);
+                if (!ack) return;
+                stream.off("readable", status);
+                if (socket.destroyed || ack.toString("latin1") !== "OKAY") return stream.destroy();
+                socket.setTimeout(0);
+                stream.pipe(socket);
+                socket.pipe(stream);
+            });
+        });
+    });
     private readonly selected = new Map<Socket, string>();
     private readonly subscriptions = new Map<Socket, () => void>();
 
@@ -86,6 +105,7 @@ export class SharedAdb {
                 throw Error("Reused ADB channel");
             return { ...t, transport: old?.transport ?? this.next++ };
         });
+        this.forwards.sync(this.devices);
         for (const [socket, channel] of this.selected) {
             if (!this.devices.some(d => d.channel === channel)) socket.destroy();
         }
@@ -98,23 +118,29 @@ export class SharedAdb {
             this.subscriptions.delete(socket);
         });
         socket.setTimeout(10000, () => socket.destroy());
-        // Read exactly one host request. Following bytes belong to the device
-        // service, and must not be decoded, re-encoded or sent as host commands.
+        this.readRequest(socket, 1024, data => this.request(socket, data.toString("latin1")));
+    }
+    private readRequest(
+        socket: Socket,
+        limit: number,
+        receive: (data: Buffer, header: Buffer) => void,
+    ) {
+        let header: Buffer | null = null;
         let length = 0;
         const read = () => {
-            if (!length) {
-                const header: Buffer | null = socket.read(4);
+            if (!header) {
+                header = socket.read(4);
                 if (!header) return;
                 const text = header.toString("latin1");
                 if (!/^[a-f\d]{4}$/i.test(text)) return socket.destroy();
                 length = parseInt(text, 16);
-                if (!length || length > 1024) return socket.destroy();
+                if (!length || length > limit) return socket.destroy();
             }
             const data: Buffer | null = socket.read(length);
             if (!data) return;
             socket.off("readable", read);
             if (data.length !== length) return socket.destroy();
-            this.request(socket, data.toString("latin1"));
+            receive(data, header);
         };
         socket.on("readable", read);
     }
@@ -125,8 +151,13 @@ export class SharedAdb {
         this.subscriptions.set(socket, notify);
         notify();
     }
-    private request(socket: Socket, request: string) {
+    private request(socket: Socket, request: string, pinned?: Target) {
         const reply = (value: string) => socket.end("OKAY" + frame(value));
+        if (
+            pinned &&
+            !/^host:(?:list-forward$|forward:|killforward:|killforward-all$)/.test(request)
+        )
+            return fail(socket, "unsupported request after transport selection");
         if (request === "host:version") return reply("0029");
         if (request === "host:host-features") return reply("");
         if (request === "host:devices" || request === "host:devices-l")
@@ -143,13 +174,16 @@ export class SharedAdb {
             });
         }
         const query =
-            /^(host|host-usb|host-local|host-serial:[\w.-]+|host-transport-id:\d+):(features|get-state|get-devpath|get-serialno|wait-for-(any|usb|local)-(device|disconnect))$/.exec(
+            /^(host|host-usb|host-local|host-serial:[\w.-]+|host-transport-id:\d+):(list-forward|forward:.*|killforward:.*|killforward-all|features|get-state|get-devpath|get-serialno|wait-for-(any|usb|local)-(device|disconnect))$/.exec(
                 request,
             );
         if (query) {
             const [, scope, operation, mode, wait] = query;
+            if (!pinned && scope === "host" && operation === "list-forward")
+                return reply(this.forwards.list());
             const matches = () =>
                 this.devices.filter(d => {
+                    if (pinned && pinned.channel !== d.channel) return false;
                     if ((mode === "usb" && d.remote) || (mode === "local" && !d.remote))
                         return false;
                     return (
@@ -183,6 +217,14 @@ export class SharedAdb {
                     candidates.length ? "more than one device/emulator" : "device not found",
                 );
             const [device] = candidates;
+            if (operation === "list-forward") return reply(this.forwards.list(device.channel));
+            if (operation.startsWith("forward:") || operation.startsWith("killforward")) {
+                socket.write("OKAY");
+                return this.forwards.change(device, operation).then(
+                    port => socket.end("OKAY" + (port ? frame(port) : "")).destroySoon(),
+                    error => fail(socket, error.message),
+                );
+            }
             if (operation === "features") return reply(device.features);
             if (operation === "get-state") return reply("device");
             if (operation === "get-serialno") return reply(device.serial);
@@ -210,6 +252,35 @@ export class SharedAdb {
             );
         const [target] = selected;
         this.selected.set(socket, target.channel);
+        this.connect(socket, target, (stream, detach) => {
+            socket.write(adbAccepted);
+            if (request.startsWith("host:tport:")) {
+                const id = Buffer.alloc(8);
+                id.writeBigUInt64LE(BigInt(target.transport));
+                socket.write(id);
+            }
+            // Recent adb clients select a transport before issuing host:forward.
+            // Keep the selection pinned; never send a host request upstream.
+            this.readRequest(socket, 0xffff, (data, header) => {
+                if (data.subarray(0, 5).toString("latin1") === "host:") {
+                    detach();
+                    if (data.length > 1024 || socket.readableLength)
+                        return fail(socket, "invalid host request");
+                    return this.request(socket, data.toString("latin1"), target);
+                }
+                socket.setTimeout(0);
+                stream.write(Buffer.concat([header, data]));
+                stream.pipe(socket);
+                socket.pipe(stream);
+            });
+        });
+    }
+    private connect(
+        socket: Socket,
+        target: AdbTarget,
+        ready: (stream: Socket, detach: () => void) => void,
+    ) {
+        const closed = () => socket.destroySoon();
         const upstream = this.open(target.channel, stream => {
             if (socket.destroyed) return stream.destroy();
             const accepted = () => {
@@ -223,19 +294,14 @@ export class SharedAdb {
                     !this.devices.some(d => d.channel === target.channel)
                 )
                     return stream.destroy();
-                socket.setTimeout(0);
-                socket.write(ack);
-                if (request.startsWith("host:tport:")) {
-                    const id = Buffer.alloc(8);
-                    id.writeBigUInt64LE(BigInt(target.transport));
-                    socket.write(id);
-                }
-                stream.pipe(socket);
-                socket.pipe(stream);
+                ready(stream, () => {
+                    stream.off("close", closed);
+                    stream.destroy();
+                });
             };
             stream.on("readable", accepted);
         });
         socket.once("close", () => upstream.destroy());
-        upstream.once("close", () => socket.destroySoon());
+        upstream.once("close", closed);
     }
 }

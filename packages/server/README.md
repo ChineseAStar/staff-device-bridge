@@ -4,39 +4,56 @@ Host for [Staff Device Bridge](https://github.com/ChineseAStar/staff-device-brid
 
 **Use only on a trusted, isolated network. Never expose the bridge directly to the public internet.** There is no server authentication or transport encryption. Anyone on the network path can read or alter admin passwords, tokens, device commands and screen streams.
 
-**Protocol v2 requires Server 0.2.3+ and Client 0.2.1+.** Device protocol v2 uses TCP (default port 9528) and is incompatible with v1. TLS, certificates, `--pin` and `--show-pin` are no longer supported. Neither side automatically reads, migrates or deletes old certificate or `.pin` files. Existing permissions and the admin password remain valid.
+**Server 0.2.8 and Client 0.2.3 are not published yet.** Use verified local packages from the same build, not npm’s `latest`. Upgrade both ends together. Existing approvals and the admin password carry over with the original server settings and client keys. The device service still uses TCP protocol v2, but the shared connection has changed; do not pair it with an older client.
 
-For **shared mode**, check the publisher and release, then run on the computer connected to the phones:
+## Share devices by serial
+
+On the phone host, verify the package against a trusted `SHA256SUMS`, install it in a dedicated environment and choose a reachable LAN IPv4 address from the list. npm needs access to runtime dependencies on first install.
 
 ```sh
-npx -y staff-device-server@latest --list-interfaces
-npx -y staff-device-server@latest --host 192.168.1.100 --port 9528 --web-port 9527
+npm install -g ./staff-device-server-0.2.8.tgz
+staff-device-server --version
+staff-device-server --list-interfaces
+staff-device-server --host 192.168.1.100 --port 9528 --web-port 9527
 ```
 
-Replace the example with your local IPv4 address. The device and admin services listen on the same address (loopback by default). Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, local ADB server port and tool paths for this run. `--list-interfaces` exits without starting any services.
+1. Authorize this computer for USB debugging on the phones. Confirm the devices with `adb devices -l` on the host. Keep its ADB server private. Allow only trusted test hosts to reach port 9528 and management computers to reach 9527.
+2. Keep Server running. Open the printed `Admin:` or `Remote admin:` address. Use the existing password or read `~/.staff-device/admin-password.txt` as the service account. Never share credentials.
+3. In each dedicated test environment, install the verified Client package and start it **before** any local ADB daemon. The `Client:` and `Client (background):` lines in the Server log assume this CLI is installed. Replace `HOST` with the reachable device service address (`HOST:PORT` if not using 9528). Omit `--group` for independent approval, or append `--group android-test` to request membership.
 
-Before public release, use `npx -y --package ./staff-device-server-0.2.8.tgz staff-device-server` with a verified local tarball. npm must resolve the runtime dependencies on first install. Run `--help` for environment overrides or `--version` to inspect the installed CLI.
+    ```sh
+    npm install -g --offline ./staff-device-client-0.2.3.tgz
+    staff-device-client -d --server HOST
+    ```
 
-1. Keep the server running. Use the `Admin:` or `Remote admin:` address and your existing password or the generated password in `~/.staff-device/admin-password.txt`. Never share credentials.
-2. Allow USB debugging on the test phones. Check the tools in Settings. Fastboot is optional. The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone. Local browsers prefer WebCodecs. Remote browsers without WebCodecs fall back to software decoding for H.264 Baseline.
-3. For remote access choose the reachable LAN IPv4 address and device port in Settings, save and restart. Restrict the device port to trusted test hosts and the admin port to trusted management computers. Do not expose the ADB server port.
-4. Share only the `Client:` command. Before granting devices, compare the pending client fingerprint with the SHA256 fingerprint printed by `staff-device-client`. A grant gives the entire test environment broad ADB shell access.
+4. In the console, compare the full SHA256 fingerprint with the Client output and review the requested group and devices before approving. Background startup is not approval. Anyone with access to the client's loopback port can use the granted devices, including shell, file and reboot operations.
+5. In the test environment, use the real serial from `adb devices -l` with the stock CLI. Use `devices[].id` from `status --json` for waits across a disconnect.
 
-## Shared ADB by serial (preview)
+    ```sh
+    staff-device-client status --json
+    adb devices -l
+    adb -s SERIAL shell echo ok
+    staff-device-client wait-ready --device DEVICE_ID --timeout 180
+    ```
 
-Use matching verified local packages from the same build. On the phone host, start the ordinary Server. In a dedicated container, before any local adb daemon starts, run `staff-device-client -d --adb-server --server HOST` (optional `--group NAME`). No USB mount or host receiver is required. This reuses the existing shared identity and approvals. A busy loopback port fails startup without stopping the other service. Do not publish this port. The network trust requirements still apply.
+Client serves the approved devices on `127.0.0.1:5037` by default. Leave that port free and do not publish it. If occupied, startup fails without stopping the existing service. Choose a free client port with `--adb-port PORT` on launch and all local Client commands, and use `adb -P PORT` in that environment. This is independent of the host's `--adb-port`.
 
-Use `adb devices -l` and `adb -s SERIAL shell echo ok` after approval. Use `devices[].id` from `status --json` for `wait-ready`. The USB metadata describes the phone host, not local USB nodes. Device lists, tracking and selected device services are supported; this is not a transparent daemon proxy. Server management commands and forward/reverse are unavailable. To revert, run `staff-device-client stop` and restart without `--adb-server`.
+Shared mode replaces the previous per-device ADB connections. No receiver or USB mount is needed. USB metadata describes the phone host, not a local device node. Client supports listing, tracking and selected device services such as shell and file sync, not unrestricted access to the host ADB server. Shared Fastboot still uses separate TCP registrations.
 
-## Exclusive Linux USB preview (0.2.8, Client 0.2.3+)
+`adb forward` binds **only to the client's `127.0.0.1`**, not the phone host. For example, `adb -s SERIAL forward tcp:0 tcp:8080` prints the client port allocated for the phone's TCP port 8080. **`adb reverse` is not supported in shared mode.**
 
-Verify the local Server and Client packages against a trusted `SHA256SUMS`; do not rely on `@latest`. Opt in with `staff-device-server --usbip --host HOST` on native Linux with Python 3.9+, USB device permissions and an authorized phone. Check `adb server-status` for LIBUSB and single-device attach/detach support. The option does not switch an already running ADB server. Follow the [receiver and Docker setup](https://github.com/ChineseAStar/staff-device-bridge/blob/codex-cloud/README.md) using verified builds. Never expose raw USB/IP or ADB ports. Use only trusted, isolated hosts and networks; USB traffic reaches the receiver kernel.
+- The listener must be `tcp:0` or `tcp:PORT`. Device targets are limited to `tcp:PORT`, `localabstract:NAME` (1–107 ASCII letters, digits or `._-`) and `jdwp:PID`. Use 1–65535 for `PORT` and 1–2147483647 for `PID`, without leading zeros.
+- Use `adb forward --list` to inspect mappings. Rebinding and removal are scoped to the selected device (`--no-rebind`, `--remove tcp:PORT`, `--remove-all`). Each Client supports up to 128 forwards with 64 concurrent connections each. Device loss, revocation or a Server disconnect closes the affected listeners and connections. Recreate forwards after reconnecting.
+
+## Exclusive Linux USB/IP preview
+
+Use `staff-device-server --usbip --host HOST` on native Linux with a local IPv4 address, Python 3.9+, USB device permissions and an authorized phone. Check `adb server-status` for LIBUSB and single-device attach/detach support. The option does not switch an already running ADB server. This mode requires a Docker host receiver and a dedicated slot mounted into the container. Mount-free USB/IP is still under investigation. Follow the [USB instructions in the matching source tree](../../README.md#linux-usb-独占预览) for receiver setup and return checks. Never expose raw USB/IP or ADB ports. Use only mutually trusted, isolated hosts; USB traffic reaches the receiver kernel.
 
 Approve the separate USB identity explicitly. No groups or remote addresses. The client gets the full ADB interface, including reboot requests, not shared-mode service filtering. Fastboot requires a separate grant and only allows getvar and reboot commands. Register different mode serials in advance. While exclusive, web control and shared access are suspended; clearing the devices preserves approval. New container ADB keys require on-phone authorization.
 
 To return one device, remove its assignment. To return all devices, stop the USB client first. For each Android phone, check `adb devices -l` and `adb -s SERIAL shell echo ok` on the phone host before stopping the corresponding receiver. An `attach` acknowledgement alone is insufficient. Check the device card for a pending return, a busy interface, a detached device or an unconfirmed return. Do not force `adb reconnect` or restart global ADB.
 
-Shared clients can continue on other phones. To disable USB globally after all returns, restart this Server without `--usbip` during maintenance. Keep the approvals and volumes; do not open the new USB grant files with an older server without verifying compatibility. See the matching source README for deployment, acceptance and rollback.
+Shared clients can continue on other phones. To disable USB globally after all returns, restart this Server without `--usbip` during maintenance. Keep the approvals and volumes. Before downgrading, verify a compatible backup; older servers may not understand USB grants or cleared independent assignments.
 
 ## WSL2 (Server 0.2.5+)
 
@@ -46,7 +63,9 @@ The Windows source runs the same installation under Windows Node, retaining the 
 
 ## Common commands
 
-Open 常用命令 in the admin console to copy Docker launch, status, logs, wait, stop, ADB and PM2 commands. Generated npm commands use `@latest`. The web launcher defaults to background mode (`-d`, Client 0.2.2+); uncheck it for foreground use. `logs` shows recent background output. Local tarball mode uses the filename of the matching build. The page does not execute the commands.
+The 常用命令 page provides copyable launch, status, logs, wait, stop, ADB and PM2 commands. It does not run them. The Clients, Groups and 常用命令 pages default to the installed Client CLI and background startup (`-d`). For offline use without installation, select the verified Client tarball from the same build in the working directory. Uncheck background mode for foreground use. Only use the PM2 examples for an existing process named `staff-device`.
+
+Run `staff-device-server --help` for all options. Flags override environment variables, saved settings and defaults. `--home`, `--adb-port`, `--adb-path`, `--fastboot-path` and `--scrcpy-server-path` override the configuration directory, host ADB server port and tool paths for this run. `--list-interfaces` exits without starting services.
 
 ## Web administration
 
@@ -58,20 +77,17 @@ Open 常用命令 in the admin console to copy Docker launch, status, logs, wait
 
 ## Phone controls
 
+- The Web console and checksum-verified scrcpy-server 3.3.3 are included; no desktop scrcpy or Java installation is needed. Mirroring runs a temporary program on the phone. Local browsers prefer WebCodecs. Remote browsers without WebCodecs fall back to software decoding for H.264 Baseline.
 - Starting control wakes the phone automatically. Drag up on the screen with a mouse or finger to swipe. Read-only mirroring never wakes the device.
 - Enable charging stay-awake on a single phone or a selected batch. This changes the Android power setting, independently of network keep-alive. It survives disconnection and service restarts. Use Restore while online before removing the device or retiring the server; the original value is saved per physical phone in `profiles.json`.
 - Set a separate inactivity timeout (15–86400 seconds, including custom values) on one phone or a batch. The server writes and verifies `system screen_off_timeout` for the current Android user. This does not wake the phone or guarantee indefinite operation; device policies may shorten the interval. Restore the first saved timeout separately before switching Android users or retiring the server. Unexpected external changes block restoration.
 - The admin-only ADB terminal runs one non-interactive Android shell v2 command per request on the selected device, not on the host. Limits: 30 seconds and 256 KiB of output. Cancel closes the channel but may not stop a process on Android. As of Server 0.2.6, web commands, screen actions and interactive control (including mobile) leave client streams connected. Manual input may still affect automation.
 
-## Shared mode: approvals and sharing
+## Shared approvals and permissions
 
-For each connection the server sends a fresh random challenge. The client signs the challenge and the connection request together with its existing Ed25519 private key. Keys are scoped to the server hostname or IP and port, local ADB port and group (including no group). Each new identity requires one approval. For example:
+For each connection the server sends a fresh random challenge. The client signs the challenge and request together with its existing Ed25519 private key. Keys are scoped to the server hostname or IP and port, client ADB port and group (including no group). Keep those values unchanged to reuse an approved shared identity. Each new identity needs approval.
 
-```sh
-npx -y staff-device-client@latest --server 192.168.1.100:9528 --group android-test
-```
-
-- No `--group` means independent access. There is no default group. `--name` is only a display label. Knowing a group name never grants access.
+- No `--group` means independent access. There is no default group. `--name` is only a display label. Knowing a group name never grants access. Removing the last device from an independent client clears its assignments but keeps approval. Revoke the identity explicitly to require fresh approval.
 - The Groups page can create groups before any client connects, generate launch commands and manage offline or online members. New identities still require approval.
 - For a new group, select devices and optional USB Fastboot permissions, then approve and create the group in one step. For an existing group, review its members and inherited permissions, then approve and join. Changes apply to all members. Clearing devices keeps membership. Revoke one member without affecting others, or delete the group to revoke everyone in it. Vendor extensions are per client and device, never inherited or persisted.
 - The server saves approved fingerprints, groups and independent grants in `access.json` under `--home` (default `~/.staff-device`). Protect and back up this directory together with device profiles and remote registrations. Retain a separate private writable `STAFF_DEVICE_HOME` volume for each client. Do not share keys or bake them into images. Without its original client key, a container needs fresh approval. `stop` ends the session without revoking persistent access. Revoke even offline clients in the console.
@@ -85,6 +101,6 @@ Remote ADB keep-alive is opt-in per registered endpoint, with bulk editing in th
 
 Mobile access is off by default. Enable it in local Settings and allow only trusted devices to reach its port. Choose one phone and generate a single-use QR invitation (2 minutes, view-only unless explicitly granted control). Keep the code private. Generating a new code invalidates the previous unused code. Pairing grants no admin access. Sessions last up to 8 hours in the current tab. Revoke a session in Settings or close mobile access to revoke all sessions.
 
-In shared mode, Fastboot requires explicit permission per USB device, individually or via a group. Disabling it clears these grants; a missing executable blocks use without erasing them. Concurrent commands on the same device may be rejected as busy. It is not full USB redirection. Only enable mode switching after verifying the device can return to Android. Vendor diagnostics require exact additional grants; Fastboot vendor commands also need compatible USB drivers and the optional `usb` dependency. No Fastboot image transfers or flashing.
+In shared mode, Fastboot requires explicit permission per USB device, individually or via a group. Check `fastboot devices` in the client environment and use the listed target, e.g. `fastboot -s tcp:127.0.0.1:PORT getvar product`. Disabling it clears these grants; a missing executable blocks use without erasing them. Concurrent commands on the same device may be rejected as busy. It is not full USB redirection. Only enable mode switching after verifying the device can return to Android. Vendor diagnostics require exact additional grants; Fastboot vendor commands also need compatible USB drivers and the optional `usb` dependency. No Fastboot image transfers or flashing.
 
 Apache-2.0. See `scrcpy-LICENSE.txt` and `dist/THIRD-PARTY-NOTICES.txt` for third-party components.

@@ -83,17 +83,15 @@ jobs:
                   cd "$smoke"
                   npm install --no-save --ignore-scripts --omit=optional --no-audit --prefer-offline ../{client,server}.tgz
 
-                  # execFile needs a native executable on Windows. Only simulate connect/disconnect.
+                  # Host discovery uses execFile, which needs a native executable on Windows.
                   gcc -x c -o adb.exe - <<'C'
                   #include <stdio.h>
                   #include <string.h>
                   int main(int n, char **args) {
-                      if (n != 5) return 0;
-                      if (!strcmp(args[3], "disconnect")) return remove("endpoint");
-                      if (strcmp(args[3], "connect")) return 1;
-                      printf("connected to %s\n", args[4]);
-                      if (!freopen("endpoint", "w", stdout)) return 1;
-                      printf("%s", args[4]);
+                      if (n < 4 || !strcmp(args[3], "start-server")) return 0;
+                      if (strcmp(args[3], "-t")) return 1;
+                      if (n == 6 && !strcmp(args[5], "features")) puts("shell_v2");
+                      return 0;
                   }
                   C
                   node --input-type=module <<'JS'
@@ -104,10 +102,11 @@ jobs:
                   import { existsSync, readFileSync } from 'node:fs';
                   import { connect, createServer } from 'node:net';
                   import { resolve } from 'node:path';
+                  import { text } from 'node:stream/consumers';
                   import { test } from 'node:test';
 
-                  test('Web, bundled scrcpy, approval, reconnect and revocation', { timeout: 45000 }, async t => {
-                      const host = '127.0.0.1', home = process.cwd(), web = 19527, bridge = 19528;
+                  test('Web, bundled scrcpy, serial sharing, reconnect and revocation', { timeout: 60000 }, async t => {
+                      const host = '127.0.0.1', home = process.cwd(), web = 19527, bridge = 19528, localAdb = 19537;
                       const wait = (label, check) => t.waitFor(async () => (await check()) || assert.fail(label), {
                           timeout: 15000,
                       });
@@ -119,7 +118,8 @@ jobs:
                       }
                       function start(part, port, ...args) {
                           const env = { HOME: home, USERPROFILE: home, STAFF_DEVICE_HOME: home, PATH: home,
-                              ADB_PATH: resolve('adb.exe'), FASTBOOT_PATH: resolve('disabled.exe'),
+                              ADB_PATH: resolve(part === 'server' ? 'adb.exe' : 'disabled.exe'),
+                              FASTBOOT_PATH: resolve('disabled.exe'),
                               ANDROID_ADB_SERVER_PORT: port, DEVICE_HOST: host, DEVICE_PORT: bridge, WEB_PORT: web };
                           const main = `node_modules/staff-device-${part}/dist/main.js`;
                           const child = spawn(process.execPath, [main, ...args], { env });
@@ -129,30 +129,49 @@ jobs:
                           (part === 'server' ? child.stdout : child.stderr).on('data', b => child.output += b);
                           return child;
                       }
+                      const localClient = (...args) => start('client', localAdb, ...args);
+                      async function output(child) {
+                          const [stdout, [code]] = await Promise.all([text(child.stdout), once(child, 'close')]);
+                          assert.equal(code, 0);
+                          return stdout;
+                      }
 
-                      // Only serve discovery and tracking. Never run a device command.
+                      // Mock only the host ADB. Its transport numbers must not be the client's local IDs.
+                      const frame = value => Buffer.byteLength(value).toString(16).padStart(4, '0') + value;
+                      const serials = { 41: 'CI123', 42: 'CI456' };
+                      const rows = Object.entries(serials).map(([id, serial]) =>
+                          `${serial} device usb:1-${id} model:Mock transport_id:${id}\n`).join('');
                       const adb = await listen(socket => {
-                          let request = '';
+                          let request = '', serial;
                           socket.on('error', () => socket.destroy());
-                          socket.on('data', chunk => {
+                          socket.on('data', function receive(chunk) {
                               request += chunk;
                               if (request.length < 4 || request.length < 4 + parseInt(request.slice(0, 4), 16)) return;
-                              const row = 'CI123 device model:Mock transport_id:1\n';
-                              if (request === '000ehost:devices-l') {
-                                  const list = row + 'CI124 unauthorized\nCI125 offline\n';
-                                  return socket.end('OKAY' + list.length.toString(16).padStart(4, '0') + list);
+                              const command = request.slice(4);
+                              request = '';
+                              if (!serial) {
+                                  if (command === 'host:devices-l')
+                                      return socket.end('OKAY' + frame(rows + 'CI124 unauthorized\nCI125 offline\n'));
+                                  if (command === 'host:track-devices-l') return socket.write('OKAY' + frame(rows));
+                                  const target = /^host:transport-id:(\d+)$/.exec(command);
+                                  serial = target && serials[target[1]];
+                                  return serial ? socket.write('OKAY') : socket.end('FAIL0000');
                               }
-                              if (request.slice(4) !== 'host:track-devices-l') return socket.end('FAIL0000');
-                              socket.write('OKAY' + row.length.toString(16).padStart(4, '0') + row);
+                              if (command.startsWith('exec:') && command.includes('sys.boot_completed'))
+                                  return socket.end('OKAYshell\nboot\npackage\nRUNNING_UNLOCKED\n');
+                              if (command === 'exec:echo ok') return socket.end('OKAYok\n');
+                              if (command !== 'shell:getprop ro.serialno; cat' && command !== 'tcp:7100')
+                                  return socket.end('FAIL0000');
+                              socket.off('data', receive);
+                              socket.write('OKAY' + serial + '\n');
+                              socket.pipe(socket);
                           });
                       });
                       const probe = spawn(process.execPath, ['node_modules/staff-device-server/dist/assets/adb-probe.js', String(adb)],
                           { env: { HOME: home, USERPROFILE: home, PATH: home } });
-                      let info = '';
-                      probe.stdout.on('data', chunk => info += chunk);
-                      assert.equal((await once(probe, 'close'))[0], 0);
-                      assert.equal(JSON.parse(info).online, 1);
-                      assert(!info.includes('CI123'));
+                      const info = await output(probe);
+                      assert.equal(JSON.parse(info).online, 2);
+                      assert(!info.includes('CI123') && !info.includes('CI456'));
                       const server = start('server', adb, '--host', host, '--port', String(bridge), '--web-port', String(web));
                       const origin = `http://${host}:${web}`;
                       async function signIn(proc, origin, dir) {
@@ -182,7 +201,8 @@ jobs:
                       assert.equal((await fetch(origin + '/api/state', { redirect: 'error' })).status, 401);
                       const state = await api();
                       assert.equal(state.endpoint, `${host}:${bridge}`);
-                      assert(server.output.includes(`staff-device-client@latest -d --server ${host}:${bridge}`));
+                      assert(server.output.includes(`Client: staff-device-client --server ${host}:${bridge}`));
+                      assert(server.output.includes(`Client (background): staff-device-client -d --server ${host}:${bridge}`));
                       assert(!state.management.enabled && !('pin' in state) && !existsSync('identity.json'));
                       // Each control/data socket must prove possession against a fresh v2 challenge.
                       async function challenge() {
@@ -203,80 +223,193 @@ jobs:
                       assert(state.mirror && !state.fastbootEnabled);
                       assert.equal(scrcpy.path, resolve(`node_modules/staff-device-server/dist/assets/scrcpy-server-v${scrcpy.version}`));
 
-                      // A TCP relay lets us drop the control channel without terminating either process.
+                      // An unrelated listener must survive startup, without so much as a kill request.
+                      let connections = 0;
+                      const occupied = await listen(socket => {
+                          connections++;
+                          socket.end('existing service');
+                      });
+                      const collision = start('client', occupied, '--server', `${host}:${bridge}`);
+                      assert.equal((await once(collision, 'close'))[0], 1);
+                      assert(collision.output.includes('Cannot bind'));
+                      assert.equal(await text(connect(occupied, host)), 'existing service');
+                      assert.equal(connections, 1);
+                      assert.equal((await api()).clients.length, 0);
+
+                      // Talk to the packed client just as adb does. TCP chunks need not match ADB frames.
+                      function open(command) {
+                          const socket = connect(localAdb, host);
+                          t.after(() => socket.destroy());
+                          socket.write(frame(command));
+                          return socket;
+                      }
+                      const query = command => text(open(command));
+                      const stopped = () => assert.rejects(query('host:devices'), { code: 'ECONNREFUSED' });
+                      function reader(socket) {
+                          const chunks = socket[Symbol.asyncIterator]();
+                          let buffer = '';
+                          return async expected => {
+                              while (buffer.length < expected.length) {
+                                  const { value, done } = await chunks.next();
+                                  assert(!done, 'ADB stream closed early');
+                                  buffer += value;
+                              }
+                              assert.equal(buffer.slice(0, expected.length), expected);
+                              buffer = buffer.slice(expected.length);
+                          };
+                      }
+                      async function shell(serial) {
+                          const socket = open(`host:transport:${serial}`);
+                          const expect = reader(socket);
+                          await expect('OKAY');
+                          socket.write(frame('shell:getprop ro.serialno; cat'));
+                          await expect(`OKAY${serial}\n`);
+                          return { socket, expect };
+                      }
+                      async function transport() {
+                          const list = await query('host:devices-l');
+                          const row = /^OKAY[\da-f]{4}(CI123 +device usb:1-41 model:Mock transport_id:(\d+)\n)$/.exec(list);
+                          assert(row, 'Expected only the assigned USB serial and its local transport');
+                          assert.equal(list, 'OKAY' + frame(row[1]));
+                          return row[2];
+                      }
+
+                      // Only the first socket is the control channel; selections open separate data sockets.
                       let control;
                       const relay = await listen(socket => {
                           const upstream = connect(bridge, host);
-                          control = socket;
+                          control ??= socket;
                           socket.pipe(upstream).pipe(socket);
                           socket.on('error', () => socket.destroy()).on('close', () => upstream.destroy());
                           upstream.on('error', () => socket.destroy());
                       });
-                      const client = start('client', 19537, '--server', `${host}:${relay}`, '--name', 'ci');
+                      const client = localClient('--server', `${host}:${relay}`, '--name', 'ci');
                       const closed = once(client, 'close');
-                      const pending = await wait('pending client and mock device', async () => {
+                      const pending = await wait('pending client and mock devices', async () => {
                           const s = await api();
                           return client.output.includes('Waiting for approval') && s.clients[0]?.online &&
-                              s.devices[0]?.state === 'device' && s;
+                              s.devices.length === 2 && s.devices.every(d => d.state === 'device') && s;
                       });
-                      const [peer] = pending.clients, [device] = pending.devices;
-                      assert(peer.name === 'ci' && !peer.devices.length && device.serial === 'CI123' && !existsSync('endpoint'));
+                      const [peer] = pending.clients, [device, other] = pending.devices;
+                      assert(peer.name === 'ci' && !peer.approved && !peer.devices.length);
+                      assert.deepEqual([device.serial, other.serial], ['CI123', 'CI456']);
+                      assert.equal(await query('host:version'), 'OKAY' + frame('0029'));
+                      assert.equal(await query('host:devices'), 'OKAY0000');
+                      assert.match(await query('host:transport:CI123'), /^FAIL/);
+                      const track = reader(open('host:track-devices'));
+                      await track('OKAY0000');
                       const pre = await api({ op: 'createGroup', group: 'precreated', devices: [device.id], fastboot: [] });
                       assert(!pre.clients[0].approved && pre.groups[0].devices[0] === device.id);
                       await api({ op: 'deleteGroup', group: 'precreated', revision: pre.groups[0].revision });
                       assert.equal((await fetch(origin + '/api/shell', { method: 'POST', headers: { origin } })).status, 401);
-                      const lease = { client: peer.id, devices: [device.id] };
-                      assert.deepEqual((await api({ op: 'assign', ...lease })).clients[0].devices, lease.devices);
-                      const endpoint = () => readFileSync('endpoint', 'utf8');
-                      const address = await wait('ADB registration', endpoint);
-                      assert.match(address, /^127\.0\.0\.1:\d+$/);
+                      const assign = devices => api({ op: 'assign', client: peer.id, devices });
+                      const one = 'CI123\tdevice\n';
+                      assert.deepEqual((await assign([device.id])).clients[0].devices, [device.id]);
+                      await track(frame(one));
+                      const first = await transport();
+                      assert.equal(await query('host-usb:get-serialno'), 'OKAY' + frame('CI123'));
+                      assert.equal(await query('host-serial:CI123:features'), 'OKAY' + frame('shell_v2'));
+                      assert.equal(await query('host:wait-for-any-device'), 'OKAYOKAY');
+                      for (const cmd of ['host:kill', 'host:connect:localhost', 'host:transport:CI456',
+                          'host-serial:CI456:features', 'host:transport-id:41']) assert.match(await query(cmd), /^FAIL/, cmd);
+
                       control.destroy();
-                      await wait('disconnect', async () => !existsSync('endpoint') && (await api()).clients[0]?.online === false);
-                      await wait('reconnect', () => endpoint() === address);
+                      await track(frame(''));
+                      assert.equal(await query('host:devices'), 'OKAY0000');
+                      await wait('disconnect', async () => (await api()).clients[0]?.online === false);
+                      await track(frame(one));
+                      const resumedId = await transport();
+                      assert.notEqual(resumedId, first);
                       const [resumed] = (await api()).clients;
-                      assert(resumed.online && resumed.id === peer.id);
-                      assert.deepEqual(resumed.devices, lease.devices);
+                      assert(resumed.online && resumed.approved && resumed.id === peer.id);
+                      assert.deepEqual(resumed.devices, [device.id]);
+
+                      // Live service streams follow only their selected grant, not the whole device list.
+                      const kept = await shell('CI123');
+                      await assign([device.id, other.id]);
+                      await track(frame(one + 'CI456\tdevice\n'));
+                      const removed = await shell('CI456');
+                      // A forward is a client-local listener, never a host ADB command.
+                      const forward = command => query('host-serial:CI456:' + command);
+                      assert.match(await forward('forward:tcp:0;tcp:7100:other-host'), /^OKAYFAIL/);
+                      assert.match(await forward(`forward:tcp:${occupied};tcp:7100`), /^OKAYFAIL/);
+                      const answer = await forward('forward:tcp:0;tcp:7100');
+                      const port = Number(answer.slice(12));
+                      assert(port > 0 && answer === 'OKAYOKAY' + frame(String(port)));
+                      const spec = `tcp:${port};tcp:7100`;
+                      assert.match(await forward(`forward:norebind:${spec}`), /^OKAYFAIL/);
+                      assert.match(await query(`host-serial:CI123:forward:${spec}`), /^OKAYFAIL/);
+                      assert.equal(await query('host:list-forward'), 'OKAY' + frame(`CI456 tcp:${port} tcp:7100\n`));
+                      const tunnel = connect(port, host);
+                      t.after(() => tunnel.destroy());
+                      const expect = reader(tunnel);
+                      tunnel.write('early data');
+                      await expect('CI456\nearly data');
+                      const ready = localClient('wait-ready', '--device', 'CI456', '--timeout', '10', '--json');
+                      const view = JSON.parse(await output(ready));
+                      assert(view.ready && view.devices.length === 1 && view.devices[0].adb === 'CI456');
+                      assert.equal(view.devices[0].id, other.id);
+                      await assign([device.id]);
+                      await track(frame(one));
+                      await wait('removed channel closed', () => removed.socket.closed && tunnel.closed);
+                      assert.equal(await query('host:list-forward'), 'OKAY0000');
+                      await assert.rejects(once(connect(port, host), 'connect'), { code: 'ECONNREFUSED' });
+                      assert.equal(await transport(), resumedId);
+                      kept.socket.write('still here\n');
+                      await kept.expect('still here\n');
+
+                      // Clearing the last grant preserves approval but invalidates old transport IDs.
+                      const [empty] = (await assign([])).clients;
+                      assert(empty.online && empty.approved && !empty.devices.length);
+                      await track(frame(''));
+                      await wait('last channel closed', () => kept.socket.closed);
+                      assert.equal(await query('host:devices'), 'OKAY0000');
+                      await assign([device.id]);
+                      await track(frame(one));
+                      assert.notEqual(await transport(), resumedId);
+                      assert.match(await query(`host:transport-id:${resumedId}`), /^FAIL/);
+                      assert.match(await query(`host-transport-id:${resumedId}:wait-for-any-device`), /^FAIL/);
                       assert.equal((await api({ op: 'revoke', client: peer.id })).clients.length, 0);
                       assert.equal((await closed)[0], 0);
-                      assert(client.output.includes('Access revoked') && !existsSync('endpoint'));
+                      assert(client.output.includes('Access revoked'));
+                      await stopped();
 
                       // A non-interactive client can enroll and stop, but never bypass approval.
                       const groupArgs = ['--server', `${host}:${bridge}`, '--group', 'ci'];
-                      const unattended = start('client', 19537, ...groupArgs);
+                      const unattended = localClient(...groupArgs);
                       const exit = once(unattended, 'close');
                       const request = await wait('pending group request', async () => {
                           const [candidate] = (await api()).clients;
                           return candidate?.online && unattended.output.includes('Waiting for approval') && candidate;
                       });
-                      assert(!request.devices.length && !existsSync('endpoint'));
-                      assert(request.persistent && !request.approved && request.group === 'ci');
-                      const created = await api({ ...lease, client: request.id, op: 'join', group: 'ci', revision: null });
+                      assert(!request.devices.length && request.persistent && !request.approved && request.group === 'ci');
+                      assert.equal(await query('host:devices'), 'OKAY0000');
+                      const created = await api({ op: 'join', client: request.id, devices: [device.id], group: 'ci', revision: null });
                       assert.equal(created.groups.length, 1);
-                      await wait('approved group request', endpoint);
-                      const stop = start('client', 19537, 'stop');
-                      assert.equal((await once(stop, 'close'))[0], 0);
+                      const shared = async () => await query('host:devices') === 'OKAY' + frame(one);
+                      await wait('approved group request', shared);
+                      await output(localClient('stop'));
                       assert.equal((await exit)[0], 0);
-                      await wait('saved on stop', async () => (await api()).clients[0]?.saved && !existsSync('endpoint'));
+                      await stopped();
+                      await wait('saved on stop', async () => (await api()).clients[0]?.saved);
                       // The launcher must release its pipes and return only after ADB and the local lock are ready.
-                      const returning = start('client', 19537, '-d', ...groupArgs, '--name', 'renamed');
+                      const returning = localClient('-d', ...groupArgs, '--name', 'renamed');
                       assert.equal((await once(returning, 'close'))[0], 0);
-                      assert(returning.output.includes('started in background'));
                       try {
-                          await wait('restore approval after restart', endpoint);
+                          assert(returning.output.includes('started in background'));
+                          assert.equal(await query('host:version'), 'OKAY' + frame('0029'));
+                          await wait('restore approval after restart', shared);
                           const [member] = (await api()).clients;
                           assert(member.id === request.id && member.online && member.approved && member.group === 'ci');
-                          const duplicate = start('client', 19537, '--daemon', ...groupArgs);
+                          const duplicate = localClient('--daemon', ...groupArgs);
                           assert.equal((await once(duplicate, 'close'))[0], 1);
-                          const logs = start('client', 19537, 'logs');
-                          let output = '';
-                          logs.stdout.on('data', chunk => output += chunk);
-                          assert.equal((await once(logs, 'close'))[0], 0);
-                          assert(output.includes('Client renamed SHA256') && output.includes('Approved:'));
+                          const lines = await output(localClient('logs'));
+                          assert(lines.includes('Client renamed SHA256') && lines.includes('Approved:'));
                       } finally {
-                          const shutdown = start('client', 19537, 'stop');
-                          assert.equal((await once(shutdown, 'close'))[0], 0);
+                          await output(localClient('stop'));
                       }
-                      await wait('detached client stopped', async () => (await api()).clients[0]?.saved && !existsSync('endpoint'));
+                      await stopped();
+                      await wait('detached client stopped', async () => (await api()).clients[0]?.saved);
                       const cleared = await api({ op: 'revoke', client: request.id });
                       assert(!cleared.clients.length && cleared.groups.length === 1);
 

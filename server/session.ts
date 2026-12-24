@@ -20,7 +20,6 @@ import { Access } from "./access.js";
 import type { Action, ClientView, Extensions, Grant } from "../shared/admin.js";
 import { UsbExports } from "./usbip.js";
 import { Devices } from "./devices.js";
-import { bridge } from "./adb/bridge.js";
 import { serveAdbService, sharedFeatures } from "./adb/smart.js";
 
 interface Lease extends ClientView {
@@ -44,7 +43,7 @@ function authenticate(challenge: string, input: unknown) {
         (h.group !== undefined && !validGroup(h.group)) ||
         typeof h.name !== "string" ||
         !/^[-\w.]{1,64}$/.test(h.name) ||
-        !(h.device === null || typeof h.device === "string")
+        typeof h.device !== "string"
     )
         throw Error("Invalid header");
     const raw = Buffer.from(h.key, "base64");
@@ -93,7 +92,6 @@ export class Sessions {
                 name,
                 group,
                 usb,
-                adbServer,
                 persistent,
                 approved,
                 address,
@@ -102,7 +100,6 @@ export class Sessions {
                 fastboot,
                 extensions,
             }) => ({
-                adbServer,
                 id,
                 name,
                 group,
@@ -267,8 +264,7 @@ export class Sessions {
         if (lease?.group || member?.group) throw Error("请通过权限组管理该客户端");
         const previous = lease ?? this.access.grant(id);
         if (usb !== !!(member ?? lease)?.usb) throw Error("客户端类型已变化，请刷新后核对");
-        if (!previous || (!devices.length && !(member && (usb || lease?.adbServer))))
-            throw Error("请选择客户端和设备");
+        if (!previous || (!devices.length && !member)) throw Error("请选择客户端和设备");
         if (
             usb &&
             devices.some(key => this.exclusive.has(this.devices.entries.get(key)?.hardware ?? ""))
@@ -439,8 +435,7 @@ export class Sessions {
                 )
                     return socket.destroy();
                 const usb = device === usbControl;
-                const adbServer = device === adbControl;
-                if (device?.startsWith("usb:") && !usb) {
+                if (device.startsWith("usb:") && !usb) {
                     const match = usbChannel.exec(device);
                     const target = match && this.usbTarget(prior, match[1]);
                     if (!target || group || target.mode !== match[2] || !this.usb)
@@ -448,21 +443,18 @@ export class Sessions {
                     this.usb.open(id, target, match[3], socket);
                     return;
                 }
-                if (device !== null && !usb && !adbServer) {
+                if (!usb && device !== adbControl) {
                     const boot = device.startsWith(fastbootPrefix);
                     const channel = prior?.channels?.get(device);
-                    const key = boot
-                        ? device.slice(fastbootPrefix.length)
-                        : (channel?.device ?? device);
+                    const key = boot ? device.slice(fastbootPrefix.length) : channel?.device;
+                    if (!prior || !key || prior.streams.size >= 64) return socket.destroy();
                     const entry = this.devices.entries.get(key);
-                    const transport = prior && this.transport(prior, key);
+                    const transport = this.transport(prior, key);
                     if (
-                        !prior ||
                         !entry ||
                         !transport ||
                         boot !== (typeof transport === "string") ||
-                        (prior.adbServer && !boot && channel?.transport !== transport) ||
-                        prior.streams.size >= 64
+                        (!boot && channel?.transport !== transport)
                     ) {
                         socket.destroy();
                         return;
@@ -493,9 +485,8 @@ export class Sessions {
                     } else {
                         // The challenge authenticates the client, not the assignment. Only
                         // acknowledge selection after validating this live channel and quota.
-                        if (channel) socket.write(adbAccepted);
-                        const serve = channel ? serveAdbService : bridge;
-                        serve(
+                        socket.write(adbAccepted);
+                        serveAdbService(
                             socket,
                             transport,
                             this.devices.port,
@@ -521,8 +512,7 @@ export class Sessions {
                 const approved = !!member || !!prior?.approved;
                 const lease: Lease = {
                     control: socket,
-                    adbServer: adbServer || undefined,
-                    channels: adbServer ? new Map() : undefined,
+                    channels: usb ? undefined : new Map(),
                     usb: usb || undefined,
                     id,
                     name,
@@ -547,7 +537,7 @@ export class Sessions {
                     },
                     usb ? 1000 : 5000,
                 );
-                // A newline is a legacy heartbeat; USB clients may include a bounded
+                // A newline is a heartbeat; USB clients may include a bounded
                 // status snapshot. TCP can split or coalesce either with the final EOT.
                 let partial = "";
                 socket.on("data", chunk => {

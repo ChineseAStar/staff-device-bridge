@@ -8,7 +8,7 @@ export type Hello = {
     key: string;
     name: string;
     group?: string;
-    device: string | null;
+    device: string;
     signature: string;
 };
 export type Attached = {
@@ -31,11 +31,11 @@ export type AdbTarget = {
     details: string;
     features: string;
 };
-// Fastboot uses its own signed channel name.
 export const usbChannel = /^usb:([0-9a-f-]{36}):(adb|fastboot):((?!00)[0-7][a-f0-9]{7})$/;
 export const usbControl = "usb:control";
 export type UsbMode = "adb" | "fastboot";
 export type UsbTarget = { id: string; serial: string; mode: UsbMode };
+// Fastboot uses its own signed channel name.
 export const fastbootPrefix = "fastboot:";
 export type Update = {
     v: number;

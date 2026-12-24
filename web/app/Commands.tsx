@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type { Dashboard } from "../../shared/admin";
-import { clientCommand, clientPrefix } from "../../shared/client";
+import { clientCommand, clientPrefix, clientVersion } from "../../shared/client";
 
 export function Command({ label, command }: { label: string; command: string }) {
     const field = useRef<HTMLTextAreaElement>(null);
@@ -113,10 +113,13 @@ export function ConnectionOptions({
                         checked={options.local}
                         onChange={e => change({ ...options, local: e.target.checked })}
                     />
-                    使用当前目录下已验证的本地安装包
+                    离线运行当前目录的已校验安装包（默认用已安装的 CLI）
                 </label>
             </div>
-            <small>仅限可信内网。每个新身份都需核对指纹并审批，--name 仅用于显示。</small>
+            <small>
+                Client {clientVersion} 尚未发布，请使用与 Server 同批构建的版本。
+                仅限可信隔离网络，传输不加密。每个新身份都需核对指纹并审批。
+            </small>
         </>
     );
 }
@@ -137,12 +140,13 @@ export function Commands(props: CommandProps) {
     const { data, options } = props;
     const client = clientPrefix(options.local);
     const [host, port] = data.endpoint.split(":");
-    const server = "npx -y staff-device-server@latest";
+    const server = "staff-device-server";
     const commands = [
         ["查看运行状态", `${client} status`],
         ["查看后台日志（最近 50 行）", `${client} logs`],
         ["等待设备就绪", `${client} wait-ready --timeout 180`],
         ["查看设备列表", "adb devices -l"],
+        ["按序列号检查 Shell", "adb -s SERIAL shell echo ok"],
         ["查询状态（JSON）", `${client} status --json`],
         ["停止客户端", `${client} stop`],
         ["查看 Client 版本", `${client} --version`],
@@ -156,17 +160,19 @@ export function Commands(props: CommandProps) {
                 <ConnectionOptions {...props} />
                 <LaunchCommand data={data} options={options} />
                 <p>
-                    每个容器只启动一次。后台启动成功不代表已审批；前台调试或交给进程管理器托管时，取消勾选「后台运行」。
+                    普通共享请在 adb 之前启动，每个容器一次。留空本地 5037
+                    端口，不要对外开放。端口占用时启动失败，不会强停已有服务。
                 </p>
                 <small>
-                    运行中的前台实例先按 Ctrl+C 或用 stop 停止，再启动后台实例。保留同一账号和私有
-                    STAFF_DEVICE_HOME 目录可沿用身份。
+                    后台启动成功不代表已审批或设备已就绪。托管前台进程时取消勾选「后台运行」。每个环境单独保留私有的
+                    STAFF_DEVICE_HOME 目录。
                 </small>
             </article>
             <h2>客户端 · 在同一容器执行</h2>
             <p>
-                自定义 ADB 端口时，启动、查询、等待、日志和停止都要加相同的
-                --adb-port。多台设备等待时用 --device 指定状态中的设备 ID。
+                将 SERIAL 换成设备列表中的真实序列号。多设备等待时用 --device 指定状态中的设备 ID
+                或在线序列号。自定义端口时，启动、查询、等待、日志和停止都要加相同的 --adb-port
+                PORT，原版命令使用 adb -P PORT。
             </p>
             <article className="toolGrid">
                 {commands.map(([label, command]) => (
@@ -176,8 +182,8 @@ export function Commands(props: CommandProps) {
             <h2>服务端 · 在接手机的电脑执行</h2>
             <article>
                 <small>
-                    启动示例使用当前监听地址和端口，请勿重复启动。PM2 示例仅适用于已托管且命名为
-                    staff-device 的进程。
+                    请先安装配套的本地 Server 包。启动示例使用当前地址和端口，请勿重复启动。PM2
+                    示例仅适用于已托管且命名为 staff-device 的进程。
                 </small>
                 <Command
                     label="前台启动 Server"

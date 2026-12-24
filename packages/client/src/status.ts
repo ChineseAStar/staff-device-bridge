@@ -5,12 +5,12 @@ import { heartbeat } from "../../../shared/adb-checks.js";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP] [--adb-server|--usbip] [--adb-port PORT]
+export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP] [--usbip] [--adb-port PORT]
        staff-device-client usb-receiver --server HOST[:PORT] --slot NAME --uid UID
        staff-device-client logs [--adb-port PORT]
        staff-device-client stop [--adb-port PORT]
-       staff-device-client status [--device ID|ADB_ADDRESS] [--json] [--adb-port PORT]
-       staff-device-client wait-ready [--timeout 180] [--device ID|ADB_ADDRESS] [--after-boot OLD_BOOT_ID] [--json] [--adb-port PORT]
+       staff-device-client status [--device ID|SERIAL] [--json] [--adb-port PORT]
+       staff-device-client wait-ready [--timeout 180] [--device ID|SERIAL] [--after-boot OLD_BOOT_ID] [--json] [--adb-port PORT]
 
   -d, --daemon          Start in background; logs shows the last 50 background log lines
   --server HOST[:PORT]  Device service, default port 9528. Use a reachable address, not 0.0.0.0.
@@ -18,10 +18,10 @@ export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--na
   --group GROUP         Request a permission group. Omit for an independent client.
                         1-64 ASCII letters, digits, dots, hyphens or underscores;
                         start with a letter or digit. The host must approve the request.
-  --adb-server          Preview: serve approved devices by serial on a free local ADB port
-  --usbip               Linux USB slot (or STAFF_DEVICE_USBIP=1); requires Server 0.2.8+ --usbip
+  --usbip               Exclusive Linux USB slot (or STAFF_DEVICE_USBIP=1); no --group.
+                        Requires Server --usbip and a USB receiver.
   --adb-port PORT       Dedicated local ADB port (ANDROID_ADB_SERVER_PORT, default 5037)
-  --device ID|ADDRESS   Device ID, unique ID prefix (8+ characters) or loopback ADB address
+  --device ID|SERIAL    Device ID, unique ID prefix (8+ characters) or exact ADB serial
   --timeout SECONDS     wait-ready deadline (default 180). Select one device if there are several.
   --after-boot ID       Require a different boot ID from the one recorded before reboot
   --json                Machine-readable status or wait-ready result
@@ -32,10 +32,12 @@ Examples (Windows or Linux):
   staff-device-client --server 192.168.1.100 --name test-1
   staff-device-client -d --server 192.168.1.100 --name test-1 --group mobile-qa
 
-Requires Server protocol v2 (0.2.3+). TCP is unencrypted; use a trusted isolated network.
+By default, share approved devices by real serial on 127.0.0.1. Start before local adb.
+Use a free --adb-port and the same port for adb -P. Existing ADB servers are not replaced.
+Requires Server 0.2.8+ (protocol v2). TCP is unencrypted; use a trusted isolated network.
 Keep STAFF_DEVICE_HOME/client private and writable across restarts. Never bake keys into images.
 No prompts. Verify the client fingerprint and approve on the host.
-Use ADB_PATH and FASTBOOT_PATH to override tool paths. With --adb-server, start before local adb.
+Use ADB_PATH (USB) and FASTBOOT_PATH (shared Fastboot TCP) to override tool paths.
 Run once per container. Use stop from the same account and ADB port, Ctrl+C or SIGTERM to exit.`;
 
 export function lockPath(port: number) {
@@ -44,9 +46,7 @@ export function lockPath(port: number) {
 }
 
 const bootUuid = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
-function isAddress(value: string) {
-    return /^127\.0\.0\.1:[1-9]\d{0,4}$/.test(value) && Number(value.split(":")[1]) <= 65535;
-}
+const serial = /^[\w.-]{1,128}$/;
 export function validDevices(devices: Attached[]) {
     return (
         Array.isArray(devices) &&
@@ -101,7 +101,7 @@ async function readLock(port: number, signal: AbortSignal) {
         snapshot.devices.some(
             d =>
                 typeof d.adb !== "string" ||
-                (d.adb && !isAddress(d.adb) && !/^[\w.-]{1,128}$/.test(d.adb)) ||
+                (d.adb && !serial.test(d.adb)) ||
                 (d.localTransport !== undefined &&
                     (!Number.isSafeInteger(d.localTransport) || d.localTransport < 1)) ||
                 typeof d.active !== "boolean" ||
@@ -126,11 +126,16 @@ async function adbDevices(port: number, signal: AbortSignal) {
     return new Set(bytes.toString("utf8", 8).split("\n"));
 }
 
+function matches(d: Snapshot["devices"][number], device?: string) {
+    // Serials are case-sensitive and can be shorter than an ID prefix.
+    return (
+        !device || d.adb === device || (device.length >= 8 && d.id.startsWith(device.toLowerCase()))
+    );
+}
+
 async function inspect(port: number, signal: AbortSignal, device?: string) {
     const before = await readLock(port, signal);
-    const active = before.devices.filter(
-        d => d.active && (!device || d.id.startsWith(device) || d.adb === device),
-    );
+    const active = before.devices.filter(d => d.active && matches(d, device));
     if (!active.length) return before;
     const rows = await adbDevices(port, signal).catch(() => new Set<string>());
     // The local gateway builds its own list. Check the actual signed data path
@@ -175,7 +180,7 @@ function options(wait: boolean) {
         (!wait && (timeout !== undefined || after !== undefined)) ||
         (timeout !== undefined &&
             (!/^[1-9]\d*$/.test(timeout) || !Number.isSafeInteger(Number(timeout) * 1000))) ||
-        (device !== undefined && !isAddress(device) && !/^[a-f\d-]{8,36}$/i.test(device)) ||
+        (device !== undefined && !serial.test(device)) ||
         (after !== undefined && !bootUuid.test(after))
     )
         throw Error("Invalid arguments");
@@ -183,7 +188,7 @@ function options(wait: boolean) {
     return {
         wait,
         port,
-        device: device?.toLowerCase(),
+        device,
         timeout: Number(timeout ?? 180),
         after: after?.toLowerCase(),
         help: values.help,
@@ -218,9 +223,7 @@ async function poll({ wait, port, device, timeout, after }: ReturnType<typeof op
         const current = await inspect(port, AbortSignal.timeout(ms), device).catch(
             () => unavailable,
         );
-        const devices = current.devices.filter(
-            d => !device || d.id.startsWith(device) || d.adb === device,
-        );
+        const devices = current.devices.filter(d => matches(d, device));
         snapshot = { state: current.state, devices };
         if ((wait || device) && devices.length > 1) return result(snapshot, "ambiguous-device");
         if (!wait) {
@@ -228,7 +231,7 @@ async function poll({ wait, port, device, timeout, after }: ReturnType<typeof op
             if (device && !devices.length) return result(snapshot, "device-not-found");
             return result(snapshot);
         }
-        // Never let a reassigned address or a new sole device satisfy an earlier wait.
+        // Never let a reassigned serial or a new sole device satisfy an earlier wait.
         const target = devices[0];
         id ??= target?.id;
         if (target && target.id !== id) snapshot.devices = [];
@@ -248,8 +251,7 @@ function text({ state, ready, devices, error }: ReturnType<typeof result>) {
         lines.push(
             `${d.id} ${d.adb || "-"} ${d.status} adb=${d.adbOnline ? "device" : "offline"} bootId=${d.bootId || "-"} ${d.model}`.trim(),
         );
-    if (error === "ambiguous-device")
-        lines.push("Multiple matches; specify --device ID or ADB_ADDRESS");
+    if (error === "ambiguous-device") lines.push("Multiple matches; specify --device ID or SERIAL");
     else if (error) lines.push(error);
     if (error === "invalid-arguments") lines.push(usage);
     return lines.join("\n");

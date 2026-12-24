@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { prepareWsl, detectSources, localPath } from "./wsl.js";
 import { serverOptions } from "./cli.js";
-import { clientCommand } from "../shared/client.js";
+import { clientCommand, clientVersion } from "../shared/client.js";
 import pkg from "../packages/server/package.json" with { type: "json" };
 import { createServer } from "node:net";
 import { mkdir } from "node:fs/promises";
@@ -71,6 +71,7 @@ bridge.listen(port, host, () => {
     if (all) console.warn("Listening on all IPv4 interfaces. Restrict access to trusted hosts.");
     if (host !== "127.0.0.1")
         console.warn("HTTP and TCP are unencrypted. Use only on a trusted isolated network.");
+    console.log(`Use staff-device-client ${clientVersion} from the same local build.`);
     const addresses = all ? ipv4Interfaces() : [{ host, name: "" }];
     for (const address of addresses) {
         if (address.name) console.log(`${address.name} (${address.host})`);

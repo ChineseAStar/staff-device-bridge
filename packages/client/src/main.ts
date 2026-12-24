@@ -37,7 +37,6 @@ function clientOptions() {
     const { values } = parseArgs({
         args: process.argv.slice(localCommand || receiver ? 3 : 2),
         options: {
-            "adb-server": { type: "boolean" },
             usbip: { type: "boolean" },
             slot: { type: "string" },
             uid: { type: "string" },
@@ -54,13 +53,11 @@ function clientOptions() {
         console.log(values.help ? usage : pkg.version);
         process.exit(0);
     }
-    const adbServer = !!values["adb-server"];
     const adbPort = portNumber(values["adb-port"] ?? process.env.ANDROID_ADB_SERVER_PORT, 5037);
     if (!receiver && (values.slot !== undefined || values.uid !== undefined))
         throw Error("--slot and --uid are only for usb-receiver");
     if (localCommand) {
         if (
-            adbServer ||
             values.daemon ||
             values.usbip ||
             values.server !== undefined ||
@@ -86,13 +83,10 @@ function clientOptions() {
     )
         throw Error("usb-receiver only accepts --server, --slot, --uid");
     const usbip = !receiver && (values.usbip || process.env.STAFF_DEVICE_USBIP === "1");
-    if (adbServer && (usbip || receiver))
-        throw Error("--adb-server cannot be combined with USB/IP");
     if (usbip && (values.group || process.platform !== "linux"))
         throw Error("USB/IP requires an independent Linux client");
     return {
         usbip,
-        adbServer,
         receiver,
         slot: values.slot ?? "",
         uid: Number(values.uid),
@@ -157,7 +151,6 @@ function log(message: string) {
     }
 }
 const address = `${host}:${port}`;
-const local = (...args: string[]) => adb(adbPort, ...args);
 const run = promisify(execFile);
 async function fastboot(action: "connect" | "disconnect", target: string) {
     await run(process.env.FASTBOOT_PATH || "fastboot", [action, target], {
@@ -166,9 +159,9 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
         env: { ...process.env, ANDROID_SERIAL: undefined, FASTBOOT_DEVICE: undefined },
     });
 }
-const shared = options.adbServer ? new SharedAdb(open) : undefined;
+const shared = usbip ? undefined : new SharedAdb(open);
 const usb = usbip ? new UsbClient(adbPort, open, log, sendUsbStatus) : undefined;
-const listeners = new Map<string, Endpoint>();
+const listeners = new Map<string, FastbootEndpoint>();
 let control: Socket | undefined;
 let latest: Update | undefined;
 let lastUpdate = 0;
@@ -179,7 +172,7 @@ function report(message: string) {
     status = message;
     log(message);
 }
-function open(device: string | null, ready: (socket: Socket) => void) {
+function open(device: string, ready: (socket: Socket) => void) {
     const socket = usb ? connect(receiverPath) : connect({ host, port });
     let stage = "TCP connect";
     const timer = setTimeout(
@@ -209,7 +202,10 @@ function open(device: string | null, ready: (socket: Socket) => void) {
                 return;
             }
             clearTimeout(timer);
-            stage = device ? "device channel" : "control channel";
+            stage =
+                device === adbControl || device === usbControl
+                    ? "control channel"
+                    : "device channel";
             const hello: Omit<Hello, "signature"> = {
                 v: protocolVersion,
                 name,
@@ -228,16 +224,14 @@ function open(device: string | null, ready: (socket: Socket) => void) {
     );
     return socket;
 }
-class Endpoint {
+class FastbootEndpoint {
     readonly server = createServer(socket => this.attach(socket));
     private active = new Set<Socket>();
     private pending: Promise<void> = Promise.resolve();
     private target = "";
     private online = false;
-    private readonly boot: boolean;
     private registered = false;
     constructor(readonly id: string) {
-        this.boot = id.startsWith(fastbootPrefix);
         this.server.on("error", error => {
             log(error.message);
             void stop(1);
@@ -245,20 +239,10 @@ class Endpoint {
         this.server.listen(0, "127.0.0.1", () => {
             const addr = this.server.address();
             if (!addr || typeof addr === "string") return;
-            this.target = `127.0.0.1:${addr.port}`;
-            if (this.boot) this.target = `tcp:${this.target}`;
-            const label = this.boot ? "Fastboot" : "ADB";
-            const key = this.boot ? this.id.slice(fastbootPrefix.length) : this.id;
-            log(`${label} endpoint ${this.target} [${key.slice(0, 8)}]`);
+            this.target = `tcp:127.0.0.1:${addr.port}`;
+            log(`Fastboot endpoint ${this.target} [${this.id.slice(0, 8)}]`);
             if (this.online) this.ensure();
         });
-    }
-    get address() {
-        return this.target;
-    }
-    get connected() {
-        // A listener (or even an accepted socket) is not a live ADB transport.
-        return this.online && [...this.active].some(s => !s.destroyed && s.bytesWritten > 0);
     }
     private attach(socket: Socket) {
         if (!this.online) {
@@ -267,7 +251,7 @@ class Endpoint {
         }
         this.active.add(socket);
         socket.on("error", () => socket.destroy());
-        const upstream = open(this.id, stream => {
+        const upstream = open(fastbootPrefix + this.id, stream => {
             if (socket.destroyed) {
                 stream.destroy();
                 return;
@@ -286,22 +270,11 @@ class Endpoint {
         this.pending = this.pending
             .then(async () => {
                 if (!this.online || this.active.size || this.registered) return;
-                if (this.boot) {
-                    await fastboot("connect", this.target);
-                    this.registered = true;
-                    return;
-                }
-                const output = await local("connect", this.target);
-                if (!/^(already )?connected to /.test(output))
-                    log(`Waiting for ADB: ${this.target}`);
+                await fastboot("connect", this.target);
+                this.registered = true;
             })
             .catch(() => {
-                log(
-                    this.boot
-                        ? "Fastboot registration failed; check Platform Tools. Use -s " +
-                              this.target
-                        : "Cannot reach local ADB, retrying",
-                );
+                log(`Fastboot registration failed; check Platform Tools. Use -s ${this.target}`);
             });
     }
     setOnline(online: boolean) {
@@ -313,9 +286,7 @@ class Endpoint {
             this.pending = this.pending
                 .then(async () => {
                     this.registered = false;
-                    if (!this.target) return;
-                    if (this.boot) await fastboot("disconnect", this.target);
-                    else await local("disconnect", this.target);
+                    if (this.target) await fastboot("disconnect", this.target);
                 })
                 .catch(() => log(`Could not remove local registration: ${this.target}`));
         }
@@ -369,23 +340,18 @@ function update(input: unknown) {
             ? "Waiting for approval"
             : [`Approved: ${online}/${devices.length} online`, ...statuses].join(" "),
     );
-    // Keep the ADB address stable even across a bootloader excursion. Fastboot is
-    // registered separately and removed when the mode or authorization changes.
-    const targets = new Map<string, boolean>();
-    for (const device of devices) {
-        if (!shared) targets.set(device.id, device.online);
-        if (device.fastboot) targets.set(fastbootPrefix + device.id, true);
-    }
+    // Only authorized Fastboot devices need a separate loopback TCP registration.
+    const targets = new Set(devices.filter(d => d.fastboot).map(d => d.id));
     for (const [id, endpoint] of listeners) {
         if (!targets.has(id)) {
             listeners.delete(id);
             void endpoint.close();
         }
     }
-    for (const [id, online] of targets) {
-        const endpoint = listeners.get(id) ?? new Endpoint(id);
+    for (const id of targets) {
+        const endpoint = listeners.get(id) ?? new FastbootEndpoint(id);
         listeners.set(id, endpoint);
-        endpoint.setOnline(online);
+        endpoint.setOnline(true);
     }
 }
 function sendUsbStatus() {
@@ -393,12 +359,11 @@ function sendUsbStatus() {
 }
 function dial() {
     if (stopping) return;
-    const channel = shared ? adbControl : null;
-    const socket = open(usb ? usbControl : channel, stream => {
+    const socket = open(usb ? usbControl : adbControl, stream => {
         lastUpdate = Date.now();
         // A challenge alone isn't a lease. The remote may still be draining a
         // previous session and some proxies do not propagate its close promptly.
-        const first = (usb || shared) && setTimeout(() => stream.destroy(), 6000);
+        const first = setTimeout(() => stream.destroy(), 6000);
         messages(stream, input => {
             clearTimeout(first);
             update(input);
@@ -469,7 +434,6 @@ function snapshot(): Snapshot {
                     active: false,
                     ...usb.view(id),
                 };
-            const endpoint = listeners.get(id);
             const target = shared?.target(id);
             return {
                 id,
@@ -478,9 +442,9 @@ function snapshot(): Snapshot {
                 status: status ?? "unknown",
                 model: model ?? "",
                 bootId: online ? (bootId ?? "") : "",
-                adb: endpoint?.address ?? target?.serial ?? "",
+                adb: target?.serial ?? "",
                 localTransport: target?.transport,
-                active: endpoint?.connected ?? !!target,
+                active: !!target,
             };
         }),
     };
@@ -520,20 +484,10 @@ if (usb) {
     if (!lstatSync(receiverPath, { throwIfNoEntry: false })?.isSocket())
         failStartup("Mount the dedicated USB receiver slot at /dev/bus/usb first.");
     process.env.ADB_LIBUSB = "0";
-}
-if (shared) {
-    await shared
-        .listen(adbPort)
-        .catch(() =>
-            failStartup(
-                `Cannot bind 127.0.0.1:${adbPort}. Leave existing ADB running; choose a free --adb-port or use a dedicated container.`,
-            ),
-        );
-} else {
     try {
-        await local("start-server");
+        await adb(adbPort, "start-server");
         if (
-            (await local("devices"))
+            (await adb(adbPort, "devices"))
                 .split("\n")
                 .slice(1)
                 .some(line => line.trim())
@@ -545,6 +499,14 @@ if (shared) {
     } catch {
         failStartup("Cannot start local adb. Check Platform Tools, ADB_PATH and --adb-port.");
     }
+} else if (shared) {
+    await shared
+        .listen(adbPort)
+        .catch(() =>
+            failStartup(
+                `Cannot bind 127.0.0.1:${adbPort}. Leave existing ADB running; choose a free --adb-port or use a dedicated container.`,
+            ),
+        );
 }
 const clientFingerprint = `Client ${name} SHA256 ${fingerprint(encoded)}`;
 log(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);

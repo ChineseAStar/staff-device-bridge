@@ -1,12 +1,42 @@
 import { createConnection, type Socket } from "node:net";
 import { validateExtensions } from "../extensions.js";
-import { FEATURES, serviceName } from "./bridge.js";
 
 const TIMEOUT = 15_000;
+const FEATURES = [
+    "shell_v2",
+    "cmd",
+    "abb",
+    "abb_exec",
+    "apex",
+    "track_app",
+    "stat_v2",
+    "ls_v2",
+    "fixed_push_mkdir",
+    "fixed_push_symlink_timestamp",
+    "sendrecv_v2",
+    "sendrecv_v2_brotli",
+    "sendrecv_v2_lz4",
+    "sendrecv_v2_zstd",
+    "sendrecv_v2_dry_run_send",
+];
 
 export function sharedFeatures(features: string): string {
     const available = new Set(features.split(","));
     return FEATURES.filter(feature => available.has(feature)).join(",");
+}
+
+function allowedService(name: string, allowFastboot: boolean, extensions: readonly string[]) {
+    // Only ABB uses embedded NULs to separate arguments.
+    if (/^abb(?:_exec)?:[\w./-]+(?:\0|$)/.test(name)) return true;
+    if (name.includes("\0")) return false;
+    if (extensions.includes(name)) return true;
+    if (/^shell(?:,(?:v2|raw|pty|TERM=[\w.+-]*)){0,3}:/.test(name) || name.startsWith("exec:"))
+        return true;
+    if (allowFastboot && (name === "reboot:bootloader" || name === "reboot:fastboot")) return true;
+    if (name === "reboot:" || /^localabstract:[a-zA-Z0-9._-]+$/.test(name)) return true;
+    if (/^tcp:\d{1,5}$/.test(name) && Number(name.slice(4)) <= 65535) return true;
+    if (/^(?:sync:|framebuffer:|track-jdwp|track-app|jdwp(?::\d+)?)$/.test(name)) return true;
+    return false;
 }
 
 function frame(text: string) {
@@ -67,15 +97,15 @@ export function serveAdbService(
     }
 
     function forward(header: Buffer, service: Buffer) {
-        // Supply OPEN's own terminator so serviceName never strips a smart socket byte.
-        const open = Buffer.concat([service, Buffer.of(0)]);
+        // One-to-one mapping for validation; forward only the original bytes.
+        const name = service.toString("latin1");
         let rules: string[];
         try {
             rules = validateExtensions({ adb: [...extensions], fastboot: [] }).adb;
         } catch {
             return fail();
         }
-        const allowed = () => serviceName(open, limit, allowFastboot(), rules);
+        const allowed = () => allowedService(name, allowFastboot(), rules);
         if (!allowed()) return fail();
 
         // No pipelining: even after selection, ADB is still parsing privileged requests
