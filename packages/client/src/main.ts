@@ -470,7 +470,7 @@ function snapshot(): Snapshot {
                     ...usb.view(id),
                 };
             const endpoint = listeners.get(id);
-            const serial = shared?.serial(id);
+            const target = shared?.target(id);
             return {
                 id,
                 online,
@@ -478,8 +478,9 @@ function snapshot(): Snapshot {
                 status: status ?? "unknown",
                 model: model ?? "",
                 bootId: online ? (bootId ?? "") : "",
-                adb: endpoint?.address ?? serial ?? "",
-                active: endpoint?.connected ?? !!serial,
+                adb: endpoint?.address ?? target?.serial ?? "",
+                localTransport: target?.transport,
+                active: endpoint?.connected ?? !!target,
             };
         }),
     };

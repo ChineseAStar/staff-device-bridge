@@ -21,7 +21,8 @@ export type Attached = {
 };
 // The local ADB gateway never chooses a host transport. A channel is valid only
 // for one uninterrupted assignment and enumeration on this specific lease.
-export const adbControl = "adb:control";
+export const adbControl = "adb:control:1";
+export const adbAccepted = "OKAY";
 export type AdbTarget = {
     id: string;
     serial: string;

@@ -1,6 +1,7 @@
 import { createConnection, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { heartbeat } from "../../../shared/adb-checks.js";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
@@ -74,7 +75,7 @@ export function validDevices(devices: Attached[]) {
 
 export type Snapshot = {
     state: "disconnected" | "pending" | "approved" | "unavailable";
-    devices: (Required<Attached> & { adb: string; active: boolean })[];
+    devices: (Required<Attached> & { adb: string; active: boolean; localTransport?: number })[];
 };
 
 async function read(socket: Socket) {
@@ -101,6 +102,8 @@ async function readLock(port: number, signal: AbortSignal) {
             d =>
                 typeof d.adb !== "string" ||
                 (d.adb && !isAddress(d.adb) && !/^[\w.-]{1,128}$/.test(d.adb)) ||
+                (d.localTransport !== undefined &&
+                    (!Number.isSafeInteger(d.localTransport) || d.localTransport < 1)) ||
                 typeof d.active !== "boolean" ||
                 typeof d.status !== "string" ||
                 typeof d.model !== "string" ||
@@ -123,17 +126,34 @@ async function adbDevices(port: number, signal: AbortSignal) {
     return new Set(bytes.toString("utf8", 8).split("\n"));
 }
 
-async function inspect(port: number, signal: AbortSignal) {
+async function inspect(port: number, signal: AbortSignal, device?: string) {
     const before = await readLock(port, signal);
-    const active = before.devices.filter(d => d.active);
+    const active = before.devices.filter(
+        d => d.active && (!device || d.id.startsWith(device) || d.adb === device),
+    );
     if (!active.length) return before;
     const rows = await adbDevices(port, signal).catch(() => new Set<string>());
+    // The local gateway builds its own list. Check the actual signed data path
+    // before treating a row as usable, without disturbing existing device streams.
+    await Promise.all(
+        active.map(async d => {
+            if (d.localTransport !== undefined && rows.has(`${d.adb}\tdevice`))
+                d.active = await heartbeat(port, d.localTransport, signal).catch(() => false);
+        }),
+    );
     // A pause, revocation or reconnect can arrive while ADB is responding.
     const current = await readLock(port, signal);
     for (const d of current.devices) {
         d.active &&=
             rows.has(`${d.adb}\tdevice`) &&
-            active.some(old => old.id === d.id && old.adb === d.adb && old.bootId === d.bootId);
+            active.some(
+                old =>
+                    old.active &&
+                    old.id === d.id &&
+                    old.adb === d.adb &&
+                    old.bootId === d.bootId &&
+                    old.localTransport === d.localTransport,
+            );
     }
     return current;
 }
@@ -195,7 +215,9 @@ async function poll({ wait, port, device, timeout, after }: ReturnType<typeof op
     let id: string | undefined;
     do {
         const ms = Math.max(1, Math.ceil(Math.min(2000, deadline - performance.now())));
-        const current = await inspect(port, AbortSignal.timeout(ms)).catch(() => unavailable);
+        const current = await inspect(port, AbortSignal.timeout(ms), device).catch(
+            () => unavailable,
+        );
         const devices = current.devices.filter(
             d => !device || d.id.startsWith(device) || d.adb === device,
         );

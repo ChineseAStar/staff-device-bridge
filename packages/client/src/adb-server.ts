@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { createServer, type Socket } from "node:net";
-import type { AdbTarget, Attached } from "../../../shared/wire.js";
+import { adbAccepted, type AdbTarget, type Attached } from "../../../shared/wire.js";
 
 interface Target extends AdbTarget {
     transport: number;
@@ -75,8 +75,8 @@ export class SharedAdb {
         this.sync([], []);
         for (const socket of this.subscriptions.keys()) socket.destroy();
     }
-    serial(id: string) {
-        return this.devices.find(d => d.id === id)?.serial;
+    target(id: string) {
+        return this.devices.find(d => d.id === id);
     }
     sync(devices: Attached[], targets: AdbTarget[] | undefined) {
         validate(devices, targets);
@@ -160,6 +160,13 @@ export class SharedAdb {
                     );
                 });
             if (wait) {
+                // A transport number is never reassigned. Only a serial can reappear.
+                if (
+                    wait === "device" &&
+                    scope.startsWith("host-transport-id:") &&
+                    !matches().length
+                )
+                    return fail(socket, "transport not available");
                 socket.write("OKAY");
                 return this.subscribe(socket, () => {
                     const count = matches().length;
@@ -204,17 +211,29 @@ export class SharedAdb {
         const [target] = selected;
         this.selected.set(socket, target.channel);
         const upstream = this.open(target.channel, stream => {
-            if (socket.destroyed || !this.devices.some(d => d.channel === target.channel))
-                return stream.destroy();
-            socket.setTimeout(0);
-            socket.write("OKAY");
-            if (request.startsWith("host:tport:")) {
-                const id = Buffer.alloc(8);
-                id.writeBigUInt64LE(BigInt(target.transport));
-                socket.write(id);
-            }
-            stream.pipe(socket);
-            socket.pipe(stream);
+            if (socket.destroyed) return stream.destroy();
+            const accepted = () => {
+                const ack: Buffer | null = stream.read(adbAccepted.length);
+                if (!ack) return;
+                stream.off("readable", accepted);
+                if (
+                    socket.destroyed ||
+                    ack.toString("latin1") !== adbAccepted ||
+                    stream.readableLength ||
+                    !this.devices.some(d => d.channel === target.channel)
+                )
+                    return stream.destroy();
+                socket.setTimeout(0);
+                socket.write(ack);
+                if (request.startsWith("host:tport:")) {
+                    const id = Buffer.alloc(8);
+                    id.writeBigUInt64LE(BigInt(target.transport));
+                    socket.write(id);
+                }
+                stream.pipe(socket);
+                socket.pipe(stream);
+            };
+            stream.on("readable", accepted);
         });
         socket.once("close", () => upstream.destroy());
         upstream.once("close", () => socket.destroySoon());

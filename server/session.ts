@@ -2,6 +2,7 @@ import { validGroup } from "../shared/client.js";
 import { createPublicKey, randomBytes, verify } from "node:crypto";
 import type { Socket } from "node:net";
 import {
+    adbAccepted,
     adbControl,
     type AdbTarget,
     type Hello,
@@ -490,6 +491,9 @@ export class Sessions {
                             rules?.fastboot,
                         );
                     } else {
+                        // The challenge authenticates the client, not the assignment. Only
+                        // acknowledge selection after validating this live channel and quota.
+                        if (channel) socket.write(adbAccepted);
                         const serve = channel ? serveAdbService : bridge;
                         serve(
                             socket,

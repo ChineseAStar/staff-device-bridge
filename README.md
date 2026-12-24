@@ -67,7 +67,7 @@ staff-device-client wait-ready --device DEVICE_ID --timeout 180
 
 - 可加 `--group NAME`；使用原共享身份、审批和权限组。移除一台只关闭该设备的通道。在线独立序列号客户端可以清空设备保留审批，撤权则删除身份。掉线时清空本地在线列表，重连后按最新分配恢复，不重放命令。
 - Client 只在 `127.0.0.1` 提供本地 ADB 协议入口。端口（默认 5037）占用则拒绝启动，不会关闭已有服务。也可在启动前为 Client 和每个调用方设置同一 `ANDROID_ADB_SERVER_PORT`，或配合使用 `--adb-port PORT` 和 `adb -P PORT`。只在可信、独立的容器网络命名空间中使用，不要发布该端口。设备通信仍是未加密的 v2。
-- `SERIAL` 是已核验的硬件序列号，`DEVICE_ID` 取自 `status` 的 `devices[].id`。`adb devices -l` 的 USB 信息来自办公电脑，`transport_id` 只标识当前容器内的一次连接，不是物理身份。不会生成 USB 设备节点，仍用办公电脑的手机调试密钥。共享 Fastboot 仍使用下文 TCP 登记，不属于这个 ADB 入口。
+- `SERIAL` 是已核验的硬件序列号，`DEVICE_ID` 取自 `status` 的 `devices[].id`。`adb devices -l` 的 USB 信息来自办公电脑，`transport_id` 只标识当前容器内的一次连接，不是物理身份。`status` 和 `wait-ready` 会通过当前分配的设备通道执行只读的 `echo ok` 来确认连通性，不单凭本地列表判断。不会生成 USB 设备节点，仍用办公电脑的手机调试密钥。共享 Fastboot 仍使用下文 TCP 登记，不属于这个 ADB 入口。
 - 此预览仅实现受限的 ADB 协议子集，支持设备跟踪、选择、Shell 和文件同步等设备服务，不透明转发办公电脑 5037。`adb forward`、`reverse`、`kill-server`、`connect`、`disconnect` 等管理请求不可用。依赖未支持命令的工具请先 `staff-device-client stop`，再以相同地址、端口及组启动不带 `--adb-server` 的原共享方式。降级旧 Server 前核对授权备份，旧版不识别清空后保留的独立共享审批。
 
 ## Linux USB 独占预览（Server 0.2.8 / Client 0.2.3）
