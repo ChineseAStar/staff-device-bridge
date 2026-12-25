@@ -50,8 +50,23 @@ export class UsbExports {
 
     returnState(id: string) {
         const stream = this.active.get(id);
-        if (stream?.mode === "adb" && stream.ready && stream.socket.destroyed) return "pending";
+        if (stream?.mode === "adb" && stream.socket.destroyed) return "pending";
         return this.unconfirmed.get(id);
+    }
+
+    // The control lease can end before READY, or before the exporter releases the
+    // interface. Keep all paths to that phone closed until the helper exits.
+    blocksHost(id: string) {
+        if (this.active.has(id)) return true;
+        const d = this.devices.entries.get(id);
+        if (d?.remote && d.hardware) {
+            for (const key of this.active.keys()) {
+                if (this.devices.entries.get(key)?.hardware === d.hardware) return true;
+            }
+        }
+        // After release only the exported ADB path needs a fresh host Shell.
+        // A retained Android warning must not disable a verified Fastboot transport.
+        return this.unconfirmed.has(id) && d?.state !== "fastboot";
     }
 
     private candidates = new Set<string>();

@@ -17,7 +17,7 @@ import {
 } from "../shared/wire.js";
 import { validateExtensions } from "./extensions.js";
 import { Access } from "./access.js";
-import type { Action, ClientView, Extensions, Grant } from "../shared/admin.js";
+import type { Action, ClientView, DeviceView, Extensions, Grant } from "../shared/admin.js";
 import { UsbExports } from "./usbip.js";
 import { Devices } from "./devices.js";
 import { serveAdbService, sharedFeatures } from "./adb/smart.js";
@@ -172,12 +172,21 @@ export class Sessions {
     }
     usbBusy(id: string) {
         const serial = this.devices.entries.get(id)?.hardware;
-        return !!serial && !this.exclusive.has(serial) && !!this.usbOwner(serial);
+        if (serial && !this.exclusive.has(serial) && this.usbOwner(serial)) return "exclusive";
+        if (this.usb?.blocksHost(id)) return "returning";
+    }
+    // Tracker visibility alone is not a completed handback. Preserve diagnostic
+    // states such as detached/conflict, and never gate the USB owner's own retry.
+    hostState({ id, state }: Pick<DeviceView, "id" | "state">) {
+        if ((state === "device" || state === "fastboot") && this.usb?.blocksHost(id))
+            return "checking";
+        return state;
     }
     setExclusive(device: string, id: string | null) {
         const serial = this.devices.entries.get(device)?.hardware;
         if (!serial) throw Error("设备身份未确认");
         if (id !== null && this.usbOwner(serial)) throw Error("请先移除 USB 独占分配");
+        if (id !== null && this.usb?.blocksHost(device)) throw Error("请先等待 USB 归还完成");
         if (id === null) this.exclusive.delete(serial);
         else {
             const lease = this.leases.get(id);
@@ -209,10 +218,11 @@ export class Sessions {
             this.blocked(lease, id)
         )
             return;
-        if (entry.state === "device") return entry.transport;
+        const state = this.hostState(entry);
+        if (state === "device") return entry.transport;
         if (
             this.devices.fastboot &&
-            entry.state === "fastboot" &&
+            state === "fastboot" &&
             !entry.remote &&
             lease.fastboot.includes(id)
         )
@@ -333,7 +343,8 @@ export class Sessions {
         if (!d) return "offline";
         if (this.blocked(lease, id)) return "paused";
         if (lease.usb && this.usbTarget(lease, id)) return "waiting";
-        return d.state === "device" ? d.readiness : d.state;
+        const state = this.hostState(d);
+        return state === "device" ? d.readiness : state;
     }
     private usbTarget(lease: Lease | undefined, id: string) {
         if (

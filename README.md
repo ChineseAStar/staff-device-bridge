@@ -158,6 +158,7 @@ adb -s SERIAL shell pm path android
 ```
 
 - **Android**：应看到真实序列号、`device` 和 `usb:`。确认 `ready: true`、序列号一致、Shell 返回 `ok`、包管理器返回 `package:` 路径。挂载不代表授权；`unauthorized` 要核对手机提示，`locked` 可能需要首次解锁。
+- **撤权或断网时的授权弹窗**：部分手机仍会保留先前的 USB 调试请求。不要批准旧请求；取消后，只核对本次连接新出现的完整指纹。
 - **动态增减**：让另一台手机保持同一个持续 Shell，移除目标，核对下方办公电脑归还结果后重新分配。目标应在原容器恢复，另一台的原会话应持续可用。清空最后一台后重新分配不应重新申请身份。
 - **重启或断网**：按[验证重启](#自动化查询和等待)步骤确认启动 ID 已改变，再复查 Shell 和包管理器。仅断网时恢复网络后使用普通 `wait-ready`，不要求启动 ID 改变。
 - **Fastboot（可选）**：仅在已确认机型支持标准 Fastboot 且能安全退出时验证。用 `fastboot devices` 核对当前模式的 USB 序列号，执行 `fastboot -s BOOT_SERIAL getvar product`，不做 TCP 登记。`wait-ready` 判断的是 Android，不是 Fastboot。
@@ -174,7 +175,7 @@ adb -s SERIAL shell pm path android
 1. **先归还**。仅移除一台时在管理页取消该设备分配，不要停整个 Client。退出整个环境时先结束任务，在容器用原账号执行 `staff-device-client stop`，并停用对应的自动启动项。若需保留审批但避免下次自动接回，可先「清空设备」。不要删除两个身份卷。
 2. **在办公电脑确认**。对返回 Android 的手机执行 `adb devices -l`、`adb -s SERIAL shell getprop ro.serialno` 和 `adb -s SERIAL shell echo ok`，核对原机、`device` 和 `ok`，且管理页无归还告警。`stop` 或 `attach` 返回成功本身不算归还完成。若仍在 Fastboot，先核对该模式的序列号，不能用 Android Shell 判断。
 3. **停用对应接收器**。确认 `sudo find /dev/staff-device/lab1 -type c` 无遗留设备节点后，以正常停止信号结束该 slot 的接收器。不操作其他 slot、VHCI 端口或全局 ADB。接收器曾被强杀时，先停相关容器，重启相同 slot 的接收器清理旧节点，再检查。
-4. **恢复共享**。可保留当前 Server 版本，其他设备继续共享；如需彻底关闭 USB 功能，等所有 USB 设备归还，安排维护窗口去掉 Server 的 `--usbip` 再重启。在普通测试环境中不传 `--usbip`、不设 `STAFF_DEVICE_USBIP=1`，选空闲的本地 ADB 端口，按快速开始恢复共享并核对序列号和 Shell。USB 审批不会变成共享审批。
+4. **恢复共享**。独占结束后，Server 等待导出器退出，再用本机 ADB 对归还的 Android USB 连接重新核验 Shell。在此之前，即使 `adb devices` 已显示 `device`，也不会把这条连接发布给共享客户端或开放网页操作。核验通过后按当前审批恢复；原有的 Shell 和 `forward` 不会续用，请重新打开，使用 `-t` 时重新查询编号。这不要求 Android 已达到 `ready`，也不影响已核实、单独获准的 Fastboot。其他手机继续共享；如需彻底关闭 USB 功能，等所有 USB 设备归还，安排维护窗口去掉 Server 的 `--usbip` 再重启。在普通测试环境中不传 `--usbip`、不设 `STAFF_DEVICE_USBIP=1`，选空闲的本地 ADB 端口，按快速开始恢复共享并核对序列号和 Shell。USB 审批不会变成共享审批。
 5. **如必须降版**，先停服、另存当前配置。用旧版匹配且经核验的备份在独立目录验证，复核授权、撤权及设备映射后再切换。不要让旧版直接改写包含 USB 授权或已清空设备的独立共享审批的新配置，不要恢复过期的管理会话。
 
 **归还异常**：导出器在释放 ADB 接口前取消旧请求，限时只读清理可能残留的回复；不向手机写命令，也不对 Fastboot 做此处理。对主动交出的 ADB 设备，释放接口并关闭句柄后，仅在原 USB 枚举和原 transport 仍匹配时尝试接回。连续两次确认 `detached` 且接口空闲后才 `attach`，约 6 秒内核对实际 Shell。只有首次 `attach` 返回成功但仍未上线、且再次满足上述条件时，才在至少 2 秒后重试一次；命令报错或超时后只核验，不重发。拔出或重新枚举则停止操作旧连接。仅在本机 ADB 重新列出唯一、身份匹配的在线设备且实际 Shell 有响应后，才清除归还告警；进入 Fastboot 或重新挂载本身不算 Android 已归还。

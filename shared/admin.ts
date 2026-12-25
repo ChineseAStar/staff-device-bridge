@@ -35,6 +35,7 @@ export const usbReturnLabels = {
     unconfirmed: "本机 ADB 归还未确认，请检查该设备的 USB 连接和授权",
 };
 export interface DeviceView {
+    usbBusy?: boolean;
     usbReturn?: keyof typeof usbReturnLabels;
     screen?: ScreenState;
     connection?: ConnectionInfo;

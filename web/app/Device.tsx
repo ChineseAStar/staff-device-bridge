@@ -267,7 +267,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
             setChanging(false);
         }
     }
-    const usbBusy = d.state === "usb" || !!exclusive?.usb;
+    const usbBusy = !!d.usbBusy;
     const active = d.state === "device" && !usbBusy;
     const canMirror = data.mirror && active;
     const control = view === "control";
@@ -275,7 +275,8 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
     let access = assigned ? "已分配" : "未分配";
     if (occupants.length === 1) access += ` · ${occupants[0].name}`;
     if (occupants.length > 1) access = `共享 · ${occupants.length} 个实例`;
-    if (usbBusy && exclusive) access = `USB 独占 · ${exclusive.name} · ${exclusive.id.slice(0, 8)}`;
+    if (usbBusy && exclusive?.usb)
+        access = `USB 独占 · ${exclusive.name} · ${exclusive.id.slice(0, 8)}`;
     function open(mode?: "view" | "control") {
         setView(mode);
         if (!mode) expand(false);

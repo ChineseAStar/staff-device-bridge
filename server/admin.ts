@@ -86,11 +86,12 @@ export function admin(
             const mode = sessions.usb?.view(d.id);
             const usbStatus = sessions.usb?.status(d.id);
             const handback = sessions.usb?.returnState(d.id);
+            const state = sessions.hostState(d);
             const status = [
-                mode ? `${labels.usb} · ${mode === "adb" ? "ADB" : "Fastboot"}` : labels[d.state],
+                mode ? `${labels.usb} · ${mode === "adb" ? "ADB" : "Fastboot"}` : labels[state],
                 usbStatus && usbStatusLabels[usbStatus],
                 handback && usbReturnLabels[handback],
-                !mode && d.readiness && readinessLabels[d.readiness],
+                !mode && state === "device" && d.readiness && readinessLabels[d.readiness],
                 owners && `授权 ${owners.occupants.length} 个客户端`,
                 owners?.exclusive && `独占 ${owners.exclusive.slice(0, 8)}`,
                 d.paused ? "已暂停" : "",
@@ -113,15 +114,20 @@ export function admin(
                 ws.terminate();
         }
     }
+    function requireHost(id: string) {
+        const busy = sessions.usbBusy(id);
+        if (busy === "exclusive") throw Error("设备已交给 USB 独占客户端");
+        if (busy === "returning") throw Error("请先等待 USB 归还完成");
+    }
     async function act(data: Action) {
         if (
-            (data.op === "check" ||
-                data.op === "screen" ||
-                data.op === "invite" ||
-                data.op === "ping") &&
-            sessions.usbBusy(data.device)
+            data.op === "check" ||
+            data.op === "screen" ||
+            data.op === "invite" ||
+            data.op === "identity" ||
+            data.op === "ping"
         )
-            throw Error("设备已交给 USB 独占客户端");
+            requireHost(data.device);
         switch (data.op) {
             case "createGroup":
                 sessions.createGroup(data.group, data.devices, data.fastboot);
@@ -195,7 +201,7 @@ export function admin(
                     data.device,
                     data.serial,
                     data.modes,
-                    id => !!sessions.assigned(id) || controlled(id),
+                    id => sessions.assigned(id) || controlled(id) || !!sessions.usbBusy(id),
                 );
                 log(data.device, data.modes ? "已确认多模式身份" : "已解除多模式关联");
                 return;
@@ -356,7 +362,7 @@ export function admin(
                         const { device, command } = await parseBody(req, 16384);
                         if (!auth.valid(login, origin)) return fail(401);
                         if (res.destroyed) return;
-                        if (sessions.usbBusy(device)) throw Error("设备已交给 USB 独占客户端");
+                        requireHost(device);
                         const target = screens.target(device);
                         if (
                             typeof command !== "string" ||
@@ -442,13 +448,17 @@ export function admin(
                         const serial = devices.entries.get(d.id)?.hardware;
                         const row = serial ? grants.get(serial) : undefined;
                         const usbMode = sessions.usb?.view(d.id);
+                        const state = usbMode ? "usb" : sessions.hostState(d);
+                        const usbBusy = !!sessions.usbBusy(d.id);
                         return {
                             ...d,
-                            state: usbMode ? "usb" : d.state,
+                            state,
+                            readiness: state === "device" ? d.readiness : undefined,
+                            usbBusy,
                             usbMode,
                             usbStatus: sessions.usb?.status(d.id),
                             usbReturn: sessions.usb?.returnState(d.id),
-                            screen: sessions.usbBusy(d.id)
+                            screen: usbBusy
                                 ? undefined
                                 : screens.view(d, req.headers["x-admin-active"] === "1"),
                             controlled: controlled(d.id),

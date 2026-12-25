@@ -183,8 +183,7 @@ function Admin({ expired }: { expired: () => void }) {
                     .includes(query.trim().toLowerCase()),
         ) ?? [];
     // A remote entry for the same phone can still report an online ADB transport.
-    const webAvailable = (d: DeviceView) =>
-        !d.exclusive || !data?.clients.some(c => c.usb && c.id === d.exclusive);
+    const webAvailable = (d: DeviceView) => !d.usbBusy;
     const remotes = list.filter(d => d.remote && webAvailable(d));
     const selected = remotes.filter(d => batch?.has(d.id));
     // A selection is a snapshot, not a rule for future matches. Drop hidden IDs permanently.
