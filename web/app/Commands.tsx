@@ -46,8 +46,20 @@ export function Command({ label, command }: { label: string; command: string }) 
     );
 }
 
-export type LaunchOptions = { target: string; group: string; local: boolean; daemon: boolean };
-export const initialOptions: LaunchOptions = { target: "", group: "", local: false, daemon: true };
+export type LaunchOptions = {
+    target: string;
+    group: string;
+    local: boolean;
+    daemon: boolean;
+    usbHost: boolean;
+};
+export const initialOptions: LaunchOptions = {
+    target: "",
+    group: "",
+    local: false,
+    daemon: true,
+    usbHost: false,
+};
 export type CommandProps = {
     data: Dashboard;
     options: LaunchOptions;
@@ -68,6 +80,7 @@ export function ConnectionOptions({
     change,
     groupPage = false,
 }: { groupPage?: boolean } & CommandProps) {
+    const usbHost = !groupPage && options.usbHost && data.usbEnabled;
     return (
         <>
             {data.endpoint.startsWith("0.0.0.0:") && (
@@ -86,7 +99,26 @@ export function ConnectionOptions({
             {endpointFor(data, options.target).startsWith("127.") && (
                 <small>回环地址仅适用于同一网络环境。远程 Docker 请改用客户端可达的内网 IP。</small>
             )}
-            {!groupPage && (
+            {!groupPage && data.usbEnabled && (
+                <label>
+                    接入方式
+                    <select
+                        value={usbHost ? "usb" : "shared"}
+                        onChange={e => change({ ...options, usbHost: e.target.value === "usb" })}
+                    >
+                        <option value="shared">普通共享</option>
+                        <option value="usb">USB 独占 · 统一宿主服务（预览）</option>
+                    </select>
+                </label>
+            )}
+            {usbHost && (
+                <small>
+                    仅适用于已安装并启动 staff-device-usb 的受支持 Linux Docker
+                    宿主机。地址须与宿主服务配置完全一致。容器内须有原版 adb 和空闲端口；请单独保留
+                    Android 调试密钥。独占期间该机的共享、网页投屏和终端暂停。
+                </small>
+            )}
+            {!groupPage && !usbHost && (
                 <label>
                     申请权限组（可选，--group）
                     <input
@@ -125,11 +157,13 @@ export function ConnectionOptions({
 }
 
 export function LaunchCommand({ data, options }: Pick<CommandProps, "data" | "options">) {
+    const usbHost = data.usbEnabled && options.usbHost;
     const command = clientCommand(
         endpointFor(data, options.target),
         options.local,
-        options.group,
+        usbHost ? "" : options.group,
         options.daemon,
+        usbHost,
     );
     if (!command)
         return <p role="alert">组名须为 1–64 位英文字母、数字或 ._-，首位须为字母或数字。</p>;
@@ -160,7 +194,7 @@ export function Commands(props: CommandProps) {
                 <ConnectionOptions {...props} />
                 <LaunchCommand data={data} options={options} />
                 <p>
-                    普通共享请在 adb 之前启动，每个容器一次。留空本地 5037
+                    请在首次运行 adb 命令前启动 Client，每个容器一次。留空本地 5037
                     端口，不要对外开放。端口占用时启动失败，不会强停已有服务。
                 </p>
                 <small>
@@ -187,7 +221,7 @@ export function Commands(props: CommandProps) {
                 </small>
                 <Command
                     label="前台启动 Server"
-                    command={`${server} --host ${host} --port ${port} --web-port ${location.port || "80"}`}
+                    command={`${server}${data.usbEnabled ? " --usbip" : ""} --host ${host} --port ${port} --web-port ${location.port || "80"}`}
                 />
                 <Command label="列出网卡" command={`${server} --list-interfaces`} />
                 <Command label="查看 PM2 日志" command="pm2 logs staff-device --lines 50" />

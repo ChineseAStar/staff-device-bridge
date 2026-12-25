@@ -12,10 +12,16 @@ export function clientPrefix(local = false) {
         : "staff-device-client";
 }
 
-export function clientCommand(endpoint: string, local = false, group = "", daemon = false) {
-    if (group && !validGroup(group)) return "";
+export function clientCommand(
+    endpoint: string,
+    local = false,
+    group = "",
+    daemon = false,
+    usbHost = false,
+) {
+    if (group && (usbHost || !validGroup(group))) return "";
     return (
-        `${clientPrefix(local)}${daemon ? " -d" : ""} --server ${endpoint}` +
+        `${clientPrefix(local)}${daemon ? " -d" : ""}${usbHost ? " --usb-host" : ""} --server ${endpoint}` +
         (group ? ` --group ${group}` : "")
     );
 }

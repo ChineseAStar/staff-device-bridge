@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { SharedAdb } from "./adb-server.js";
 import { UsbClient } from "./usb-client.js";
+import { connectUsbHost, guardAdb, HostAdb, requestUsbHost } from "./usb-host.js";
 import { receiverPath, receiveUsb } from "./usb-receiver.js";
 import { sign } from "node:crypto";
 import { connect, createServer, type Socket } from "node:net";
@@ -30,6 +31,15 @@ import {
 } from "../../../shared/wire.js";
 
 const command = process.argv[2];
+if (
+    command === "usb-adb-guardian" &&
+    process.send &&
+    process.platform === "linux" &&
+    process.argv.length === 4
+) {
+    await guardAdb(portNumber(process.argv[3], 5037));
+    process.exit(0);
+}
 if (command === "status" || command === "wait-ready") process.exit(await query(command));
 function clientOptions() {
     const receiver = command === "usb-receiver";
@@ -38,6 +48,7 @@ function clientOptions() {
         args: process.argv.slice(localCommand || receiver ? 3 : 2),
         options: {
             usbip: { type: "boolean" },
+            "usb-host": { type: "boolean" },
             slot: { type: "string" },
             uid: { type: "string" },
             daemon: { type: "boolean", short: "d" },
@@ -60,6 +71,7 @@ function clientOptions() {
         if (
             values.daemon ||
             values.usbip ||
+            values["usb-host"] ||
             values.server !== undefined ||
             values.name !== undefined ||
             values.group !== undefined
@@ -67,6 +79,11 @@ function clientOptions() {
             throw Error(`${localCommand} only accepts --adb-port`);
         return { localCommand, adbPort } as const;
     }
+    const usbHost = values["usb-host"] || process.env.STAFF_DEVICE_USB_HOST === "1";
+    const usbip = !receiver && (values.usbip || process.env.STAFF_DEVICE_USBIP === "1");
+    if (usbHost && (receiver || usbip || values.group !== undefined))
+        throw Error("--usb-host cannot be used with --usbip, --group or usb-receiver");
+    if (usbHost && process.platform !== "linux") throw Error("--usb-host requires Linux");
     const endpoint = /^([\w.-]+)(?::(\d+))?$/.exec(values.server ?? "");
     if (!endpoint || endpoint[1] === "0.0.0.0")
         throw Error("Specify --server HOST[:PORT] with a reachable host address");
@@ -82,11 +99,11 @@ function clientOptions() {
         (values.daemon || values.group || values.name || values.usbip || values["adb-port"])
     )
         throw Error("usb-receiver only accepts --server, --slot, --uid");
-    const usbip = !receiver && (values.usbip || process.env.STAFF_DEVICE_USBIP === "1");
     if (usbip && (values.group || process.platform !== "linux"))
         throw Error("USB/IP requires an independent Linux client");
     return {
         usbip,
+        usbHost,
         receiver,
         slot: values.slot ?? "",
         uid: Number(values.uid),
@@ -110,7 +127,7 @@ if (options.localCommand) {
     const port = options.adbPort;
     process.exit(options.localCommand === "stop" ? await requestStop(port) : showLogs(port));
 }
-const { host, port, adbPort, name, group, daemon, usbip } = options;
+const { host, port, adbPort, name, group, daemon, usbip, usbHost } = options;
 if (options.receiver) {
     try {
         await receiveUsb(host, port, options.slot, options.uid);
@@ -121,7 +138,7 @@ if (options.receiver) {
     // Keep the receiver in the foreground. Do not start a host ADB daemon.
     process.exit(0);
 }
-const supervised = daemon && usbip;
+const supervised = daemon && (usbip || usbHost);
 if (daemon) {
     if (!process.send || !process.env.STAFF_DEVICE_LAUNCHER) process.exit(await launch(adbPort));
     if (process.env.STAFF_DEVICE_LAUNCHER !== String(process.ppid)) process.exit(1);
@@ -135,6 +152,8 @@ if (daemon) {
     }
     delete process.env.STAFF_DEVICE_USB_WORKER;
 }
+const recovering = supervised && usbHost && process.env.STAFF_DEVICE_USB_RESUME === "1";
+delete process.env.STAFF_DEVICE_USB_RESUME;
 function failStartup(error: string): never {
     if (daemon && process.connected) process.send?.({ error });
     console.error(error);
@@ -159,8 +178,10 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
         env: { ...process.env, ANDROID_SERIAL: undefined, FASTBOOT_DEVICE: undefined },
     });
 }
-const shared = usbip ? undefined : new SharedAdb(open);
-const usb = usbip ? new UsbClient(adbPort, open, log, sendUsbStatus) : undefined;
+const hostAdb = usbHost ? new HostAdb() : undefined;
+const usb =
+    usbip || usbHost ? new UsbClient(adbPort, open, log, sendUsbStatus, hostAdb) : undefined;
+const shared = usb ? undefined : new SharedAdb(open);
 const listeners = new Map<string, FastbootEndpoint>();
 let control: Socket | undefined;
 let latest: Update | undefined;
@@ -173,8 +194,12 @@ function report(message: string) {
     log(message);
 }
 function open(device: string, ready: (socket: Socket) => void) {
-    const socket = usb ? connect(receiverPath) : connect({ host, port });
-    let stage = "TCP connect";
+    const socket = usbHost
+        ? connectUsbHost()
+        : usb
+          ? connect(receiverPath)
+          : connect({ host, port });
+    let stage = usbHost ? "USB host connect" : "TCP connect";
     const timer = setTimeout(
         () => socket.destroy(Error("handshake timeout; check Server version")),
         10000,
@@ -357,9 +382,12 @@ function update(input: unknown) {
 function sendUsbStatus() {
     if (usb && latest?.usbFeedback && !stopping && control?.writable) control.write(usb.feedback());
 }
-function dial() {
+function dial(startup?: { resolve(): void; reject(error: Error): void }) {
     if (stopping) return;
+    let reason = "connection closed before challenge";
     const socket = open(usb ? usbControl : adbControl, stream => {
+        startup?.resolve();
+        startup = undefined;
         lastUpdate = Date.now();
         // A challenge alone isn't a lease. The remote may still be draining a
         // previous session and some proxies do not propagate its close promptly.
@@ -379,7 +407,17 @@ function dial() {
         });
     });
     control = socket;
+    if (startup)
+        socket.once("error", error => {
+            reason = error.message;
+        });
     socket.once("close", () => {
+        if (startup)
+            return startup.reject(
+                Error(
+                    `USB host handshake with ${address} failed (${reason}). Check the host service and upstream Server.`,
+                ),
+            );
         latest = undefined;
         shared?.sync([], []);
         usb?.sync([], []);
@@ -397,6 +435,7 @@ async function stop(code: number, reply?: Socket) {
     const current = control;
     // EOT distinguishes a deliberate shutdown from a reconnectable network drop.
     const closing = [...listeners.values()].map(e => e.close());
+    if (hostAdb) closing.push(hostAdb.stop());
     if (code === 0 && current?.writable && latest) {
         current.setTimeout(1500, () => current.destroy());
         closing.push(
@@ -480,7 +519,24 @@ else
             "Cannot enable local stop command. Check STAFF_DEVICE_HOME permissions or use SIGTERM.",
         );
     });
-if (usb) {
+if (hostAdb) {
+    try {
+        if (recovering) log("Resuming USB client; waiting for the private USB host socket");
+        await requestUsbHost(adbPort, recovering);
+        await hostAdb.start(adbPort, log, error => {
+            if (stopping) return;
+            log(error);
+            void stop(1);
+        });
+        // The first launch requires a verified host challenge, not approval. A
+        // supervised replacement keeps retrying even if the upstream is offline.
+        if (!recovering) await new Promise<void>((resolve, reject) => dial({ resolve, reject }));
+        if (!hostAdb.signal) throw Error("Private adb exited during startup");
+    } catch (error) {
+        await hostAdb.stop();
+        if (!stopping) failStartup((error as Error).message);
+    }
+} else if (usb) {
     if (!lstatSync(receiverPath, { throwIfNoEntry: false })?.isSocket())
         failStartup("Mount the dedicated USB receiver slot at /dev/bus/usb first.");
     process.env.ADB_LIBUSB = "0";
@@ -508,15 +564,18 @@ if (usb) {
             ),
         );
 }
-const clientFingerprint = `Client ${name} SHA256 ${fingerprint(encoded)}`;
-log(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);
-log(clientFingerprint);
-if (group !== undefined) log(`Requested permission group: ${group}`);
-dial();
-if (daemon) {
-    if (!process.connected) await stop(1);
-    process.send!({ fingerprint: clientFingerprint }, (error: Error | null) => {
-        if (error) void stop(1);
-        else if (!supervised && process.connected) process.disconnect();
-    });
+// A stop during the initial challenge must not acknowledge a successful launch.
+if (!stopping) {
+    const clientFingerprint = `Client ${name} SHA256 ${fingerprint(encoded)}`;
+    log(`Staff Device Bridge Client ${pkg.version} (protocol v${protocolVersion})`);
+    log(clientFingerprint);
+    if (group !== undefined) log(`Requested permission group: ${group}`);
+    if (!hostAdb || recovering) dial();
+    if (daemon) {
+        if (!process.connected) await stop(1);
+        process.send!({ fingerprint: clientFingerprint }, (error: Error | null) => {
+            if (error) void stop(1);
+            else if (!supervised && process.connected) process.disconnect();
+        });
+    }
 }

@@ -11,6 +11,29 @@ on:
 permissions:
     contents: read
 jobs:
+    usb-host:
+        if: inputs.package == ''
+        runs-on: ubuntu-latest
+        defaults:
+            run:
+                shell: bash
+                working-directory: usb-host
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Verify and package the Linux host service (no host privileges)
+              run: |
+                  test -z "$(gofmt -l *.go)"
+                  go mod download
+                  go mod verify
+                  go vet -mod=readonly ./...
+                  bash -n install.sh
+                  make package
+                  cd dist/staff-device-usb-linux-amd64
+                  sha256sum -c SHA256SUMS
+                  ./staff-device-usb --help
+                  test "$(./staff-device-usb --version)" = 0.2.3-preview.1
     verify:
         strategy:
             matrix:
@@ -207,6 +230,7 @@ jobs:
                       assert.equal(state.endpoint, `${host}:${bridge}`);
                       assert(server.output.includes(`Client: staff-device-client --server ${host}:${bridge}`));
                       assert(server.output.includes(`Client (background): staff-device-client -d --server ${host}:${bridge}`));
+                      assert.equal(state.usbEnabled, false);
                       assert(!state.management.enabled && !('pin' in state) && !existsSync('identity.json'));
                       // Each control/data socket must prove possession against a fresh v2 challenge.
                       async function challenge() {
@@ -239,6 +263,19 @@ jobs:
                       assert.equal(await text(connect(occupied, host)), 'existing service');
                       assert.equal(connections, 1);
                       assert.equal((await api()).clients.length, 0);
+
+                      // USB host mode is explicit, independent and cannot take over an existing listener.
+                      for (const args of [['--group', 'ci'], ['--usbip']]) {
+                          const invalid = localClient('--usb-host', '--server', `${host}:${bridge}`, ...args);
+                          assert.equal((await once(invalid, 'close'))[0], 1);
+                          assert(invalid.output.includes('--usb-host'));
+                      }
+                      if (process.platform === 'linux') {
+                          const refused = start('client', occupied, '--usb-host', '--server', `${host}:${bridge}`);
+                          assert.equal((await once(refused, 'close'))[0], 1);
+                          assert(refused.output.includes('Cannot bind'));
+                          assert.equal(connections, 1);
+                      }
 
                       // Talk to the packed client just as adb does. TCP chunks need not match ADB frames.
                       function open(command) {

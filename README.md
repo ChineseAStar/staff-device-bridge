@@ -10,7 +10,7 @@
 
 ### 安装配套本地包
 
-两端都需要 Node.js 24+ 和 Android Platform Tools。可按[源码说明](#从源码运行与打包)生成安装包。在有两个包的目录用可信渠道取得的 `SHA256SUMS` 校验，失败就停止。按角色安装到独立前缀或专用镜像，不要覆盖运行中的服务。Server 首次安装需能获取运行依赖，Client 无运行时 npm 依赖。
+办公电脑和容器都需要 Node.js 24+ 和 Android Platform Tools。可按[源码说明](#从源码运行与打包)生成安装包。在有两个包的目录用可信渠道取得的 `SHA256SUMS` 校验，失败就停止。按角色安装到独立前缀或专用镜像，不要覆盖运行中的服务。Server 首次安装需能获取运行依赖，Client 无运行时 npm 依赖。
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -100,12 +100,12 @@ staff-device-client stop
 
 ## Linux USB 独占预览
 
-**需要真实 USB 设备节点、独立调试身份或原生 Fastboot 时才选此模式。** Linux 办公电脑通过 USB/IP 交出本机手机的标准 ADB 或 Fastboot 接口，另一台 Linux 电脑接收并交给指定容器。不接管 MTP，不开启无线调试。现有方式需要接收器和专用目录挂载；免挂载 USB/IP 仍在研究中。
+**需要真实 USB 设备节点、独立调试身份或原生 Fastboot 时才选此模式。** Linux 办公电脑通过 USB/IP 交出本机手机的标准 ADB 或 Fastboot 接口，另一台 Linux 电脑接收并交给指定容器。不接管 MTP，不开启无线调试。普通共享仍是默认方式。原生 USB 有两种互斥的接收方式：支持的 Docker 宿主机可安装一次统一服务，既有 slot 环境仍可使用旧接收器。不要在同一台宿主机混用，也不会自动降级。
 
 ### 部署前检查
 
 - 接收器会将对端数据交给 Linux 内核，只允许互信的隔离主机接入。不要对局域网开放 ADB 5037、裸 USB/IP 3240 或 Docker API。
-- 按[本地包安装说明](#安装配套本地包)准备办公电脑和容器，Docker 宿主机还需 Node.js 24+ 和同一份 Client。接收器的 Node 和 Client 必须由管理员安装在普通用户不可写的位置。升级前在维护窗口停服，私密备份 Server 设置目录，保留原安装包、启动参数和各环境的身份卷。
+- 按[本地包安装说明](#安装配套本地包)准备办公电脑和容器，容器内需有原版 `adb`（可用 `ADB_PATH` 指定），需要 Fastboot 时另备原版工具。不要让 Docker 宿主机的 ADB 抢占虚拟手机。升级前在维护窗口停服，私密备份 Server 设置目录，保留原安装包、启动参数和各环境的身份卷。
 
 ### 一次性部署与日常接入
 
@@ -115,14 +115,35 @@ staff-device-client stop
     staff-device-server --usbip --host 192.168.1.100
     ```
 
-2. **Docker 宿主机**：安装匹配内核的 `vhci_hcd` 模块、`usbip` 和 `mknod`，不要运行会抢占虚拟手机的 ADB 服务。以 root 为每个工作环境运行一个接收器，固定上游地址、独立 slot 及对应的非 root UID。用系统服务管理器托管 Server 和接收器这两个前台进程；开机先加载模块，等接收器输出 `USB receiver ready` 再启动对应容器。
+2. **Docker 宿主机 · 统一服务**：仅限受信任的专用 Linux x86-64 主机，需 `vhci_hcd`、systemd 与 cgroup v2。按[宿主服务说明](usb-host/README.md)核对支持范围、安装来源和校验和。在同批源码中先执行 `(cd usb-host && go mod download)` 准备依赖，再用 `make -C usb-host package` 生成 `usb-host/dist/staff-device-usb-linux-amd64/`（或使用已核验的同批宿主服务包）。**执行脚本前，由管理员将已核验的完整七文件目录复制到受保护路径，目录和文件归 root 所有、组和其他用户不可写、无链接。不要直接在普通用户的构建目录中运行 sudo。** 宿主机只安装一次，不用安装 Node、Client 或为每个环境建 slot。在该受保护目录内执行：
+
+    ```sh
+    sha256sum -c SHA256SUMS
+    sudo ./install.sh install --server 192.168.1.100:9528 --trust-isolated-network
+    sudo ./install.sh start
+    sudo ./install.sh status
+    ```
+
+3. **已运行或新建的容器**：同一个容器只运行一个 USB Client，先留空本地 ADB 端口。无需 USB 挂载、设备规则、特权、Docker socket 或重建容器。容器内执行：
+
+    ```sh
+    staff-device-client -d --usb-host --server 192.168.1.100:9528
+    ```
+
+    也可设置 `STAFF_DEVICE_USB_HOST=1` 替代 `--usb-host`，不与 `--usbip`、`STAFF_DEVICE_USBIP=1` 或权限组混用。上游地址（含端口）必须与宿主服务配置一致，域名与 IP 不互换。Client 只连接本容器 `/dev/.staff-device-usb`，上游由宿主机连接。Client 管理自己的原版回环 ADB，端口被占用时不会替换其他服务。先检查宿主服务状态、容器配置、`/proc` 可读性和空闲端口，再检查授权。管理页「客户端」可选择「USB 独占 · 统一宿主服务」生成命令；该选项只说明 Server 启用了导出，不代表宿主机已安装或容器受支持。
+
+    **预览限制**：以 Linux 6.8、systemd 255、Docker 29.1.3 的已识别默认设备策略为基线。要求独立 PID/挂载命名空间、私有 `/dev`，UID/GID 0 默认能力，或 UID/GID 1000、移除全部能力并启用 `no-new-privileges`。不支持任意用户、rootless、用户命名空间映射、自定义设备策略等。宿主服务以 root 运行，核验进程和设备策略后在容器私有 `/dev` 建立指定设备节点，临时调整该容器运行中的设备访问规则。它不是无权限方案；请勿在不互信的租户间使用。
+
+### 旧 slot 预览（替代步骤 2、3）
+
+1. **旧式 Docker 宿主机**：还需 Node.js 24+ 和同一份 Client，均应由管理员安装在普通用户不可写的位置。安装匹配内核的 `vhci_hcd` 模块、`usbip` 和 `mknod`，不要运行会抢占虚拟手机的 ADB 服务。以 root 为每个工作环境运行一个接收器，固定上游地址、独立 slot 及对应的非 root UID。用系统服务管理器托管 Server 和接收器这两个前台进程；开机先加载模块，等接收器输出 `USB receiver ready` 再启动对应容器。
 
     ```sh
     sudo modprobe vhci_hcd
     sudo staff-device-client usb-receiver --server 192.168.1.100 --slot lab1 --uid 1000
     ```
 
-3. **一次性容器模板**：接收器创建 `/dev/staff-device/lab1`，只将这个目录只读挂入容器。下列为 `docker run` 附加参数。示例用户 UID 1000，两个卷的根目录须预先设置为仅该用户可读写（目录权限 `0700`）。每个工作环境更换 slot 和两个卷名。不要挂整个宿主 USB 目录或 Docker socket，不给容器特权或创建设备节点的能力。未做此预配置的普通容器不能靠一条 npx 命令获得动态 USB 权限。
+2. **旧式容器模板**：接收器创建 `/dev/staff-device/lab1`，只将这个目录只读挂入容器。下列为 `docker run` 附加参数。示例用户 UID 1000，两个卷的根目录须预先设置为仅该用户可读写（目录权限 `0700`）。每个工作环境更换 slot 和两个卷名。不要挂整个宿主 USB 目录或 Docker socket，不给容器特权或创建设备节点的能力。这些附加参数只用于旧式接收器，不要用于统一宿主服务。
 
     ```sh
     --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
@@ -132,13 +153,15 @@ staff-device-client stop
     -v lab1-staff:/home/lab/.staff-device -v lab1-adb:/home/lab/.android
     ```
 
-4. **容器内只启动一次**：使用独立、初始无设备的 ADB（从 `PATH` 查找 `adb`，也可指定 `ADB_PATH`），`--server` 与接收器一致，不指定手机。未设置 `STAFF_DEVICE_USBIP=1` 时显式加 `--usbip`。不支持 `--group`。
+3. **旧式容器内只启动一次**：使用独立、初始无设备的 ADB（从 `PATH` 查找 `adb`，也可指定 `ADB_PATH`），`--server` 与接收器一致，不指定手机。未设置 `STAFF_DEVICE_USBIP=1` 时显式加 `--usbip`。不支持 `--group`。
 
     ```sh
     staff-device-client -d --server 192.168.1.100
     ```
 
-5. **管理页分配**：在「客户端」核对指纹，选择手机并点击「允许 USB 独占」。首次连接还需在手机上核对并批准容器的独立 ADB 调试密钥。`.staff-device` 保存客户端审批身份（与共享模式分开），`.android` 保存 ADB 身份。重建容器复用该工作环境的两个卷、服务器地址和 ADB 端口，不复制宿主私钥。后台启动成功不等于获批或就绪。
+### 两种方式都需要审批和独立身份
+
+**管理页分配**：在「客户端」核对指纹，选择手机并点击「允许 USB 独占」。首次连接还需在手机上核对并批准容器的独立 ADB 调试密钥。`.staff-device` 保存客户端审批身份（与共享模式分开），`.android` 保存 ADB 身份。免 USB 预配置不等于免身份持久化：要在重建后保留授权，请为这两个目录准备各环境独立、私有、可写的持久存储，沿用原服务器地址和 ADB 端口。两种 USB 方式沿用同一 USB 身份，不复制宿主私钥，不与其他环境共用身份。后台启动成功不等于获批或就绪。
 
 之后在管理页直接增减手机，不用重建容器。**「清空设备」保留审批，「撤销身份」才删除授权。** 一台手机只能分给一个 USB 客户端；开始 USB 独占时，Server 会中断这台手机已有的网页操作，包括通过同机 TCP 连接发起的操作。已送达手机的命令无法撤回，归还后请核对实际设置。在线独占期间，同一硬件的普通共享、网页投屏、终端和控制不可用。卡片显示占用者、模式和容器上报的挂载、调试授权及就绪状态；「异常」可筛选未授权、容器 ADB 异常和归还告警。
 
@@ -168,14 +191,14 @@ adb -s SERIAL shell pm path android
 - **单台数据通道卡住**：容器已挂载但 ADB 尚未识别设备（`offline`，包括首次连接），且该设备的 USB/IP 通道连续至少 25 秒没有收发，Server 只断开该设备的旧连接，等待重新挂载。若容器已识别设备但 Shell 无响应（`waiting`），静默阈值为 15 秒。正常空闲、仍有流量、等待手机确认授权（`unauthorized`）或 Fastboot 不触发。
 - **ADB 写入中断**：只在收齐一个标准 ADB 包后才开始向手机写入。包头和中间分片的 USB 回执只表示已缓存，不能作为命令执行成功的依据。接收中的帧或分片约 5 秒无进展、相关请求取消或连接断开时，丢弃半包，结束该设备的导出，不补写、不重放。若某个业务分片与新 ADB 连接包头无法区分，也会断开，避免拼接新旧连接。已开始写入的完整包只做有时限的本地收尾，不再接收下一条命令。此保护不处理 Fastboot。
 - **办公电脑 ADB 漏枚举**：仅对已分配、在线且未暂停的 USB 客户端，Server 可按 Linux 当前 USB 信息、原序列号及已登记别名接回唯一空闲的 ADB 接口。须能查询办公电脑 ADB，且接管前后均没有相关记录（包括 `detached`）。不抢占、不替手机确认授权。此路径只释放自己接管的接口，不能保证办公电脑 ADB 随即重新发现它。
-- **后台进程退出**：仅 USB `-d` 有监护，输出的 PID 属于工作进程。成功启动后异常退出，等待 2 秒再启动，60 秒内最多重启 3 次。`stop`（包括等待重启期间）、主动退出、收到撤权、启动失败不会触发重启。监护进程、接收器或容器退出仍需外部启动。前台模式由进程管理器负责。
+- **后台进程退出**：仅 USB `-d` 有监护，输出的 PID 属于工作进程。成功启动后异常退出，等待 2 秒再启动，60 秒内最多重启 3 次。`stop`（包括等待重启期间）、主动退出、收到撤权、启动失败不会触发重启。统一服务下，Client 还会单独监护自己启动的 ADB；宿主服务由 systemd 限频重启。首次启动请先确认服务和上游可用。已启动的 Client 会等待宿主服务重新上线，不用逐容器重启。监护进程、旧接收器或容器退出仍需外部启动。前台模式由进程管理器负责。
 
 ### 归还与回退
 
 1. **先归还**。仅移除一台时在管理页取消该设备分配，不要停整个 Client。退出整个环境时先结束任务，在容器用原账号执行 `staff-device-client stop`，并停用对应的自动启动项。若需保留审批但避免下次自动接回，可先「清空设备」。不要删除两个身份卷。
 2. **在办公电脑确认**。对返回 Android 的手机执行 `adb devices -l`、`adb -s SERIAL shell getprop ro.serialno` 和 `adb -s SERIAL shell echo ok`，核对原机、`device` 和 `ok`，且管理页无归还告警。`stop` 或 `attach` 返回成功本身不算归还完成。若仍在 Fastboot，先核对该模式的序列号，不能用 Android Shell 判断。
-3. **停用对应接收器**。确认 `sudo find /dev/staff-device/lab1 -type c` 无遗留设备节点后，以正常停止信号结束该 slot 的接收器。不操作其他 slot、VHCI 端口或全局 ADB。接收器曾被强杀时，先停相关容器，重启相同 slot 的接收器清理旧节点，再检查。
-4. **恢复共享**。独占结束后，Server 等待导出器退出，再用本机 ADB 对归还的 Android USB 连接重新核验 Shell。在此之前，即使 `adb devices` 已显示 `device`，也不会把这条连接发布给共享客户端或开放网页操作。核验通过后按当前审批恢复；原有的 Shell 和 `forward` 不会续用，请重新打开，使用 `-t` 时重新查询编号。这不要求 Android 已达到 `ready`，也不影响已核实、单独获准的 Fastboot。其他手机继续共享；如需彻底关闭 USB 功能，等所有 USB 设备归还，安排维护窗口去掉 Server 的 `--usbip` 再重启。在普通测试环境中不传 `--usbip`、不设 `STAFF_DEVICE_USBIP=1`，选空闲的本地 ADB 端口，按快速开始恢复共享并核对序列号和 Shell。USB 审批不会变成共享审批。
+3. **停用接收端**。统一服务日常不需要随某个 Client 停止。维护时先停所有 USB Client 并确认归还，再在宿主服务包目录执行 `sudo ./install.sh stop`、`sudo ./install.sh status`，核对已停止、清理句柄为零且无遗留记录。升级或卸载分别用 `sudo ./install.sh upgrade` 或 `sudo ./install.sh uninstall`。异常时保留原服务、句柄和清理记录，不手动删除或重置。只有旧 slot 方式才需确认 `sudo find /dev/staff-device/lab1 -type c` 无遗留设备节点后，以正常停止信号结束该 slot 的接收器。不操作其他 slot、VHCI 端口或全局 ADB。接收器曾被强杀时，先停相关容器，重启相同 slot 的接收器清理旧节点，再检查。
+4. **恢复共享**。独占结束后，Server 等待导出器退出，再用本机 ADB 对归还的 Android USB 连接重新核验 Shell。在此之前，即使 `adb devices` 已显示 `device`，也不会把这条连接发布给共享客户端或开放网页操作。核验通过后按当前审批恢复；原有的 Shell 和 `forward` 不会续用，请重新打开，使用 `-t` 时重新查询编号。这不要求 Android 已达到 `ready`，也不影响已核实、单独获准的 Fastboot。其他手机继续共享；如需彻底关闭 USB 功能，等所有 USB 设备归还，安排维护窗口去掉 Server 的 `--usbip` 再重启。在普通测试环境中不传 `--usb-host` 或 `--usbip`，取消设置 `STAFF_DEVICE_USB_HOST` 和 `STAFF_DEVICE_USBIP`，选空闲的本地 ADB 端口，按快速开始恢复共享并核对序列号和 Shell。USB 审批不会变成共享审批。
 5. **如必须降版**，先停服、另存当前配置。用旧版匹配且经核验的备份在独立目录验证，复核授权、撤权及设备映射后再切换。不要让旧版直接改写包含 USB 授权或已清空设备的独立共享审批的新配置，不要恢复过期的管理会话。
 
 **归还异常**：导出器在释放 ADB 接口前取消旧请求，限时只读清理可能残留的回复；不向手机写命令，也不对 Fastboot 做此处理。对主动交出的 ADB 设备，释放接口并关闭句柄后，仅在原 USB 枚举和原 transport 仍匹配时尝试接回。连续两次确认 `detached` 且接口空闲后才 `attach`，约 6 秒内核对实际 Shell。只有首次 `attach` 返回成功但仍未上线、且再次满足上述条件时，才在至少 2 秒后重试一次；命令报错或超时后只核验，不重发。拔出或重新枚举则停止操作旧连接。仅在本机 ADB 重新列出唯一、身份匹配且有明确 `usb:` 来源的在线设备，并且本次连接的 Shell 有响应后，才清除归还告警。USB 路径只用于核对当次连接，换插口后仍按原设备身份重新核验；进入 Fastboot 或重新挂载本身不算 Android 已归还。
@@ -189,6 +212,12 @@ Server 在导出 Android USB 前，会在自己的配置目录创建一个空的
 无法创建记录时，本次导出不会启动。若显示「无法清除 USB 交接记录」，请检查配置目录和写入权限。Server 会在本机 USB Shell 核验通过后重试清除，成功前不开放这条 Android 连接。请勿手动删除记录，或让多个 Server 同时使用同一配置目录。
 
 ### 预览版验证范围
+
+**统一宿主服务（限定预览）**：在隔离无盘 KVM 中用同批候选和模拟手机验证。接收侧使用真实 Linux 6.8.0-138-generic、systemd 255、Docker 29.1.3、VHCI 和原版 Platform Tools 37.0.3。两个既有普通容器无需增加 USB 配置即可独立接入。覆盖清空与改派、单设备断流与另一设备持续 Shell、ADB 与工作进程退出、宿主服务排空和异常重启、Android 与单独授权的 Fastboot 往返、设备号后续自然复用。部分容灾和复用场景用签名模拟上游；双来宾联调用正式 Server 和导出器、隔离的办公端 ADB。模拟手机不执行真实指令。
+
+接入实验的来宾已预载 VHCI，替换了 unit 的模块加载预检。另在无设备的干净来宾中用原安装脚本和未改动的 unit，验证安装、实际加载模块、启动、停止、同包升级、卸载和异常残留保护。未验证跨版本迁移、任意宿主配置、真机或生产可用性。
+
+**历史真机或独立实验**（不能代替上述统一服务的真机验收）：
 
 - **连续三机测试**：接收端为独立内核 KVM 中的非特权 Docker。一次连续运行 30 分 6.8 秒，三星 SM-N9860 经历单设备数据断流、6 轮动态归还与重新分配、一次普通重启，均恢复到原容器。容器内华为和办公电脑上另一台三星的长 Shell 分别完成 3163、5619 次收发检查，没有重开。停止 Client 后三机 Shell 均可用，宿主 ADB 进程未变，归还告警为零。
 - **单项验证**：三星已验证复用身份卷重建容器、容器 ADB 退出和手机重启叠加断网及客户端工作进程退出后的恢复。华为 CAZ-AL10（Android 7.0）已验证 Android → Bootloader → 原版 Fastboot 查询及重启 → 核对新启动 ID 并恢复 Shell。故障注入已验证一次无效 `attach` 的定向重试，以及中途断流后清理残留 ADB 回复再归还。
@@ -220,6 +249,8 @@ npm pack -w packages/server
 npm pack -w packages/client
 sha256sum staff-device-server-0.2.8.tgz staff-device-client-0.2.3.tgz > SHA256SUMS
 ```
+
+使用统一服务时还要保留同批[宿主服务包及清单](usb-host/README.md#从源码生成离线交付目录)。此包单独构建，不包含在两个 npm 包内。
 
 ### 工具发现与一次性设置
 
@@ -355,6 +386,7 @@ staff-device-client wait-ready --device DEVICE_ID --after-boot OLD_BOOT_ID --tim
 两个包独立管理版本，不要求软件版本号一致。更改设备协议时需验证兼容性。
 
 - 分支和 PR 在 Ubuntu、Windows 上检查类型、格式、实际 npm 包文件、仓库外的 npx 启动，并在隔离环境中用打包后的程序验证 Web、内置投屏文件、审批、断线重连、组授权恢复和撤权，不连接真机。普通提交不发布。
+- 独立的 `usb-host/` 在 Linux 另做 Go 格式、模块验证、静态检查、离线打包和 CLI 检查，不在 CI 加载内核模块或启动宿主服务。它不随 npm 标签发布。
 - 两个包在 npm 的 Trusted Publisher 中分别授权 `ChineseAStar/staff-device-bridge` 的 `publish-server.yml`（环境 `npm-server`）和 `publish-client.yml`（环境 `npm-client`）。两者都要允许 `npm publish`，仅允许暂存不足以直接发版。无需长期 npm Token 或单独的 `npm dist-tag` 权限。限制发布标签的创建权限，发布环境不设人工审批。
 - 发布前同步目标工作区版本、锁文件和示例。只给 `codex-cloud` 已包含的提交打对应版本标签：`server-vX.Y.Z` 或 `client-vX.Y.Z` 走 `latest`，带 `-beta.N` 后缀走 `beta`。**推送标签即触发公开发布**：标签和双平台验证通过后，工作流通过 OIDC 直接发布已验证的 Ubuntu 安装包，并核对 npm 公开版本的完整性。无需再到 npm 点击审批。若发布后的核对失败，先检查公开版本，不要重复发布。
 

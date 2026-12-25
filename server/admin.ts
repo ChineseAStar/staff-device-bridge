@@ -441,6 +441,7 @@ export function admin(
                     adbOnline: devices.online,
                     fastbootEnabled: Boolean(devices.fastboot),
                     usbAvailable,
+                    usbEnabled: sessions.usbEnabled,
                     mirror: Boolean(tools.scrcpy),
                     tools: tools.view,
                     activity,

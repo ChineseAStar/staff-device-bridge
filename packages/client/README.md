@@ -55,15 +55,27 @@ adb -s SERIAL forward --remove tcp:PORT
 
 ## Exclusive Linux USB/IP preview
 
-This separate mode requires Server `--usbip`, a Linux receiver and a dedicated mounted slot. Mount-free USB/IP is still under investigation. Use the verified local Client package on both the Docker host and in the container. The Docker host must trust the server: its USB/IP stream reaches the host kernel. Load `vhci_hcd`, install `usbip` and `mknod`, and supervise `staff-device-client usb-receiver --server HOST --slot lab1 --uid 1000` as root on that host. Wait for the receiver to be ready before starting the container. Use a separate slot per environment; the UID must match the container user. Do not give Docker API access or host privileges to the application.
+Both options require Server `--usbip` and an independent Linux client, not a group. Use only mutually trusted systems on an isolated network: USB traffic reaches the Docker host kernel. Do not combine receivers or share credentials.
+
+**One service per Docker host (limited preview).** Install and start the matching [staff-device-usb host service](../../usb-host/README.md) once, with `vhci_hcd` and a fixed Server endpoint. This is for the recognized Linux amd64, systemd 255, cgroup v2 and Docker default policy combination, not arbitrary Docker configurations. It requires a private container `/dev` and a supported UID/capability profile. It provisions individual nodes and temporary runtime permissions without a USB mount, Docker API access or a container rebuild. Leave the local ADB port free, install stock `adb` in the container, then run:
+
+```sh
+staff-device-client -d --usb-host --server 192.168.1.100:9528
+```
+
+The host service connects to Server; specify the exact configured host and port. `STAFF_DEVICE_USB_HOST=1` is equivalent to `--usb-host`. The client waits for a private service socket in `/dev` and runs its own foreground ADB on loopback. Check the service status, container eligibility, `ADB_PATH`, `/proc` access and port availability on startup errors. Do not run `adb` first. Keep `STAFF_DEVICE_HOME` and `$HOME/.android` private and persistent per environment. No automatic fallback to a slot or shared mode.
+
+**Existing slot installations only.** Use the verified local Client package on both the Docker host and in the container. The Docker host must trust the server: its USB/IP stream reaches the host kernel. Load `vhci_hcd`, install `usbip` and `mknod`, and supervise `staff-device-client usb-receiver --server HOST --slot lab1 --uid 1000` as root on that host. Wait for the receiver to be ready before starting the container. Use a separate slot per environment; the UID must match the container user. Do not give Docker API access or host privileges to the application.
 
 At container creation use `--user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --device-cgroup-rule='c 189:* rw' -v /dev/staff-device/lab1:/dev/bus/usb:ro -e ADB_LIBUSB=0 -e STAFF_DEVICE_USBIP=1`. Persist private writable volumes for `STAFF_DEVICE_HOME` and `$HOME/.android` per environment. Never copy the host ADB key. See the [USB setup in the matching source tree](../../README.md#linux-usb-独占预览) for deployment and return checks.
 
-Use a dedicated, initially empty ADB server in the container (`adb` on PATH or `ADB_PATH`). Start `staff-device-client -d --server HOST` once with the receiver's endpoint and the environment flag above, or explicitly add `--usbip`. This identity is separate from shared access; groups are not supported. Compare fingerprints, approve USB access and authorize the container on the phone. A mount alone is not debugging authorization. The container gets the full ADB interface. Fastboot requires a separate grant for queries and reboots; use the USB serial for that mode from `fastboot devices`, not a TCP registration.
+Use a dedicated, initially empty ADB server in the container (`adb` on PATH or `ADB_PATH`). Start `staff-device-client -d --server HOST` once with the receiver's endpoint and the environment flag above, or explicitly add `--usbip`.
+
+**Both USB options** use the same USB identity, separate from shared access; groups are not supported. Compare fingerprints, approve USB access and authorize the container on the phone. A mount alone is not debugging authorization. The container gets the full ADB interface. Fastboot requires a separate grant for queries and reboots; use the USB serial for that mode from `fastboot devices`, not a TCP registration.
 
 In USB mode only, `-d` supervises the client worker. The reported PID belongs to the worker and changes on restart. After a successful startup, unexpected worker exits trigger a restart after two seconds, at most three times in 60 seconds. Startup failure, `stop` (including during the delay), SIGINT, SIGTERM and a received revocation do not trigger a restart. Recovery rechecks the current assignment and does not replay commands. If the supervisor, receiver or container exits, restart it externally. Use the foreground client without `-d` under an external process manager.
 
-Add or remove phones without rebuilding the container. To return one, unassign it. To return all, run `staff-device-client stop` in the container and confirm Android devices and shells on the phone host before stopping that slot’s receiver. Keep both private volumes. To resume sharing, omit `--usbip`, unset `STAFF_DEVICE_USBIP`, choose a free local ADB port and use a separately approved shared identity.
+Add or remove phones without rebuilding the container. To return one, unassign it. To return all, run `staff-device-client stop` in the container and confirm Android devices and shells on the phone host before stopping any receiver. The unified service can remain running for other clients. Keep both private directories. To resume sharing, omit `--usbip` and `--usb-host`, unset `STAFF_DEVICE_USBIP` and `STAFF_DEVICE_USB_HOST`, choose a free local ADB port and use a separately approved shared identity.
 
 ## Persistent client identity
 

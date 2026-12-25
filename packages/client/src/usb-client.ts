@@ -5,6 +5,8 @@ import { adb } from "../../../shared/adb.js";
 import type { UsbStatus } from "../../../shared/checks.js";
 import { probe } from "../../../shared/adb-checks.js";
 import { messages, type Attached, type UsbTarget } from "../../../shared/wire.js";
+import { adbList } from "./status.js";
+import type { HostAdb } from "./usb-host.js";
 
 function same(a: UsbTarget, b: UsbTarget) {
     return a.id === b.id && a.serial === b.serial && a.mode === b.mode;
@@ -26,6 +28,7 @@ export class UsbClient {
         private open: (device: string, ready: (stream: Socket) => void) => Socket,
         private log: (message: string) => void,
         private changed: () => void,
+        private readonly hostAdb?: HostAdb,
     ) {}
 
     sync(devices: Attached[], targets: UsbTarget[] | undefined) {
@@ -84,8 +87,18 @@ export class UsbClient {
     private async monitor(mount: Mount, signal: AbortSignal) {
         while (!signal.aborted) {
             const previous = mount.status;
+            const session = this.hostAdb?.signal;
+            const active = session ? AbortSignal.any([signal, session]) : signal;
             try {
-                const rows = (await adb(this.port, "devices", "-l"))
+                if (this.hostAdb && !session) throw Error("Private adb unavailable");
+                const listing = this.hostAdb
+                    ? await adbList(
+                          this.port,
+                          AbortSignal.any([active, AbortSignal.timeout(4000)]),
+                          true,
+                      )
+                    : await adb(this.port, "devices", "-l");
+                const rows = listing
                     .split("\n")
                     .map(line => line.trim().split(/\s+/))
                     .filter(row => row[0] === mount.target.serial);
@@ -93,14 +106,14 @@ export class UsbClient {
                 const transport = Number(
                     row?.find(field => field.startsWith("transport_id:"))?.slice(13),
                 );
-                if (signal.aborted) return;
+                active.throwIfAborted();
                 if (
                     rows.length === 1 &&
                     row[1] === "device" &&
                     row.some(field => field.startsWith("usb:")) &&
                     transport
                 ) {
-                    const result = await probe(this.port, transport, signal);
+                    const result = await probe(this.port, transport, active);
                     mount.status = result.readiness;
                     mount.bootId = result.bootId;
                 } else {
@@ -112,9 +125,9 @@ export class UsbClient {
                 mount.bootId = undefined;
             }
             if (!signal.aborted && previous !== mount.status) this.changed();
-            await delay(mount.status === "ready" ? 10000 : 3000, undefined, { signal }).catch(
-                () => {},
-            );
+            await delay(mount.status === "ready" ? 10000 : 3000, undefined, {
+                signal: active,
+            }).catch(() => {});
         }
     }
 

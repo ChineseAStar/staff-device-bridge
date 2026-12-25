@@ -60,6 +60,7 @@ export async function superviseUsb(port: number) {
                 ...process.env,
                 STAFF_DEVICE_LAUNCHER: String(process.pid),
                 STAFF_DEVICE_USB_WORKER: "1",
+                STAFF_DEVICE_USB_RESUME: retries.length ? "1" : undefined,
             },
             execArgv: [],
             stdio: ["ignore", "ignore", "ignore", "ipc"],

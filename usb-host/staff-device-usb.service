@@ -1,0 +1,28 @@
+[Unit]
+Description=Staff Device USB host (isolated network preview)
+After=network.target
+StartLimitBurst=2
+StartLimitIntervalSec=30s
+
+[Service]
+Type=notify
+User=root
+Group=root
+NotifyAccess=main
+EnvironmentFile=/etc/staff-device-usb.conf
+RuntimeDirectory=staff-device-usb
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/usr/sbin/modprobe vhci_hcd
+ExecStart=/usr/local/lib/staff-device-usb/staff-device-usb serve
+TimeoutStartSec=20
+TimeoutStopSec=25s
+FileDescriptorStoreMax=128
+FileDescriptorStorePreserve=yes
+Restart=on-failure
+RestartSec=4s
+RestartSteps=1
+RestartMaxDelaySec=32s
+
+[Install]
+WantedBy=multi-user.target

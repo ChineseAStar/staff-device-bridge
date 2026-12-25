@@ -5,7 +5,7 @@ import { heartbeat } from "../../../shared/adb-checks.js";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP] [--usbip] [--adb-port PORT]
+export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP | --usbip | --usb-host] [--adb-port PORT]
        staff-device-client usb-receiver --server HOST[:PORT] --slot NAME --uid UID
        staff-device-client logs [--adb-port PORT]
        staff-device-client stop [--adb-port PORT]
@@ -20,6 +20,8 @@ export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--na
                         start with a letter or digit. The host must approve the request.
   --usbip               Exclusive Linux USB slot (or STAFF_DEVICE_USBIP=1); no --group.
                         Requires Server --usbip and a USB receiver.
+  --usb-host            Exclusive Linux USB via the host service (or STAFF_DEVICE_USB_HOST=1).
+                        Requires a free local ADB port. No --group, --usbip or usb-receiver.
   --adb-port PORT       Dedicated local ADB port (ANDROID_ADB_SERVER_PORT, default 5037)
   --device ID|SERIAL    Device ID, unique ID prefix (8+ characters) or exact ADB serial
   --timeout SECONDS     wait-ready deadline (default 180). Select one device if there are several.
@@ -116,14 +118,14 @@ async function readLock(port: number, signal: AbortSignal) {
 }
 
 // Ask the existing local daemon only. Invoking the adb CLI could start or replace it.
-async function adbDevices(port: number, signal: AbortSignal) {
+export async function adbList(port: number, signal: AbortSignal, long = false) {
     const socket = createConnection({ host: "127.0.0.1", port, signal });
-    socket.write("000chost:devices");
+    socket.write(long ? "000ehost:devices-l" : "000chost:devices");
     const bytes = await read(socket);
     const header = bytes.toString("utf8", 0, 8);
     if (!/^OKAY[\da-fA-F]{4}$/.test(header) || bytes.length !== 8 + parseInt(header.slice(4), 16))
         throw Error("Invalid ADB response");
-    return new Set(bytes.toString("utf8", 8).split("\n"));
+    return bytes.toString("utf8", 8);
 }
 
 function matches(d: Snapshot["devices"][number], device?: string) {
@@ -137,7 +139,7 @@ async function inspect(port: number, signal: AbortSignal, device?: string) {
     const before = await readLock(port, signal);
     const active = before.devices.filter(d => d.active && matches(d, device));
     if (!active.length) return before;
-    const rows = await adbDevices(port, signal).catch(() => new Set<string>());
+    const rows = new Set((await adbList(port, signal).catch(() => "")).split("\n"));
     // The local gateway builds its own list. Check the actual signed data path
     // before treating a row as usable, without disturbing existing device streams.
     await Promise.all(

@@ -137,6 +137,7 @@ export interface Dashboard {
     adbOnline: boolean;
     fastbootEnabled: boolean;
     usbAvailable: boolean;
+    usbEnabled: boolean;
     tools: ToolsView;
     devices: DeviceView[];
     clients: ClientView[];

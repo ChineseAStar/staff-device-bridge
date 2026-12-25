@@ -81,6 +81,9 @@ export class Sessions {
         this.access = new Access(devices, home);
         setInterval(() => this.sync(), 5000).unref();
     }
+    get usbEnabled() {
+        return Boolean(this.usbChanged);
+    }
     groups() {
         return this.access.listGroups();
     }
