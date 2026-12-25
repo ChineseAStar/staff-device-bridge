@@ -31,6 +31,7 @@ interface AdbRow {
     serial: string;
     state: string;
     transport: number;
+    usb?: string;
     model?: string;
 }
 
@@ -38,9 +39,10 @@ interface AdbRow {
 // states. They still occupy a serial (including mode aliases) and a transport.
 function adbRows(text: string) {
     const rows: AdbRow[] = [];
-    const transports = new Map<number, AdbRow>();
+    const claims = new Map<string, AdbRow>();
     for (const line of text.split("\n")) {
-        const [serial, state, ...fields] = line.trim().split(/\s+/);
+        const columns = line.trim().split(/\s+/);
+        const [serial, state, ...fields] = columns;
         if (!serial) continue;
         const ids = fields.filter(f => f.startsWith("transport_id:"));
         const transport =
@@ -48,13 +50,18 @@ function adbRows(text: string) {
                 ? Number(ids[0].slice(13))
                 : 0;
         const model = fields.find(f => f.startsWith("model:"))?.slice(6);
-        const row = { serial, state, transport, model };
-        // Quarantine malformed or repeated IDs locally, not the whole tracker.
-        const prior = transports.get(transport);
-        if (prior) {
-            prior.transport = 0;
-            row.transport = 0;
-        } else transports.set(transport, row);
+        const sources = fields.filter(f => f.startsWith("usb:"));
+        const usb = sources[0]?.slice(4);
+        const row = { serial, state, transport, model, usb };
+        // Count every claim, including detached and malformed lines. A row with
+        // multiple fields still conflicts with other users of *each* value.
+        if (sources.length > 1) row.transport = 0;
+        for (const field of columns) {
+            if (!field.startsWith("usb:") && !field.startsWith("transport_id:")) continue;
+            const prior = claims.get(field);
+            if (prior) prior.transport = row.transport = 0;
+            else claims.set(field, row);
+        }
         rows.push(row);
     }
     return rows;
@@ -445,6 +452,7 @@ export class Devices {
         for (const entry of this.entries.values()) {
             const matches = byDevice.get(entry.serial) ?? [];
             const row = matches[0];
+            const previous = entry.adbRow;
             entry.adbRow = row;
             const transport = row?.transport;
             const boot = entry.remote ? [] : (boots.get(entry.serial) ?? []);
@@ -454,6 +462,7 @@ export class Devices {
                 matches.length === 1 &&
                 row.serial === entry.serial &&
                 row.state === "device" &&
+                previous?.usb === row.usb &&
                 entry.transport === transport
             )
                 continue;

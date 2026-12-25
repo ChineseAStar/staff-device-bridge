@@ -15,6 +15,17 @@ interface Exporting extends UsbTarget {
     socket: Socket;
     ready: boolean;
     transport?: number;
+    usb?: string;
+}
+
+// The Linux libusb devpath is a bus and a chain of up to seven port numbers.
+// It pins this handoff only; a later enumeration may use a different path.
+function usbPath(path?: string) {
+    return (
+        !!path &&
+        /^[1-9]\d{0,2}-[1-9]\d{0,2}(?:\.[1-9]\d{0,2}){0,6}$/.test(path) &&
+        path.split(/[-.]/).every(n => Number(n) <= 255)
+    );
 }
 
 // Discovery is only a hint for existing grants. The exporter rechecks the full
@@ -168,7 +179,8 @@ export class UsbExports {
                 (d.bootSerial ||
                     (!active.ready && !this.devices.online) ||
                     d.state === "unauthorized" ||
-                    (d.adbRow && d.adbRow.transport !== active.transport))
+                    (d.adbRow &&
+                        (d.adbRow.transport !== active.transport || d.adbRow.usb !== active.usb)))
             )
                 return;
             return { id, serial, mode };
@@ -195,7 +207,15 @@ export class UsbExports {
         return (
             this.devices.online &&
             d?.state === "device" &&
+            !d.remote &&
+            d.hardware === d.serial &&
+            d.adbRow?.serial === d.serial &&
+            d.adbRow.state === "device" &&
+            usbPath(d.adbRow.usb) &&
             d.transport &&
+            d.transport === d.adbRow.transport &&
+            d.inspection &&
+            !d.inspection.signal.aborted &&
             d.readiness &&
             d.readiness !== "waiting"
         );
@@ -242,6 +262,7 @@ export class UsbExports {
             socket,
             ready: false,
             transport: d.transport,
+            usb: d.adbRow?.usb,
         };
         this.candidates.delete(serial);
         this.active.set(id, stream);
@@ -328,7 +349,8 @@ export class UsbExports {
                 mode,
                 aliases,
                 busId,
-                transport: d.transport,
+                transport: stream.transport,
+                usb: stream.usb,
                 unclaimed: mode === "adb" && !d.transport,
                 port: this.devices.port,
                 adb: process.env.ADB_PATH,

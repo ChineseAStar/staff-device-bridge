@@ -94,6 +94,9 @@ def locate(cfg):
     require(len(matches) == 1 and matches[0][1] == cfg['serial'].encode(),
             'USB identity missing or ambiguous')
     path = matches[0][0]
+    if 'transport' in cfg:
+        # Resolve by identity first, then check the source of the host Shell.
+        require(path.name == cfg.get('usb'), 'USB source changed')
     inode = path.stat().st_ino
     bus = int((path / 'busnum').read_bytes())
     dev = int((path / 'devnum').read_bytes())
