@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import type { Socket } from "node:net";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { usbReturnLabels } from "../shared/admin.js";
 import { usbStatusLabels, type UsbStatus } from "../shared/checks.js";
@@ -48,21 +51,48 @@ async function adbInterfaces() {
     return found;
 }
 
-// This is the lifetime of a single physical enumeration, not a saved assignment.
-// While libusb is detached the host ADB tracker no longer reports an online transport.
+// A grant can be revoked and the same phone registered under a new device ID.
+// Never persist the owner, transport, USB path or permission to attach.
+function marker(serial: string) {
+    return `usb-${createHash("sha256").update(serial).digest("hex")}.pending`;
+}
+
+type Warning = Exclude<keyof typeof usbReturnLabels, "pending">;
+
 export class UsbExports {
+    // Only live streams are tied to a particular enumeration. Track handback
+    // by Android identity, including phones which have not reappeared yet.
     private active = new Map<string, Exporting>();
+    private readonly unconfirmed = new Map<string, Warning>();
+
     constructor(
         private devices: Devices,
+        private home: string,
         private changed: () => void,
-    ) {}
+    ) {
+        for (const name of readdirSync(home)) {
+            if (/^usb-[a-f0-9]{64}\.pending$/.test(name)) this.unconfirmed.set(name, "interrupted");
+        }
+    }
 
-    private unconfirmed = new Map<string, Exclude<keyof typeof usbReturnLabels, "pending">>();
+    private clearMarker(name: string) {
+        const path = join(this.home, name);
+        try {
+            const file = lstatSync(path);
+            if (!file.isFile() || file.size !== 0 || file.nlink !== 1) return false;
+            unlinkSync(path);
+            return true;
+        } catch (error) {
+            return (error as NodeJS.ErrnoException).code === "ENOENT";
+        }
+    }
 
     returnState(id: string) {
         const stream = this.active.get(id);
         if (stream?.mode === "adb" && stream.socket.destroyed) return "pending";
-        return this.unconfirmed.get(id);
+        if (!this.unconfirmed.size) return;
+        const d = this.devices.entries.get(id);
+        if (d && !d.remote) return this.unconfirmed.get(marker(d.serial));
     }
 
     // The control lease can end before READY, or before the exporter releases the
@@ -77,7 +107,7 @@ export class UsbExports {
         }
         // After release only the exported ADB path needs a fresh host Shell.
         // A retained Android warning must not disable a verified Fastboot transport.
-        return this.unconfirmed.has(id) && d?.state !== "fastboot";
+        return d?.state !== "fastboot" && !!this.returnState(id);
     }
 
     private candidates = new Set<string>();
@@ -185,21 +215,18 @@ export class UsbExports {
                 return;
             return { id, serial, mode };
         }
-        // Hand off the verified transport before Android changes USB configuration
-        // again. Readiness belongs to the container's own ADB connection.
-        if (this.hostShell(id)) return { id, serial: d.serial, mode: "adb" };
-        // If a physical write failed, a new CNXN could be taken as part of
-        // the previous command. Never use the unclaimed shortcut in that case.
-        if (
-            this.devices.online &&
-            d.state === "offline" &&
-            !d.adbRow &&
-            this.unconfirmed.get(id) !== "interrupted" &&
-            this.detected(d.serial)
-        )
-            return { id, serial: d.serial, mode: "adb" };
         if (d.state === "fastboot" && d.bootSerial && this.devices.fastboot && allowBoot)
             return { id, serial: d.bootSerial, mode: "fastboot" };
+        // If a physical write failed, a new CNXN could be taken as part of
+        // the previous command. Never use the unclaimed shortcut in that case.
+        const warning = this.returnState(id);
+        if (warning === "interrupted" || warning === "storage") return;
+        // Readiness belongs to the container's own ADB connection.
+        if (
+            this.hostShell(id) ||
+            (this.devices.online && d.state === "offline" && !d.adbRow && this.detected(d.serial))
+        )
+            return { id, serial: d.serial, mode: "adb" };
     }
 
     private hostShell(id: string) {
@@ -222,11 +249,19 @@ export class UsbExports {
     }
 
     reconcile(allowed: (owner: string, id: string) => boolean) {
-        for (const id of this.unconfirmed.keys()) {
-            // A new export, Fastboot or an attach acknowledgement isn't proof
-            // that a unique host ADB transport can run a Shell again.
-            if (!this.devices.entries.has(id) || (!this.active.has(id) && this.hostShell(id)))
-                this.unconfirmed.delete(id);
+        // A Fastboot connection or an attach acknowledgement isn't proof that
+        // a unique host ADB transport can run a Shell again.
+        if (this.unconfirmed.size) {
+            for (const d of this.devices.entries.values()) {
+                if (this.active.has(d.id) || !this.hostShell(d.id)) continue;
+                const name = marker(d.serial);
+                const reason = this.unconfirmed.get(name);
+                if ((reason === "interrupted" || reason === "storage") && !this.clearMarker(name)) {
+                    this.unconfirmed.set(name, "storage");
+                    continue;
+                }
+                this.unconfirmed.delete(name);
+            }
         }
         for (const stream of this.active.values()) {
             if (!allowed(stream.owner, stream.id)) {
@@ -255,6 +290,21 @@ export class UsbExports {
         const { id, serial, mode } = target;
         const d = this.devices.entries.get(id)!;
         if (this.active.has(id) || (d.transport && !process.env.ADB_PATH)) return socket.destroy();
+        // Record before spawning: after a hard stop there may be no close
+        // handler, and the helper may already have written part of a packet.
+        const pending = mode === "adb" ? marker(serial) : undefined;
+        if (pending) {
+            try {
+                writeFileSync(join(this.home, pending), "", {
+                    flag: "wx",
+                    mode: 0o600,
+                    flush: true,
+                });
+            } catch {
+                console.warn("无法创建 USB 交接记录，已取消本次导出，请检查配置目录");
+                return socket.destroy();
+            }
+        }
         const stream: Exporting = {
             ...target,
             bus: busId,
@@ -310,23 +360,28 @@ export class UsbExports {
             socket.destroy();
             // SIGKILL or a crash can prevent the helper reporting a short
             // write. Require an explicit safe boundary after every ADB stream.
-            const failure =
+            let failure =
                 mode === "adb" && stream.ready && !line.includes("\nADB-IDLE\n")
                     ? "interrupted"
                     : /^adb restore not confirmed: (\w+)$/m.exec(line)?.[1];
+            if (pending && failure !== "interrupted" && !this.clearMarker(pending))
+                failure = "storage";
             // A transport may have detached before READY, even if the helper
             // then vanished or the peer cancelled before we read its reply.
-            if (mode === "adb" && (stream.transport || line.startsWith("READY\n") || failure)) {
+            if (pending && (stream.transport || line.startsWith("READY\n") || failure)) {
                 this.devices.recheckUsb(id);
-                if (!this.unconfirmed.has(id)) this.unconfirmed.set(id, "unconfirmed");
+                if (!this.unconfirmed.has(pending)) this.unconfirmed.set(pending, "unconfirmed");
             }
             this.active.delete(id);
-            if (failure) {
+            if (pending && failure) {
                 const reason =
-                    failure === "busy" || failure === "detached" || failure === "interrupted"
+                    failure === "busy" ||
+                    failure === "detached" ||
+                    failure === "interrupted" ||
+                    failure === "storage"
                         ? failure
                         : "unconfirmed";
-                this.unconfirmed.set(id, reason);
+                this.unconfirmed.set(pending, reason);
                 console.warn(`USB/IP ${id.slice(0, 8)}: ${usbReturnLabels[reason]}`);
             } else if (!stream.ready) {
                 const reason = line.split("\n")[0];

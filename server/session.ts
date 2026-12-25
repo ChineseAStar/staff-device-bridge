@@ -66,18 +66,18 @@ export class Sessions {
     private readonly paused = new Set<string>();
     private leases = new Map<string, Lease>();
     private readonly access: Access;
-    readonly usb?: UsbExports;
+    readonly usb: UsbExports;
     private readonly exclusive = new Map<string, string>();
     constructor(
         readonly devices: Devices,
         home: string,
         private readonly usbChanged?: () => void,
     ) {
-        if (usbChanged)
-            this.usb = new UsbExports(devices, () => {
-                this.sync();
-                usbChanged();
-            });
+        // A shared-only restart must still observe interrupted USB handoffs.
+        this.usb = new UsbExports(devices, home, () => {
+            this.sync();
+            usbChanged?.();
+        });
         this.access = new Access(devices, home);
         setInterval(() => this.sync(), 5000).unref();
     }
@@ -162,7 +162,7 @@ export class Sessions {
         return lease.devices.some(key => this.devices.entries.get(key)?.hardware === serial);
     }
     private usbOwner(serial: string) {
-        if (!this.usb) return;
+        if (!this.usbChanged) return;
         for (const lease of this.leases.values()) {
             if (lease.usb && lease.online && this.hasPhone(lease, serial)) return lease.id;
         }
@@ -173,12 +173,12 @@ export class Sessions {
     usbBusy(id: string) {
         const serial = this.devices.entries.get(id)?.hardware;
         if (serial && !this.exclusive.has(serial) && this.usbOwner(serial)) return "exclusive";
-        if (this.usb?.blocksHost(id)) return "returning";
+        if (this.usb.blocksHost(id)) return "returning";
     }
     // Tracker visibility alone is not a completed handback. Preserve diagnostic
     // states such as detached/conflict, and never gate the USB owner's own retry.
     hostState({ id, state }: Pick<DeviceView, "id" | "state">) {
-        if ((state === "device" || state === "fastboot") && this.usb?.blocksHost(id))
+        if ((state === "device" || state === "fastboot") && this.usb.blocksHost(id))
             return "checking";
         return state;
     }
@@ -186,7 +186,7 @@ export class Sessions {
         const serial = this.devices.entries.get(device)?.hardware;
         if (!serial) throw Error("设备身份未确认");
         if (id !== null && this.usbOwner(serial)) throw Error("请先移除 USB 独占分配");
-        if (id !== null && this.usb?.blocksHost(device)) throw Error("请先等待 USB 归还完成");
+        if (id !== null && this.usb.blocksHost(device)) throw Error("请先等待 USB 归还完成");
         if (id === null) this.exclusive.delete(serial);
         else {
             const lease = this.leases.get(id);
@@ -291,7 +291,7 @@ export class Sessions {
             previous,
             devices,
             fastboot,
-            usb ? key => !!this.usb?.view(key) : undefined,
+            usb ? key => !!this.usb.view(key) : undefined,
         );
         if (member || lease?.persistent)
             this.access.assign(id, lease?.name ?? member!.name, grant, usb);
@@ -348,6 +348,7 @@ export class Sessions {
     }
     private usbTarget(lease: Lease | undefined, id: string) {
         if (
+            !this.usbChanged ||
             !lease?.usb ||
             !lease.online ||
             !lease.approved ||
@@ -355,7 +356,7 @@ export class Sessions {
             this.blocked(lease, id)
         )
             return;
-        return this.usb?.target(lease.id, id, lease.fastboot.includes(id));
+        return this.usb.target(lease.id, id, lease.fastboot.includes(id));
     }
     private adbTargets(lease: Lease): AdbTarget[] | undefined {
         const channels = lease.channels;
@@ -404,7 +405,7 @@ export class Sessions {
                 d.web = undefined;
             }
         }
-        this.usb?.reconcile((owner, id) => !!this.usbTarget(this.leases.get(owner), id));
+        this.usb.reconcile((owner, id) => !!this.usbTarget(this.leases.get(owner), id));
         for (const lease of this.leases.values()) {
             for (const stream of lease.streams.values()) {
                 if (this.transport(lease, stream.device) !== stream.transport) stream.close();
@@ -455,8 +456,7 @@ export class Sessions {
                 if (device.startsWith("usb:") && !usb) {
                     const match = usbChannel.exec(device);
                     const target = match && this.usbTarget(prior, match[1]);
-                    if (!target || group || target.mode !== match[2] || !this.usb)
-                        return socket.destroy();
+                    if (!target || group || target.mode !== match[2]) return socket.destroy();
                     this.usb.open(id, target, match[3], socket);
                     return;
                 }
@@ -516,7 +516,7 @@ export class Sessions {
                     return;
                 }
                 if (
-                    (usb && (!this.usb || group)) ||
+                    (usb && (!this.usbChanged || group)) ||
                     (member && !!member.usb !== usb) ||
                     (prior && !!prior.usb !== usb)
                 )
@@ -563,7 +563,7 @@ export class Sessions {
                     partial = lines.pop()!;
                     for (const line of lines) {
                         if (line) {
-                            if (!usb || line.length > 4096 || !this.usb?.feedback(id, line))
+                            if (!usb || line.length > 4096 || !this.usb.feedback(id, line))
                                 return socket.destroy();
                         }
                         lastBeat = Date.now();

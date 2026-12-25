@@ -83,9 +83,9 @@ export function admin(
         const grants = sessions.allocations();
         for (const d of devices.entries.values()) {
             const owners = d.hardware ? grants.get(d.hardware) : undefined;
-            const mode = sessions.usb?.view(d.id);
-            const usbStatus = sessions.usb?.status(d.id);
-            const handback = sessions.usb?.returnState(d.id);
+            const mode = sessions.usb.view(d.id);
+            const usbStatus = sessions.usb.status(d.id);
+            const handback = sessions.usb.returnState(d.id);
             const state = sessions.hostState(d);
             const status = [
                 mode ? `${labels.usb} · ${mode === "adb" ? "ADB" : "Fastboot"}` : labels[state],
@@ -447,7 +447,7 @@ export function admin(
                     devices: devices.list().map(d => {
                         const serial = devices.entries.get(d.id)?.hardware;
                         const row = serial ? grants.get(serial) : undefined;
-                        const usbMode = sessions.usb?.view(d.id);
+                        const usbMode = sessions.usb.view(d.id);
                         const state = usbMode ? "usb" : sessions.hostState(d);
                         const usbBusy = !!sessions.usbBusy(d.id);
                         return {
@@ -456,8 +456,8 @@ export function admin(
                             readiness: state === "device" ? d.readiness : undefined,
                             usbBusy,
                             usbMode,
-                            usbStatus: sessions.usb?.status(d.id),
-                            usbReturn: sessions.usb?.returnState(d.id),
+                            usbStatus: sessions.usb.status(d.id),
+                            usbReturn: sessions.usb.returnState(d.id),
                             screen: usbBusy
                                 ? undefined
                                 : screens.view(d, req.headers["x-admin-active"] === "1"),
