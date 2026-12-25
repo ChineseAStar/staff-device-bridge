@@ -22,6 +22,8 @@ SYSFS = Path('/sys/bus/usb/devices')
 MAX_TRANSFER = 1 << 20
 MAX_PENDING = 64
 MAX_BYTES = 8 << 20
+ADB_HEADER = 24
+ADB_CHUNK = 16384
 
 
 class ExportError(Exception):
@@ -70,6 +72,7 @@ class Target:
     driver: Path
     endpoints: tuple
     ids: tuple
+    packet_size: int
 
 
 def hex_attr(path, name):
@@ -112,18 +115,19 @@ def locate(cfg):
     number = hex_attr(iface, 'bInterfaceNumber')
     require(0 <= number < 32 and hex_attr(iface, 'bAlternateSetting') == 0
             and hex_attr(iface, 'bNumEndpoints') == 2, 'unsupported USB interface')
+    packet_size = 512 if speed == 480 else 1024
     endpoints = []
     for ep in iface.glob('ep_*'):
         addr = hex_attr(ep, 'bEndpointAddress')
         require(1 <= (addr & 0x7f) <= 15 and hex_attr(ep, 'bmAttributes') == 2
-                and hex_attr(ep, 'wMaxPacketSize') == (512 if speed == 480 else 1024),
+                and hex_attr(ep, 'wMaxPacketSize') == packet_size,
                 'unsupported USB endpoint')
         endpoints.append(addr)
     require(len(endpoints) == 2 and {ep >> 7 for ep in endpoints} == {0, 1},
             'expected bulk IN and OUT')
     ids = tuple(hex_attr(path, k) for k in ('idVendor', 'idProduct', 'bcdDevice'))
     return Target(path, inode, f'/dev/bus/usb/{bus:03}/{dev:03}', os.makedev(major, minor),
-                  number, iface / 'driver', tuple(sorted(endpoints)), ids)
+                  number, iface / 'driver', tuple(sorted(endpoints)), ids, packet_size)
 
 
 def check_unlisted(cfg, target):
@@ -277,12 +281,12 @@ class Urb(ct.Structure):
                 ('error_count', ct.c_int), ('signr', ct.c_uint), ('context', ct.c_void_p)]
 
 
-class BulkRead(ct.Structure):
+class BulkTransfer(ct.Structure):
     _fields_ = [('endpoint', ct.c_uint), ('length', ct.c_uint), ('timeout_ms', ct.c_uint),
                 ('buffer', ct.c_void_p)]
 
 
-BULK = 0xc0005502 | ct.sizeof(BulkRead) << 16
+BULK = 0xc0005502 | ct.sizeof(BulkTransfer) << 16
 DROP_PRIVILEGES = 0x4004551e
 CLAIM_INTERFACE = 0x8004550f
 RELEASE_INTERFACE = 0x80045510
@@ -293,18 +297,26 @@ libc = ct.CDLL(None, use_errno=True)
 
 
 def ioctl(fd, request, arg):
-    if libc.ioctl(fd, ct.c_ulong(request), ct.byref(arg)) < 0:
+    result = libc.ioctl(fd, ct.c_ulong(request), ct.byref(arg))
+    if result < 0:
         raise OSError(ct.get_errno(), 'usbfs')
+    return result
 
 
 class Export:
-    def __init__(self, cfg, target, fd):
+    def __init__(self, cfg, target, fd, stopped):
+        self.stopped = stopped
         self.cfg, self.target, self.fd = cfg, target, fd
         self.bus = cfg['busId'].encode()
         self.devid = int(self.bus, 16)
         self.desc = descriptors(cfg, target)
         self.fastboot = cfg['mode'] == 'fastboot'
         self.awaiting_response = False
+        self.adb_out = bytearray()
+        self.fragments = set()
+        self.adb_until = None
+        self.writing_adb = False
+        self.last_write = set()
         self.pending = {}
         self.output = bytearray()
 
@@ -338,10 +350,80 @@ class Export:
             return b''
         return None
 
+    def adb_write(self, seq, ep, data):
+        # Stock ADB waits for each USB completion before sending the next
+        # fragment. Acknowledge buffering, not physical delivery, until the
+        # last one. Losing that ACK must not strand a header on the phone.
+        packet = self.adb_out
+        if not data:  # Aligned payloads already got their physical ZLP below.
+            require(not packet, 'unexpected ADB zero packet')
+            return
+        if not packet:
+            self.last_write.clear()
+            require(len(data) == ADB_HEADER, 'expected ADB header')
+            command, _, _, length, _, magic = unpack('<6I', data)
+            require(command ^ magic == 0xffffffff and length <= MAX_TRANSFER, 'invalid ADB header')
+        else:
+            # A restarted ADB can open the same virtual node. Never splice
+            # a new connection header into a buffered command.
+            if len(data) == ADB_HEADER and data[:4] == b'CNXN':
+                command, version, _, banner, _, magic = unpack('<6I', data)
+                restarted = (command ^ magic == 0xffffffff and version >> 24 == 1
+                             and 0 < banner <= 4096)
+                require(not restarted, 'ADB restarted during write')
+            length = unpack_from('<I', packet, 12)[0]
+            require(len(packet) + len(data) <= ADB_HEADER + length, 'oversized ADB payload')
+        packet.extend(data)
+        if len(packet) < ADB_HEADER + length:
+            require(len(self.fragments) < MAX_PENDING, 'too many ADB fragments')
+            self.fragments.add(seq)
+            self.adb_until = time.monotonic() + 5
+            return
+
+        self.commit_adb(ep, packet, length)
+        self.adb_out = bytearray()
+        # A cancellation can arrive during a synchronous USB write. Until
+        # the next packet, an UNLINK of this one still ends the import.
+        self.last_write = self.fragments | {seq}
+        self.fragments.clear()
+        self.adb_until = None
+
+    def commit_adb(self, ep, packet, length):
+        # Header and body are separate USB transfers. Admit just one complete
+        # packet while authorized. Finish that packet locally, without waiting
+        # for the network or replaying a write on an ambiguous completion.
+        buf = (ct.c_ubyte * len(packet)).from_buffer(packet)
+
+        def write(start, size):
+            # Stop on a stalled transfer, not just a slow but progressing link.
+            # Once revoked only this in-flight packet gets a short grace period.
+            nonlocal finish_by
+            if finish_by is None and self.stopped():
+                require(self.writing_adb, 'ADB export stopped')
+                finish_by = time.monotonic() + 1
+            timeout = 1000 if finish_by is None else int((finish_by - time.monotonic()) * 1000)
+            require(timeout > 0, 'ADB write timeout')
+            request = BulkTransfer(ep, size, timeout, ct.addressof(buf) + start)
+            self.writing_adb = True
+            require(ioctl(self.fd, BULK, request) == size, 'short ADB write')
+
+        finish_by = None
+        write(0, ADB_HEADER)
+        # Bound each contiguous usbfs allocation independently of packet size.
+        for offset in range(0, length, ADB_CHUNK):
+            write(ADB_HEADER + offset, min(ADB_CHUNK, length - offset))
+        if length and length % self.target.packet_size == 0:
+            write(0, 0)
+        self.writing_adb = False
+
     def bulk(self, seq, ep, flags, size, data):
         require(ep in self.target.endpoints, 'invalid endpoint')
-        require(len(self.pending) < MAX_PENDING
-                and sum(u.length for u in self.pending.values()) + size <= MAX_BYTES, 'USB queue full')
+        queued = sum(u.length for u in self.pending.values()) + len(self.adb_out)
+        require(len(self.pending) < MAX_PENDING and queued + size <= MAX_BYTES, 'USB queue full')
+        if not self.fastboot and ep < 0x80:
+            self.adb_write(seq, ep, data)
+            self.reply(3, seq, 0, size)
+            return
         if self.fastboot:
             # One short command packet, no continuation, download or private command.
             if ep & 0x80:
@@ -392,9 +474,18 @@ class Export:
 
     def request(self, frame):
         cmd, seq, devid, direction, number, flags, size, _, packets = unpack_from('!9I', frame)
-        require(devid == self.devid and seq not in self.pending, 'invalid USB/IP request')
+        require(devid == self.devid and seq not in self.pending and seq not in self.fragments,
+                'invalid USB/IP request')
         if cmd == 2:
+            # An active read cancelled mid-packet can signal a client exit.
+            # Unrelated late UNLINKs still get their normal response.
+            urb = self.pending.get(flags)
+            interrupted = flags in self.fragments or (urb and not urb.cancelled)
             self.unlink(seq, flags)  # CMD_UNLINK carries the original seqnum here.
+            if flags in self.last_write or (self.adb_out and interrupted):
+                with suppress(OSError):  # Best effort before dropping this import.
+                    os.write(1, self.output)
+                raise ExportError('ADB write cancelled')
             return 48
         require(cmd == 1 and direction in (0, 1) and number < 16 and size <= MAX_TRANSFER
                 and packets in (0, 0xffffffff), 'unsupported USB/IP transfer')
@@ -403,6 +494,7 @@ class Export:
         if number:
             self.bulk(seq, number | direction << 7, flags, size, bytes(frame[48:]))
         else:
+            require(not self.adb_out or direction, 'ADB setup during write')
             result = self.control(frame[40:48], direction, size)
             data = (result or b'')[:size]
             self.reply(3, seq, -errno.EPIPE if result is None else 0, len(data), data)
@@ -423,7 +515,7 @@ class Export:
                         raise
         buf = ct.create_string_buffer(65536)
         endpoint = next(ep for ep in self.target.endpoints if ep & 0x80)
-        request = BulkRead(endpoint, len(buf), 40, ct.addressof(buf))
+        request = BulkTransfer(endpoint, len(buf), 40, ct.addressof(buf))
         until = time.monotonic() + .2
         while time.monotonic() < until:
             try:
@@ -433,24 +525,29 @@ class Export:
                     return
                 raise
 
-    def serve(self, stopped):
+    def serve(self):
         poll = select.poll()
         os.set_blocking(1, False)
         frame = bytearray()
         need = 40
+        frame_until = None
         verify_at = time.monotonic() + 1
         os.write(2, b'READY\n')
-        while not stopped():
+        while not self.stopped():
             # Backpressure both producers. Keep hangup detection even with blocked stdout.
             paused = len(self.output) >= MAX_TRANSFER
             poll.register(0, select.POLLRDHUP | (0 if paused else select.POLLIN))
             poll.register(1, select.POLLOUT if self.output else 0)
             poll.register(self.fd, 0 if paused else select.POLLOUT)
             events = dict(poll.poll(1000))
-            if stopped() or events.get(0, 0) & (select.POLLHUP | select.POLLRDHUP | select.POLLERR):
+            if self.stopped():  # Includes pipe hangup, even while output is blocked.
                 return
             require(not events.get(self.fd, 0) & (select.POLLHUP | select.POLLERR | select.POLLNVAL),
                     'USB disconnected')
+            if frame_until is not None and time.monotonic() >= frame_until:
+                raise ExportError('incomplete USB/IP frame timed out')
+            if self.adb_until is not None and time.monotonic() >= self.adb_until:
+                raise ExportError('incomplete ADB write timed out')
             if time.monotonic() >= verify_at:
                 require(locate(self.cfg) == self.target, 'USB identity changed')
                 verify_at = time.monotonic() + 1
@@ -473,6 +570,12 @@ class Export:
                         need = self.request(frame)
                     if need == 48:
                         frame.clear()
+                # A stall may precede the first complete OUT, including part
+                # of the USB/IP header. A quiet *complete* frame is fine.
+                if not self.fastboot:
+                    frame_until = time.monotonic() + 5 if frame else None
+                    if need > 48 and self.adb_out:  # Progress reading the OUT body.
+                        self.adb_until = frame_until
 
 
 def main():
@@ -494,6 +597,7 @@ def main():
         return
     target = locate(cfg)
     adb = Adb(cfg) if 'transport' in cfg else None
+    export = None
     detached = claimed = False
     fd = os.open(target.node, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
@@ -538,11 +642,18 @@ def main():
         require(locate(cfg) == target, 'USB identity changed')
         if cfg.get('unclaimed'):
             check_unlisted(cfg, target)
-        export = Export(cfg, target, fd)
-        if not stopping and not parent.poll(0):
+        export = Export(cfg, target, fd, lambda: stopping or parent.poll(0))
+        if not export.stopped():
             try:
-                export.serve(lambda: stopping)
+                export.serve()
             finally:
+                # End the data channel before checking the host ADB connection.
+                if not export.fastboot:
+                    if not export.writing_adb:
+                        with suppress(OSError):
+                            os.write(2, b'ADB-IDLE\n')
+                    with suppress(OSError):
+                        os.close(1)
                 # Unplugging also ends the session, but leaves no endpoint to drain.
                 with suppress(OSError):
                     export.drain_adb()
@@ -551,6 +662,10 @@ def main():
             with suppress(OSError):  # Close still drops an unplugged device's claim.
                 ioctl(fd, RELEASE_INTERFACE, ct.c_uint(target.interface))
         os.close(fd)
+        # A short or timed-out local OUT can leave adbd expecting payload.
+        # Even the next host CNXN could then complete an old command.
+        if export and export.writing_adb:
+            raise ExportError('adb restore not confirmed: interrupted')
         if detached:
             adb.restore(target)
 

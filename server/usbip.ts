@@ -46,7 +46,7 @@ export class UsbExports {
         private changed: () => void,
     ) {}
 
-    private unconfirmed = new Map<string, "unconfirmed" | "busy" | "detached">();
+    private unconfirmed = new Map<string, Exclude<keyof typeof usbReturnLabels, "pending">>();
 
     returnState(id: string) {
         const stream = this.active.get(id);
@@ -105,10 +105,10 @@ export class UsbExports {
                 continue;
             if (stream.mode === "fastboot" && item.status !== "mounted") return false;
             if (stream.status !== item.status) {
-                // A previously usable Shell timed out. The client keeps probing it;
-                // even a slow command should still generate USB/IP traffic.
+                // The first CNXN response can be lost before a Shell ever ran.
+                // Don't time out a user deciding an authorization prompt.
                 stream.waiting =
-                    stream.status === "ready" && item.status === "waiting"
+                    item.status === "offline" || item.status === "waiting"
                         ? {
                               bytes: stream.socket.bytesRead + stream.socket.bytesWritten,
                               since: performance.now(),
@@ -161,7 +161,15 @@ export class UsbExports {
         // Hand off the verified transport before Android changes USB configuration
         // again. Readiness belongs to the container's own ADB connection.
         if (this.hostShell(id)) return { id, serial: d.serial, mode: "adb" };
-        if (this.devices.online && d.state === "offline" && !d.adbRow && this.detected(d.serial))
+        // If a physical write failed, a new CNXN could be taken as part of
+        // the previous command. Never use the unclaimed shortcut in that case.
+        if (
+            this.devices.online &&
+            d.state === "offline" &&
+            !d.adbRow &&
+            this.unconfirmed.get(id) !== "interrupted" &&
+            this.detected(d.serial)
+        )
             return { id, serial: d.serial, mode: "adb" };
         if (d.state === "fastboot" && d.bootSerial && this.devices.fastboot && allowBoot)
             return { id, serial: d.bootSerial, mode: "fastboot" };
@@ -191,14 +199,17 @@ export class UsbExports {
                 continue;
             }
             // A single TCP stream can silently stall while the control lease stays up.
-            // Require two more probe intervals without traffic in either direction.
+            // Allow extra time for initial discovery. Any traffic restarts the clock.
             if (!stream.waiting) continue;
             const bytes = stream.socket.bytesRead + stream.socket.bytesWritten;
             if (bytes !== stream.waiting.bytes) {
                 stream.waiting = { bytes, since: performance.now() };
-            } else if (performance.now() - stream.waiting.since >= 15000) {
+            } else if (
+                performance.now() - stream.waiting.since >=
+                (stream.status === "offline" ? 25000 : 15000)
+            ) {
                 console.warn(
-                    `USB/IP ${stream.id.slice(0, 8)}: Shell 无响应且数据停滞，重新挂载该设备`,
+                    `USB/IP ${stream.id.slice(0, 8)}: ADB 无响应且数据停滞，重新挂载该设备`,
                 );
                 stream.socket.destroy();
             }
@@ -248,6 +259,9 @@ export class UsbExports {
             socket.resume();
             this.changed();
         });
+        // pipe() may just half-close the TCP connection. Stop publishing
+        // stale USB readiness as soon as the exporter starts handback.
+        if (mode === "adb") child.stdout.once("end", () => socket.destroy());
         child.stdout.pipe(socket);
         socket.once("close", () => {
             clearTimeout(timeout);
@@ -258,7 +272,12 @@ export class UsbExports {
         child.once("close", () => {
             clearTimeout(timeout);
             socket.destroy();
-            const failure = /^adb restore not confirmed: (\w+)$/m.exec(line)?.[1];
+            // SIGKILL or a crash can prevent the helper reporting a short
+            // write. Require an explicit safe boundary after every ADB stream.
+            const failure =
+                mode === "adb" && stream.ready && !line.includes("\nADB-IDLE\n")
+                    ? "interrupted"
+                    : /^adb restore not confirmed: (\w+)$/m.exec(line)?.[1];
             // A transport may have detached before READY, even if the helper
             // then vanished or the peer cancelled before we read its reply.
             if (mode === "adb" && (stream.transport || line.startsWith("READY\n") || failure)) {
@@ -268,7 +287,9 @@ export class UsbExports {
             this.active.delete(id);
             if (failure) {
                 const reason =
-                    failure === "busy" || failure === "detached" ? failure : "unconfirmed";
+                    failure === "busy" || failure === "detached" || failure === "interrupted"
+                        ? failure
+                        : "unconfirmed";
                 this.unconfirmed.set(id, reason);
                 console.warn(`USB/IP ${id.slice(0, 8)}: ${usbReturnLabels[reason]}`);
             } else if (!stream.ready) {

@@ -30,6 +30,7 @@ export type ScreenState = {
 export const usbReturnLabels = {
     pending: "正在归还，等待本机 ADB Shell",
     busy: "归还时 ADB 仍为 detached，USB 接口已被占用",
+    interrupted: "物理 USB 写入未确认，已停止自动接回 ADB，请检查该设备的 USB 连接",
     detached: "归还时 USB 接口空闲，但本机 ADB 仍为 detached",
     unconfirmed: "本机 ADB 归还未确认，请检查该设备的 USB 连接和授权",
 };
