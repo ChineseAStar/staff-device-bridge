@@ -14,7 +14,7 @@ interface Entry extends Omit<DeviceView, "occupants"> {
     bootId?: string;
     inspection?: AbortController;
     adbSeen?: boolean;
-    adbListed?: boolean;
+    adbRow?: AdbRow;
     features: string;
     hardware?: string;
     retry: number;
@@ -25,6 +25,39 @@ interface Entry extends Omit<DeviceView, "occupants"> {
     pending?: AbortSignal;
     seenOnline?: boolean;
     spread: number;
+}
+
+interface AdbRow {
+    serial: string;
+    state: string;
+    transport: number;
+    model?: string;
+}
+
+// parseDeviceList filters out detached, authorizing and other nonstandard
+// states. They still occupy a serial (including mode aliases) and a transport.
+function adbRows(text: string) {
+    const rows: AdbRow[] = [];
+    const transports = new Map<number, AdbRow>();
+    for (const line of text.split("\n")) {
+        const [serial, state, ...fields] = line.trim().split(/\s+/);
+        if (!serial) continue;
+        const ids = fields.filter(f => f.startsWith("transport_id:"));
+        const transport =
+            ids.length === 1 && /^transport_id:[1-9]\d*$/.test(ids[0])
+                ? Number(ids[0].slice(13))
+                : 0;
+        const model = fields.find(f => f.startsWith("model:"))?.slice(6);
+        const row = { serial, state, transport, model };
+        // Quarantine malformed or repeated IDs locally, not the whole tracker.
+        const prior = transports.get(transport);
+        if (prior) {
+            prior.transport = 0;
+            row.transport = 0;
+        } else transports.set(transport, row);
+        rows.push(row);
+    }
+    return rows;
 }
 
 function probeDelay(state: Entry["readiness"]) {
@@ -379,9 +412,14 @@ export class Devices {
         }
         return "";
     }
-    private refresh(text: string) {
+    // The tracker may coalesce detach/attach, or see a new transport before the
+    // helper finishes. Neither one's earlier probe can confirm a later handback.
+    recheckUsb(id: string) {
+        if (this.entries.get(id)?.state === "device") this.refresh(this.latestList, id);
+    }
+    private refresh(text: string, recheck?: string) {
         this.latestList = text;
-        const rows = AdbServerClient.parseDeviceList(text, ["device", "offline", "unauthorized"]);
+        const rows = adbRows(text);
         const known = new Set(Array.from(this.entries.values(), d => d.serial));
         const primary = (serial: string) => this.profiles.primary(serial);
         const byDevice = new Map<string, typeof rows>();
@@ -407,10 +445,11 @@ export class Devices {
         for (const entry of this.entries.values()) {
             const matches = byDevice.get(entry.serial) ?? [];
             const row = matches[0];
-            entry.adbListed = !!row;
-            const transport = Number(row?.transportId);
+            entry.adbRow = row;
+            const transport = row?.transport;
             const boot = entry.remote ? [] : (boots.get(entry.serial) ?? []);
             if (
+                entry.id !== recheck &&
                 !boot.length &&
                 matches.length === 1 &&
                 row.serial === entry.serial &&
@@ -464,7 +503,10 @@ export class Devices {
             }
             if (row) entry.adbSeen = true;
             if (!row || row.state !== "device") {
-                entry.state = row?.state ?? "offline";
+                entry.state =
+                    row?.state === "detached" || row?.state === "unauthorized"
+                        ? row.state
+                        : "offline";
                 continue;
             }
             entry.transport = transport;
@@ -585,7 +627,8 @@ export class Devices {
         // USB transports retain continuous readiness monitoring.
         while (!signal.aborted) {
             const result = await probe(this.port, transport, signal).catch(() => ({
-                readiness: "unconfirmed" as const,
+                // Only a successful Shell with an unknown unlock state is unconfirmed.
+                readiness: "waiting" as const,
                 bootId: undefined,
             }));
             if (signal.aborted || entry.inspection?.signal !== signal) return;

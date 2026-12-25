@@ -50,7 +50,7 @@ export class UsbExports {
 
     returnState(id: string) {
         const stream = this.active.get(id);
-        if (stream?.transport && stream.ready && stream.socket.destroyed) return "pending";
+        if (stream?.mode === "adb" && stream.ready && stream.socket.destroyed) return "pending";
         return this.unconfirmed.get(id);
     }
 
@@ -142,7 +142,7 @@ export class UsbExports {
                 mode === "fastboot" &&
                 (!allowBoot ||
                     !this.devices.fastboot ||
-                    d.transport ||
+                    d.adbRow ||
                     (d.bootSerial && d.bootSerial !== serial))
             )
                 return;
@@ -151,27 +151,38 @@ export class UsbExports {
             if (
                 mode === "adb" &&
                 (d.bootSerial ||
-                    (active.transport && !active.ready && !this.devices.online) ||
+                    (!active.ready && !this.devices.online) ||
                     d.state === "unauthorized" ||
-                    (d.transport && d.transport !== active.transport))
+                    (d.adbRow && d.adbRow.transport !== active.transport))
             )
                 return;
             return { id, serial, mode };
         }
         // Hand off the verified transport before Android changes USB configuration
         // again. Readiness belongs to the container's own ADB connection.
-        if (d.state === "device" && d.transport && d.readiness && d.readiness !== "waiting")
-            return { id, serial: d.serial, mode: "adb" };
-        if (d.state === "offline" && !d.adbListed && this.detected(d.serial))
+        if (this.hostShell(id)) return { id, serial: d.serial, mode: "adb" };
+        if (this.devices.online && d.state === "offline" && !d.adbRow && this.detected(d.serial))
             return { id, serial: d.serial, mode: "adb" };
         if (d.state === "fastboot" && d.bootSerial && this.devices.fastboot && allowBoot)
             return { id, serial: d.bootSerial, mode: "fastboot" };
     }
 
+    private hostShell(id: string) {
+        const d = this.devices.entries.get(id);
+        return (
+            this.devices.online &&
+            d?.state === "device" &&
+            d.transport &&
+            d.readiness &&
+            d.readiness !== "waiting"
+        );
+    }
+
     reconcile(allowed: (owner: string, id: string) => boolean) {
         for (const id of this.unconfirmed.keys()) {
-            const entry = this.devices.entries.get(id);
-            if (!entry || entry.bootSerial || (entry.readiness && entry.readiness !== "waiting"))
+            // A new export, Fastboot or an attach acknowledgement isn't proof
+            // that a unique host ADB transport can run a Shell again.
+            if (!this.devices.entries.has(id) || (!this.active.has(id) && this.hostShell(id)))
                 this.unconfirmed.delete(id);
         }
         for (const stream of this.active.values()) {
@@ -232,7 +243,6 @@ export class UsbExports {
             if (line.split("\n")[0] !== "READY") return fail();
             clearTimeout(timeout);
             stream.ready = true;
-            this.unconfirmed.delete(id);
             writeMessage(socket, target);
             socket.pipe(child.stdin);
             socket.resume();
@@ -243,13 +253,19 @@ export class UsbExports {
             clearTimeout(timeout);
             if (stream.ready) child.kill("SIGTERM");
             child.stdin.end(); // EOF releases the USB handle and reattaches just this transport.
-            if (stream.ready && stream.transport && this.active.get(id) === stream) this.changed();
+            if (stream.ready && mode === "adb" && this.active.get(id) === stream) this.changed();
         });
         child.once("close", () => {
             clearTimeout(timeout);
             socket.destroy();
-            this.active.delete(id);
             const failure = /^adb restore not confirmed: (\w+)$/m.exec(line)?.[1];
+            // A transport may have detached before READY, even if the helper
+            // then vanished or the peer cancelled before we read its reply.
+            if (mode === "adb" && (stream.transport || line.startsWith("READY\n") || failure)) {
+                this.devices.recheckUsb(id);
+                if (!this.unconfirmed.has(id)) this.unconfirmed.set(id, "unconfirmed");
+            }
+            this.active.delete(id);
             if (failure) {
                 const reason =
                     failure === "busy" || failure === "detached" ? failure : "unconfirmed";

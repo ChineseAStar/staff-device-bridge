@@ -45,13 +45,14 @@ def options(line):
     bus = cfg.get('busId')
     require(isinstance(bus, str) and re.fullmatch(r'[0-7][0-9a-f]{7}', bus)
             and not bus.startswith('00'), 'invalid bus ID')
-    # A direct recovery must never run an ADB command or detach another owner.
+    if cfg['mode'] == 'adb':
+        require(type(cfg.get('port')) is int and 0 < cfg['port'] <= 65535, 'invalid port')
+    # A direct recovery may query the list, never launch ADB or detach another owner.
     if cfg.get('unclaimed') is True:
         require(cfg['mode'] == 'adb' and 'transport' not in cfg, 'invalid recovery')
     elif cfg['mode'] == 'adb':
         require(isinstance(cfg.get('adb'), str) and os.path.isabs(cfg['adb'])
                 and '\0' not in cfg['adb'], 'invalid adb path')
-        require(type(cfg.get('port')) is int and 0 < cfg['port'] <= 65535, 'invalid port')
         require(type(cfg.get('transport')) is int and 0 < cfg['transport'] < 2**53,
                 'invalid transport')
     else:
@@ -125,6 +126,24 @@ def locate(cfg):
                   number, iface / 'driver', tuple(sorted(endpoints)), ids)
 
 
+def check_unlisted(cfg, target):
+    # Recheck the live list on both sides of the claim. The tracker event
+    # may still be queued, and an idle interface can belong to a detached row.
+    with socket.create_connection(('127.0.0.1', cfg['port']), timeout=1) as sock:
+        sock.sendall(b'000ehost:devices-l')
+        with sock.makefile('rb') as stream:
+            header = stream.read(8)
+            require(re.fullmatch(rb'OKAY[0-9a-fA-F]{4}', header), 'invalid adb device list')
+            size = int(header[4:], 16)
+            data = stream.read(size)
+            require(len(data) == size, 'incomplete adb device list')
+    usb = 'usb:' + target.path.name
+    for line in data.decode().splitlines():
+        row = line.split()
+        if row:
+            require(row[0] not in cfg['aliases'] and usb not in row, 'adb device already listed')
+
+
 class Adb:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -186,7 +205,8 @@ class Adb:
                 if locate(self.cfg) == target:
                     state = self.state(target)
                     if state == 'device':
-                        if self.run('-t', self.transport, 'shell', 'echo', 'ok').strip() == b'ok':
+                        if (self.run('-t', self.transport, 'shell', 'echo', 'ok').strip() == b'ok'
+                                and locate(self.cfg) == target and self.state(target) == 'device'):
                             return
                     elif state == 'unauthorized':
                         break
@@ -195,7 +215,7 @@ class Adb:
                         # Never reset USB, force a release or restart the daemon.
                         failure = 'busy' if target.driver.is_symlink() else 'detached'
                         if (failure == 'detached' and attempts < 2 and time.monotonic() >= retry_at
-                                and locate(self.cfg) == target):
+                                and locate(self.cfg) == target and not target.driver.is_symlink()):
                             attempts += 1
                             failure = 'unconfirmed'
                             retry_at = time.monotonic() + 2
@@ -477,6 +497,8 @@ def main():
             require(locate(cfg) == target, 'USB identity changed')
             if stopping or parent.poll(0):
                 return
+        if cfg.get('unclaimed'):
+            check_unlisted(cfg, target)
         # A local USB probe may hold a freshly enumerated interface briefly.
         # Wait only for this handle, never detach a driver or retry a command.
         until = time.monotonic() + 6
@@ -494,6 +516,8 @@ def main():
                     return
                 require(locate(cfg) == target, 'USB identity changed')
         require(locate(cfg) == target, 'USB identity changed')
+        if cfg.get('unclaimed'):
+            check_unlisted(cfg, target)
         export = Export(cfg, target, fd)
         if not stopping and not parent.poll(0):
             try:

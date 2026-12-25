@@ -48,6 +48,7 @@ export interface DeviceView {
         | "usb"
         | "fastboot"
         | "offline"
+        | "detached"
         | "unauthorized"
         | "checking"
         | "conflict"
@@ -179,6 +180,7 @@ export const labels: Record<DeviceView["state"], string> = {
     usb: "USB 独占中",
     fastboot: "Fastboot",
     offline: "离线",
+    detached: "本机 ADB 已分离（detached）",
     unauthorized: "等待手机授权",
     checking: "核验中",
     conflict: "序列号冲突",

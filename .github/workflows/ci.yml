@@ -141,6 +141,7 @@ jobs:
                       const serials = { 41: 'CI123', 42: 'CI456' };
                       const rows = Object.entries(serials).map(([id, serial]) =>
                           `${serial} device usb:1-${id} model:Mock transport_id:${id}\n`).join('');
+                      let tracker;
                       const adb = await listen(socket => {
                           let request = '', serial;
                           socket.on('error', () => socket.destroy());
@@ -152,7 +153,10 @@ jobs:
                               if (!serial) {
                                   if (command === 'host:devices-l')
                                       return socket.end('OKAY' + frame(rows + 'CI124 unauthorized\nCI125 offline\n'));
-                                  if (command === 'host:track-devices-l') return socket.write('OKAY' + frame(rows));
+                                  if (command === 'host:track-devices-l') {
+                                      tracker = socket;
+                                      return socket.write('OKAY' + frame(rows));
+                                  }
                                   const target = /^host:transport-id:(\d+)$/.exec(command);
                                   serial = target && serials[target[1]];
                                   return serial ? socket.write('OKAY') : socket.end('FAIL0000');
@@ -293,6 +297,8 @@ jobs:
                       const [peer] = pending.clients, [device, other] = pending.devices;
                       assert(peer.name === 'ci' && !peer.approved && !peer.devices.length);
                       assert.deepEqual([device.serial, other.serial], ['CI123', 'CI456']);
+                      await api({ op: 'identity', device: other.id, serial: other.serial,
+                          modes: { bootloader: 'CIboot', fastbootd: 'CIboot' } });
                       assert.equal(await query('host:version'), 'OKAY' + frame('0029'));
                       assert.equal(await query('host:devices'), 'OKAY0000');
                       assert.match(await query('host:transport:CI123'), /^FAIL/);
@@ -327,6 +333,33 @@ jobs:
                       // Live service streams follow only their selected grant, not the whole device list.
                       const kept = await shell('CI123');
                       await assign([device.id, other.id]);
+                      await track(frame(one + 'CI456\tdevice\n'));
+                      // Don't mistake a stale detached transport for an absent phone. A conflict
+                      // invalidates just this phone's channel, even if the online row comes first.
+                      const beforeConflict = await shell('CI456');
+                      const stale = 'CI456 detached usb:1-42 transport_id:43\n';
+                      const firstRow = rows.slice(0, rows.indexOf('\n') + 1);
+                      async function report(list, expected) {
+                          tracker.write(frame(list));
+                          await wait(`host ${expected}`, async () => {
+                              const s = await api();
+                              return s.adbOnline && s.devices.length === 2 && s.devices[0].state === 'device' &&
+                                  s.devices[1].id === other.id && s.devices[1].state === expected;
+                          });
+                          kept.socket.write('unaffected\n');
+                          await kept.expect('unaffected\n');
+                      }
+                      await report(rows + stale, 'conflict');
+                      await track(frame(one));
+                      await wait('ambiguous channel closed', () => beforeConflict.socket.closed);
+                      await report(firstRow + stale, 'detached');
+                      await report(firstRow + stale + stale, 'conflict');
+                      await report(firstRow, 'offline');
+                      await report(stale.replace('CI456', 'CIboot') + rows, 'conflict');
+                      await report(firstRow + 'CI456 unauthorized transport_id:42\n', 'unauthorized');
+                      await report(firstRow + 'CI456 detached transport_id:bad\n', 'conflict');
+                      assert.match(await query('host:transport:CI456'), /^FAIL/);
+                      await report(rows, 'device');
                       await track(frame(one + 'CI456\tdevice\n'));
                       const removed = await shell('CI456');
                       // A forward is a client-local listener, never a host ADB command.
