@@ -102,6 +102,7 @@ export function mirror(
     control: boolean,
     jar: Buffer,
     software: boolean,
+    access: AbortSignal,
     contact?: () => void,
 ): void {
     const session = new AbortController();
@@ -119,11 +120,12 @@ export function mirror(
         void adb?.close().catch(() => {});
         if (ws.readyState === WebSocket.OPEN) ws.close(1011, reason);
     }
+    access.addEventListener("abort", () => stop("预览已关闭"), { signal });
     ws.once("close", () => stop("预览已关闭"));
     ws.on("error", () => stop("预览连接异常"));
 
     async function start() {
-        if (ws.readyState !== WebSocket.OPEN) return stop("预览已关闭");
+        if (access.aborted || ws.readyState !== WebSocket.OPEN) return stop("预览已关闭");
         if (!Number.isSafeInteger(transportId) || transportId <= 0) {
             return stop("无效的 ADB transport ID");
         }

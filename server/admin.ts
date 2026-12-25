@@ -514,6 +514,7 @@ export function admin(
             const device = devices.entries.get(id);
             if (
                 !device?.transport ||
+                !device.inspection ||
                 !device.hardware ||
                 (pair &&
                     (pair.device !== id ||
@@ -556,6 +557,7 @@ export function admin(
                     control,
                     scrcpy,
                     query.get("decoder") === "software",
+                    devices.webSignal(id),
                     devices.contact(id),
                 );
             });

@@ -13,6 +13,7 @@ interface Entry extends Omit<DeviceView, "occupants"> {
     transport?: number;
     bootId?: string;
     inspection?: AbortController;
+    web?: AbortController;
     adbSeen?: boolean;
     adbRow?: AdbRow;
     features: string;
@@ -274,6 +275,14 @@ export class Devices {
             entry.nextProbe = 0;
         }
     }
+    // Web operations end on either a new enumeration or USB takeover. The
+    // background inspection must survive takeover to verify a later handback.
+    webSignal(id: string) {
+        const entry = this.entries.get(id);
+        if (!entry?.inspection) throw Error("设备尚未连接");
+        entry.web ??= new AbortController();
+        return AbortSignal.any([entry.inspection.signal, entry.web.signal]);
+    }
     contact(id: string) {
         const entry = this.entries.get(id);
         const info = entry?.connection;
@@ -316,11 +325,11 @@ export class Devices {
             throw Error("仅可检测在线且身份已确认的远程设备");
         if (entry.pending || this.checking.has(id) || this.maintaining >= 16)
             throw Error("设备检测中，请稍后重试");
-        if (!(await this.testRemote(entry, false))) throw Error("保活请求未收到有效响应");
+        if (!(await this.testRemote(entry, false, this.webSignal(id))))
+            throw Error("保活请求未收到有效响应");
     }
-    private async testRemote(entry: Entry, full: boolean) {
+    private async testRemote(entry: Entry, full: boolean, signal = entry.inspection?.signal) {
         const info = entry.connection;
-        const signal = entry.inspection?.signal;
         if (!info || !signal || !entry.transport) return false;
         entry.pending = signal;
         this.maintaining++;
@@ -470,6 +479,7 @@ export class Devices {
             // All probes and results belong to one enumeration, not just the serial.
             entry.inspection?.abort();
             entry.inspection = undefined;
+            entry.web = undefined;
             entry.pending = undefined;
             entry.nextProbe = undefined;
             entry.nextPing = undefined;
@@ -652,7 +662,7 @@ export class Devices {
         if (!d?.inspection || !["device", "fastboot"].includes(d.state))
             throw Error("设备尚未连接");
         if (this.checking.has(id)) throw Error("此设备正在自检");
-        const signal = d.inspection.signal;
+        const signal = this.webSignal(id);
         this.checking.add(id);
         try {
             const report = d.transport

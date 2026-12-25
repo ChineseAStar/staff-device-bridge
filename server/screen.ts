@@ -32,7 +32,12 @@ export class Screens {
             d.inspection.signal.aborted
         )
             throw Error("请选择已核验身份的在线 Android 设备");
-        return { id, hardware: d.hardware, transport: d.transport, signal: d.inspection.signal };
+        return {
+            id,
+            hardware: d.hardware,
+            transport: d.transport,
+            signal: this.devices.webSignal(id),
+        };
     }
     private async exec(t: Target, command: string, signal: AbortSignal) {
         signal.throwIfAborted();
@@ -59,12 +64,14 @@ export class Screens {
     // Only sample while an authenticated dashboard is visible, not as an ADB heartbeat.
     view(d: Pick<DeviceView, "id" | "state">, active: boolean) {
         if (d.state !== "device") return;
-        const t = this.target(d.id);
-        let sample = this.samples.get(t.hardware);
+        const hardware = this.devices.entries.get(d.id)?.hardware;
+        if (!hardware) return;
+        let sample = this.samples.get(hardware);
         if (sample?.signal.aborted) sample = undefined;
         if (active && this.sampling < 4 && (!sample || Date.now() - sample.time > 12000)) {
+            const t = this.target(d.id);
             const next: Sample = { signal: t.signal, time: Date.now(), state: sample?.state };
-            this.samples.set(t.hardware, next);
+            this.samples.set(hardware, next);
             this.sampling++;
             void this.read(t, AbortSignal.any([t.signal, AbortSignal.timeout(4000)]))
                 .then(
@@ -73,7 +80,7 @@ export class Screens {
                 )
                 .finally(() => this.sampling--);
         }
-        const profile = this.devices.profiles.get(t.hardware);
+        const profile = this.devices.profiles.get(hardware);
         return {
             ...sample?.state,
             managed: profile?.stayOriginal !== undefined,

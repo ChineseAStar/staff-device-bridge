@@ -397,6 +397,12 @@ export class Sessions {
         for (const d of this.devices.entries.values()) {
             if (d.connection) this.devices.setAssigned(d, assigned.has(d.id));
             d.paused = !!d.hardware && this.paused.has(d.hardware);
+            // Cancel before publishing the USB assignment, including control
+            // through a separate TCP transport for this same phone.
+            if (d.web && this.usbBusy(d.id)) {
+                d.web.abort(new Error("设备正在交接 USB，网页操作已停止"));
+                d.web = undefined;
+            }
         }
         this.usb?.reconcile((owner, id) => !!this.usbTarget(this.leases.get(owner), id));
         for (const lease of this.leases.values()) {
