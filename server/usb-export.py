@@ -155,7 +155,7 @@ class Adb:
         require(version, 'unknown adb version')
         self.version = int(version[1])
 
-    def run(self, *args):
+    def command(self, *args):
         port = self.cfg['port']
         if args != ('version',):
             # The CLI can start or replace a missing/incompatible daemon. Fail closed first.
@@ -165,9 +165,14 @@ class Adb:
                     reply = stream.read(12)
                 require(reply[:8] == b'OKAY0004' and len(reply) == 12
                         and int(reply[8:], 16) == self.version, 'adb server mismatch')
-        cmd = [self.cfg['adb'], '-H', '127.0.0.1', '-P', str(port), *args]
+        return [self.cfg['adb'], '-H', '127.0.0.1', '-P', str(port), *args]
+
+    def execute(self, cmd):
         return subprocess.run(cmd, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, timeout=4, check=True).stdout
+
+    def run(self, *args):
+        return self.execute(self.command(*args))
 
     def state(self, target):
         status = self.run('server-status').splitlines()
@@ -194,16 +199,20 @@ class Adb:
         # Only this enumeration and the transport we detached may be reattached.
         # An attach acknowledgement precedes authentication, sometimes by seconds.
         deadline = time.monotonic() + 6
-        attempts = 0
-        retry_at = 0
+        acknowledged = False
+        attach_at = 0
         failure = 'unconfirmed'
         while time.monotonic() < deadline:
+            was_free = failure == 'detached'
             failure = 'unconfirmed'
             try:
                 if target.path.stat().st_ino != target.inode:
                     return  # A new enumeration belongs to discovery.
                 if locate(self.cfg) == target:
                     state = self.state(target)
+                    if state != 'detached':
+                        # A later detach may belong to somebody else. Only observe.
+                        attach_at = deadline
                     if state == 'device':
                         if (self.run('-t', self.transport, 'shell', 'echo', 'ok').strip() == b'ok'
                                 and locate(self.cfg) == target and self.state(target) == 'device'):
@@ -211,15 +220,26 @@ class Adb:
                     elif state == 'unauthorized':
                         break
                     elif state == 'detached':
-                        # A driver link proves occupancy, not which process owns it.
-                        # Never reset USB, force a release or restart the daemon.
-                        failure = 'busy' if target.driver.is_symlink() else 'detached'
-                        if (failure == 'detached' and attempts < 2 and time.monotonic() >= retry_at
-                                and locate(self.cfg) == target and not target.driver.is_symlink()):
-                            attempts += 1
-                            failure = 'unconfirmed'
-                            retry_at = time.monotonic() + 2
-                            self.run('-t', self.transport, 'attach')
+                        # Check the server before the last USB check. A transient
+                        # failure here hasn't sent anything to the transport.
+                        cmd = None
+                        if was_free and attach_at <= time.monotonic() < deadline:
+                            cmd = self.command('-t', self.transport, 'attach')
+                        require(locate(self.cfg) == target, 'USB identity changed')
+                        # Require two successive idle polls. A local probe can claim
+                        # the interface just after our export handle closes.
+                        if target.driver.is_symlink():
+                            failure = 'busy'
+                        elif cmd and time.monotonic() < deadline:
+                            # A failed libusb attach can leave a detached transport
+                            # whose next attach falsely succeeds. Only retry an ACK.
+                            attach_at = deadline
+                            self.execute(cmd)
+                            if not acknowledged:
+                                acknowledged = True
+                                attach_at = time.monotonic() + 2
+                        else:
+                            failure = 'detached'
             except (OSError, ExportError, subprocess.SubprocessError):
                 # A reset can briefly hide the node or the tracker row. Check the
                 # original identity again on the next poll, not just the port.
