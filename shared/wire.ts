@@ -33,6 +33,7 @@ export type AdbTarget = {
 };
 export const usbChannel = /^usb:([0-9a-f-]{36}):(adb|fastboot):((?!00)[0-7][a-f0-9]{7})$/;
 export const usbControl = "usb:control";
+export const mixedControl = "mixed:control:1";
 export type UsbMode = "adb" | "fastboot";
 export type UsbTarget = { id: string; serial: string; mode: UsbMode };
 // Fastboot uses its own signed channel name.
@@ -44,6 +45,8 @@ export type Update = {
     adb?: AdbTarget[];
     usb?: UsbTarget[];
     usbFeedback?: true;
+    // Mixed control only: the full assignment, not just currently exportable targets.
+    usbDevices?: string[];
 };
 export const fingerprint = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 // One random challenge per TCP connection. Sign the complete request, including

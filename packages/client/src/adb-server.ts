@@ -1,8 +1,14 @@
 import { AdbForwards } from "./adb-forward.js";
 import { once } from "node:events";
-import { createServer, type Socket } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { adbAccepted, type AdbTarget, type Attached } from "../../../shared/wire.js";
 
+// Never deserialize a local route from the remote control channel.
+export interface NativeTarget extends AdbTarget {
+    port: number;
+    transportId: number;
+    signal: AbortSignal;
+}
 interface Target extends AdbTarget {
     transport: number;
 }
@@ -57,6 +63,7 @@ function validate(
 // signed channel, and the Server independently enforces its current lease.
 export class SharedAdb {
     private devices: Target[] = [];
+    private native = new Map<string, NativeTarget>();
     private next = 1;
     private readonly listener = createServer(socket => this.accept(socket));
     private readonly forwards = new AdbForwards((socket, target, service) => {
@@ -97,9 +104,18 @@ export class SharedAdb {
     target(id: string) {
         return this.devices.find(d => d.id === id);
     }
-    sync(devices: Attached[], targets: AdbTarget[] | undefined) {
+    sync(devices: Attached[], targets: AdbTarget[] | undefined, local: NativeTarget[] = []) {
         validate(devices, targets);
-        this.devices = targets.map(t => {
+        // A transport ID is local to one daemon generation. Only export the
+        // mounts observed by our own guardian; never union two daemon lists.
+        const all = [...targets, ...local];
+        if (
+            new Set(all.map(t => t.serial)).size !== all.length ||
+            new Set(all.map(t => t.id)).size !== all.length
+        )
+            throw Error("Ambiguous mixed ADB targets");
+        this.native = new Map(local.map(t => [t.channel, t]));
+        this.devices = all.map(t => {
             const old = this.devices.find(d => d.channel === t.channel);
             if (old && (old.serial !== t.serial || old.id !== t.id))
                 throw Error("Reused ADB channel");
@@ -248,7 +264,7 @@ export class SharedAdb {
                 socket,
                 selected.length
                     ? "more than one device/emulator"
-                    : "device not found or unsupported request",
+                    : "device not found or unsupported Staff ADB host request",
             );
         const [target] = selected;
         this.selected.set(socket, target.channel);
@@ -268,6 +284,12 @@ export class SharedAdb {
                         return fail(socket, "invalid host request");
                     return this.request(socket, data.toString("latin1"), target);
                 }
+                // A second host selection is never a device service, including
+                // on a private daemon. Do not expose another transport this way.
+                if (data.subarray(0, 5).toString("latin1") === "host-") {
+                    detach();
+                    return fail(socket, "unsupported host request");
+                }
                 socket.setTimeout(0);
                 stream.write(Buffer.concat([header, data]));
                 stream.pipe(socket);
@@ -281,7 +303,10 @@ export class SharedAdb {
         ready: (stream: Socket, detach: () => void) => void,
     ) {
         const closed = () => socket.destroySoon();
-        const upstream = this.open(target.channel, stream => {
+        const local = this.native.get(target.channel);
+        if (!this.devices.some(d => d.channel === target.channel) || local?.signal.aborted)
+            return socket.destroy();
+        const handshake = (stream: Socket) => {
             if (socket.destroyed) return stream.destroy();
             const accepted = () => {
                 const ack: Buffer | null = stream.read(adbAccepted.length);
@@ -300,7 +325,18 @@ export class SharedAdb {
                 });
             };
             stream.on("readable", accepted);
-        });
+        };
+        let upstream: Socket;
+        if (local) {
+            upstream = createConnection({
+                host: "127.0.0.1",
+                port: local.port,
+                signal: local.signal,
+            });
+            upstream.on("error", () => upstream.destroy());
+            upstream.write(frame(`host:transport-id:${local.transportId}`));
+            handshake(upstream);
+        } else upstream = this.open(target.channel, handshake);
         socket.once("close", () => upstream.destroy());
         upstream.once("close", closed);
     }

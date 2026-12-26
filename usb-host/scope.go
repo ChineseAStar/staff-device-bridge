@@ -38,7 +38,7 @@ func list(ms []uint32) []allowed {
 	return append(a, original...)
 }
 
-func (w *owner) inspectScope() {
+func (w *owner) inspectScope() (reversed bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	for _, k := range []string{"ControlGroup", "DevicePolicy", "DeviceAllow"} {
@@ -53,8 +53,10 @@ func (w *owner) inspectScope() {
 			var a []allowed
 			must(p.Value.Store(&a))
 			ensure(slices.Equal(canonical(a), list(w.minors)))
+			reversed = a[0] == original[len(original)-1]
 		}
 	}
+	return reversed
 }
 
 // On the supported host a daemon reload reverses the whole list. Never sort or
@@ -154,7 +156,7 @@ func (w *owner) policy() *ebpf.Program {
 }
 
 func (w *owner) change(ms []uint32, expected *ebpf.Program) {
-	w.inspectScope()
+	reversed := w.inspectScope()
 	if len(ms) > len(w.minors) {
 		ensure(w.matches())
 	}
@@ -167,8 +169,13 @@ func (w *owner) change(ms []uint32, expected *ebpf.Program) {
 	ensure(id(before) == id(expected))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	// systemd prepends the submitted entries. Preserve the exact order of
+	// the verified base policy, including after a daemon reload, so removing
+	// the last USB grant also restores the original sd_devices program tag.
 	a := list(ms)
-	slices.Reverse(a)
+	if !reversed {
+		slices.Reverse(a)
+	}
 	// One runtime-only systemd transaction, even on removal. No change to
 	// DevicePolicy or any ancestor, no broad bus rule, no detached programs.
 	ensure(!w.uncertain)

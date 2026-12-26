@@ -10,7 +10,23 @@ export function Compatibility({ d, submit }: Props) {
     return (
         <section className="access">
             <strong>兼容性检测</strong>
-            <p>仅检查当前模式，不会重启、解锁或切换设备。</p>
+            <p>仅检查当前模式，不会重启、解锁或切换设备。自检通过不代表兼容全部 ADB 命令。</p>
+            <details>
+                <summary>共享 ADB 能用哪些命令？</summary>
+                <p>
+                    共享入口只实现部分 ADB Server
+                    协议。支持设备列表与选择、Shell、日志、文件同步和受限 forward。不支持
+                    reverse、tcpip、usb、连接管理或厂商自定义的 host 请求。
+                </p>
+                <p>
+                    手机上的厂商程序可用 adb shell 调用，结果取决于设备权限。独立的 vendor、odm、oem
+                    设备服务需在「厂商扩展」为当前客户端和设备逐条登记。
+                </p>
+                <p>
+                    混合接入的 5037 仍只支持部分主机请求，USB 设备服务交给容器内的原版 adb。
+                    依赖原版 ADB Server 的工具优先使用纯 USB 独占。
+                </p>
+            </details>
             <button
                 disabled={busy || !["device", "fastboot"].includes(d.state)}
                 onClick={async () => {

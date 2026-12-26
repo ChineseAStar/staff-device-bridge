@@ -1,11 +1,12 @@
 import { validGroup } from "../shared/client.js";
-import { createPublicKey, randomBytes, verify } from "node:crypto";
+import { createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import type { Socket } from "node:net";
 import {
     adbAccepted,
     adbControl,
     type AdbTarget,
     type Hello,
+    mixedControl,
     usbControl,
     usbChannel,
     fastbootPrefix,
@@ -16,7 +17,7 @@ import {
     writeMessage,
 } from "../shared/wire.js";
 import { validateExtensions } from "./extensions.js";
-import { Access } from "./access.js";
+import { Access, sameMode } from "./access.js";
 import type { Action, ClientView, DeviceView, Extensions, Grant } from "../shared/admin.js";
 import { UsbExports } from "./usbip.js";
 import { Devices } from "./devices.js";
@@ -27,6 +28,9 @@ interface Lease extends ClientView {
     control: Socket;
     streams: Map<Socket, { device: string; transport: number | string; close(): void }>;
     expires: number;
+}
+function usbIds(lease: Lease) {
+    return lease.usb ? lease.devices : lease.usbDevices;
 }
 function clearBootExtensions(lease: Lease, device: string) {
     const rules = lease.extensions[device];
@@ -95,35 +99,40 @@ export class Sessions {
                 name,
                 group,
                 usb,
+                usbDevices,
                 persistent,
                 approved,
                 address,
                 online,
                 devices,
                 fastboot,
+                revision,
                 extensions,
             }) => ({
                 id,
                 name,
                 group,
-                usb,
+                ...(usb && { usb }),
+                ...(usbDevices && { usbDevices }),
                 persistent,
                 approved,
                 address,
                 online,
                 devices,
                 fastboot,
+                revision,
                 extensions,
             }),
         );
-        for (const { id, name, group, usb } of this.access.listMembers()) {
+        for (const { id, name, group, usb, usbDevices } of this.access.listMembers()) {
             if (this.leases.has(id)) continue;
             const grant = this.access.grant(id)!;
             result.push({
                 id,
                 name,
                 group,
-                usb,
+                ...(usb && { usb }),
+                ...(usbDevices && { usbDevices }),
                 approved: true,
                 persistent: true,
                 saved: true,
@@ -131,6 +140,7 @@ export class Sessions {
                 address: "",
                 devices: grant.devices,
                 fastboot: grant.fastboot,
+                revision: grant.revision,
                 extensions: {},
             });
         }
@@ -161,13 +171,13 @@ export class Sessions {
         for (const g of this.groups()) add(g);
         return result;
     }
-    private hasPhone(lease: Lease, serial: string) {
-        return lease.devices.some(key => this.devices.entries.get(key)?.hardware === serial);
+    private hasPhone(ids: string[] | undefined, serial: string) {
+        return ids?.some(key => this.devices.entries.get(key)?.hardware === serial);
     }
     private usbOwner(serial: string) {
         if (!this.usbChanged) return;
         for (const lease of this.leases.values()) {
-            if (lease.usb && lease.online && this.hasPhone(lease, serial)) return lease.id;
+            if (lease.online && this.hasPhone(usbIds(lease), serial)) return lease.id;
         }
     }
     private owner(serial: string) {
@@ -193,7 +203,7 @@ export class Sessions {
         if (id === null) this.exclusive.delete(serial);
         else {
             const lease = this.leases.get(id);
-            if (!lease?.online || lease.usb || !this.hasPhone(lease, serial))
+            if (!lease?.online || !this.hasPhone(lease.devices, serial))
                 throw Error("请选择已获该手机权限的在线客户端");
             this.exclusive.set(serial, id);
         }
@@ -214,7 +224,7 @@ export class Sessions {
     private transport(lease: Lease, id: string) {
         const entry = this.devices.entries.get(id);
         if (
-            lease.usb ||
+            usbIds(lease)?.includes(id) ||
             !lease.online ||
             !lease.devices.includes(id) ||
             !entry ||
@@ -233,7 +243,7 @@ export class Sessions {
     }
     setExtensions(client: string, device: string, rules: Extensions, usb: boolean) {
         const lease = this.leases.get(client);
-        if (!lease?.online || lease.usb || !lease.devices.includes(device))
+        if (!lease?.online || usbIds(lease)?.includes(device) || !lease.devices.includes(device))
             throw Error("请先授权在线客户端使用此设备");
         const next = validateExtensions(rules);
         if (
@@ -256,37 +266,66 @@ export class Sessions {
     suspendFastboot(revoke: boolean) {
         if (revoke) this.access.disableFastboot();
         for (const lease of this.leases.values()) {
-            if (revoke) lease.fastboot = [];
+            if (revoke && lease.fastboot.length) {
+                lease.fastboot = [];
+                lease.revision = this.access.grant(lease.id)?.revision ?? randomUUID();
+            }
             for (const key of Object.keys(lease.extensions)) clearBootExtensions(lease, key);
         }
         this.sync();
     }
-    private apply(lease: Lease, grant: Grant) {
+    private apply(lease: Lease, grant: Grant, usbDevices?: string[]) {
+        lease.usbDevices = usbDevices;
         for (const key of Object.keys(lease.extensions)) {
-            if (!grant.devices.includes(key)) delete lease.extensions[key];
+            if (!grant.devices.includes(key) || usbDevices?.includes(key))
+                delete lease.extensions[key];
             else if (!grant.fastboot.includes(key)) clearBootExtensions(lease, key);
         }
         lease.devices = grant.devices;
         lease.fastboot = grant.fastboot;
+        lease.revision = this.access.grant(lease.id)?.revision ?? randomUUID();
         lease.approved = true;
         if (lease.online) lease.expires = Infinity;
     }
-    assign(id: string, devices: string[], fastboot: string[] = [], usb = false) {
+    assign(
+        id: string,
+        devices: string[],
+        fastboot: string[] = [],
+        usb?: boolean,
+        usbDevices?: string[],
+        revision?: string,
+    ) {
         const lease = this.leases.get(id);
         const member = this.access.member(id);
         if (lease?.group || member?.group) throw Error("请通过权限组管理该客户端");
         const previous = lease ?? this.access.grant(id);
-        if (usb !== !!(member ?? lease)?.usb) throw Error("客户端类型已变化，请刷新后核对");
-        if (!previous || (!devices.length && !member)) throw Error("请选择客户端和设备");
+        const client = member ?? lease;
+        if (!previous || !client || (!devices.length && !member)) throw Error("请选择客户端和设备");
         if (
-            usb &&
-            devices.some(key => this.exclusive.has(this.devices.entries.get(key)?.hardware ?? ""))
+            !sameMode(client, usb, usbDevices !== undefined) ||
+            (usbDevices !== undefined && !Array.isArray(usbDevices))
+        )
+            throw Error("客户端类型已变化，请刷新后核对");
+        // Legacy shared/USB callers predate revisions. Mixed assignments always
+        // replace the complete snapshot and must never accept a blind write.
+        const legacy = client.usbDevices === undefined && revision === undefined;
+        if (!legacy && (!revision || revision !== previous.revision))
+            throw Error("客户端分配已变更，请重新核对后提交");
+        const switching = (key: string) =>
+            client.usbDevices?.includes(key) !== usbDevices?.includes(key);
+        const previousUsb = usb ? previous.devices : client.usbDevices;
+        if (
+            (usb ? devices : usbDevices)?.some(
+                key =>
+                    !previousUsb?.includes(key) &&
+                    this.exclusive.has(this.devices.entries.get(key)?.hardware ?? ""),
+            )
         )
             throw Error("请先解除临时独占");
         if (
             !lease?.online &&
             (!member ||
-                devices.some(d => !previous.devices.includes(d)) ||
+                devices.some(d => !previous.devices.includes(d) || switching(d)) ||
                 fastboot.some(d => !previous.fastboot.includes(d)))
         )
             throw Error("离线时仅可缩减已有权限");
@@ -294,11 +333,12 @@ export class Sessions {
             previous,
             devices,
             fastboot,
-            usb ? key => !!this.usb.view(key) : undefined,
+            key => !!(usb || client.usbDevices?.includes(key)) && !!this.usb.view(key),
+            switching,
         );
         if (member || lease?.persistent)
-            this.access.assign(id, lease?.name ?? member!.name, grant, usb);
-        if (lease) this.apply(lease, grant);
+            this.access.assign(id, lease?.name ?? member!.name, grant, usb, usbDevices);
+        if (lease) this.apply(lease, grant, usbDevices);
         this.sync();
     }
     createGroup(name: string, devices: string[], fastboot: string[]) {
@@ -337,7 +377,12 @@ export class Sessions {
         this.leases.delete(lease.id);
         for (const stream of lease.streams.values()) stream.close();
         if (lease.online) {
-            writeMessage(lease.control, { v: protocolVersion, state: "revoked", devices: [] });
+            writeMessage(lease.control, {
+                v: protocolVersion,
+                state: "revoked",
+                devices: [],
+                ...(lease.usbDevices && { adb: [], usb: [], usbFeedback: true, usbDevices: [] }),
+            });
             lease.control.end();
         }
     }
@@ -345,17 +390,16 @@ export class Sessions {
         const d = this.devices.entries.get(id);
         if (!d) return "offline";
         if (this.blocked(lease, id)) return "paused";
-        if (lease.usb && this.usbTarget(lease, id)) return "waiting";
+        if (this.usbTarget(lease, id)) return "waiting";
         const state = this.hostState(d);
         return state === "device" ? d.readiness : state;
     }
     private usbTarget(lease: Lease | undefined, id: string) {
         if (
             !this.usbChanged ||
-            !lease?.usb ||
-            !lease.online ||
+            !lease?.online ||
             !lease.approved ||
-            !lease.devices.includes(id) ||
+            !usbIds(lease)?.includes(id) ||
             this.blocked(lease, id)
         )
             return;
@@ -393,7 +437,7 @@ export class Sessions {
             if (Date.now() >= lease.expires) this.disconnect(lease);
         for (const [serial, id] of this.exclusive) {
             const lease = this.leases.get(id);
-            if (!lease || !this.hasPhone(lease, serial)) this.exclusive.delete(serial);
+            if (!lease || !this.hasPhone(lease.devices, serial)) this.exclusive.delete(serial);
         }
         const assigned = new Set(
             Array.from(this.leases.values()).flatMap(l => (l.online ? l.devices : [])),
@@ -409,19 +453,22 @@ export class Sessions {
             }
         }
         this.usb.reconcile((owner, id) => !!this.usbTarget(this.leases.get(owner), id));
+        // Close every displaced stream before publishing any new USB target.
         for (const lease of this.leases.values()) {
             for (const stream of lease.streams.values()) {
                 if (this.transport(lease, stream.device) !== stream.transport) stream.close();
             }
+        }
+        for (const lease of this.leases.values()) {
             if (!lease.online) continue;
+            const usb = usbIds(lease);
             writeMessage(lease.control, {
                 v: protocolVersion,
                 state: lease.approved ? "approved" : "pending",
                 adb: this.adbTargets(lease),
-                usbFeedback: lease.usb ? true : undefined,
-                usb: lease.usb
-                    ? lease.devices.flatMap(id => this.usbTarget(lease, id) ?? [])
-                    : undefined,
+                usbFeedback: usb ? true : undefined,
+                usb: usb?.flatMap(id => this.usbTarget(lease, id) ?? []),
+                usbDevices: lease.usbDevices,
                 devices: lease.devices.map(id => {
                     const transport = this.transport(lease, id);
                     const entry = this.devices.entries.get(id);
@@ -455,7 +502,9 @@ export class Sessions {
                     (prior && (prior.group !== group || prior.expires <= Date.now()))
                 )
                     return socket.destroy();
-                const usb = device === usbControl;
+                const usb = device === usbControl || undefined;
+                const mixed = device === mixedControl;
+                const withUsb = usb || mixed;
                 if (device.startsWith("usb:") && !usb) {
                     const match = usbChannel.exec(device);
                     const target = match && this.usbTarget(prior, match[1]);
@@ -463,7 +512,7 @@ export class Sessions {
                     this.usb.open(id, target, match[3], socket);
                     return;
                 }
-                if (!usb && device !== adbControl) {
+                if (!withUsb && device !== adbControl) {
                     const boot = device.startsWith(fastbootPrefix);
                     const channel = prior?.channels?.get(device);
                     const key = boot ? device.slice(fastbootPrefix.length) : channel?.device;
@@ -519,9 +568,9 @@ export class Sessions {
                     return;
                 }
                 if (
-                    (usb && (!this.usbChanged || group)) ||
-                    (member && !!member.usb !== usb) ||
-                    (prior && !!prior.usb !== usb)
+                    (withUsb && (!this.usbEnabled || group)) ||
+                    (member && !sameMode(member, usb, mixed)) ||
+                    (prior && !sameMode(prior, usb, mixed))
                 )
                     return socket.destroy();
                 if (prior?.online || (!prior && this.leases.size >= 64)) {
@@ -533,7 +582,8 @@ export class Sessions {
                 const lease: Lease = {
                     control: socket,
                     channels: usb ? undefined : new Map(),
-                    usb: usb || undefined,
+                    usb,
+                    usbDevices: mixed ? (member?.usbDevices ?? prior?.usbDevices ?? []) : undefined,
                     id,
                     name,
                     group,
@@ -543,6 +593,7 @@ export class Sessions {
                     online: true,
                     devices: grant?.devices ?? [],
                     fastboot: grant?.fastboot ?? [],
+                    revision: grant?.revision ?? randomUUID(),
                     extensions: prior?.extensions ?? {},
                     streams: new Map(),
                     expires: approved ? Infinity : Date.now() + 300000,
@@ -553,9 +604,9 @@ export class Sessions {
                 let lastBeat = Date.now();
                 const check = setInterval(
                     () => {
-                        if (Date.now() - lastBeat > (usb ? 15000 : 20000)) socket.destroy();
+                        if (Date.now() - lastBeat > (withUsb ? 15000 : 20000)) socket.destroy();
                     },
-                    usb ? 1000 : 5000,
+                    withUsb ? 1000 : 5000,
                 );
                 // A newline is a heartbeat; USB clients may include a bounded
                 // status snapshot. TCP can split or coalesce either with the final EOT.
@@ -566,7 +617,7 @@ export class Sessions {
                     partial = lines.pop()!;
                     for (const line of lines) {
                         if (line) {
-                            if (!usb || line.length > 4096 || !this.usb.feedback(id, line))
+                            if (!withUsb || line.length > 4096 || !this.usb.feedback(id, line))
                                 return socket.destroy();
                         }
                         lastBeat = Date.now();
@@ -574,21 +625,21 @@ export class Sessions {
                     if (partial === "\x04") {
                         this.disconnect(lease);
                         this.sync();
-                    } else if (partial && (!usb || partial.length > 4096)) socket.destroy();
+                    } else if (partial && (!withUsb || partial.length > 4096)) socket.destroy();
                 });
                 socket.once("close", () => {
                     clearInterval(check);
                     lease.online = false;
                     lease.expires = Math.min(lease.expires, Date.now() + 120000);
                     for (const stream of lease.streams.values()) stream.close();
-                    if (lease.usb) {
+                    if (withUsb) {
                         this.sync();
                         this.usbChanged?.();
                     }
                 });
                 socket.resume();
                 this.sync();
-                if (usb) this.usbChanged?.();
+                if (withUsb) this.usbChanged?.();
             },
             true,
         );

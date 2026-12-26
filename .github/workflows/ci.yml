@@ -113,7 +113,7 @@ jobs:
                   int main(int n, char **args) {
                       if (n < 4 || !strcmp(args[3], "start-server")) return 0;
                       if (strcmp(args[3], "-t")) return 1;
-                      if (n == 6 && !strcmp(args[5], "features")) puts("shell_v2");
+                      if (n == 6 && !strcmp(args[5], "features")) puts("shell_v2\nvendor_private");
                       return 0;
                   }
                   C
@@ -164,6 +164,14 @@ jobs:
                       const serials = { 41: 'CI123', 42: 'CI456' };
                       const rows = Object.entries(serials).map(([id, serial]) =>
                           `${serial} device usb:1-${id} model:Mock transport_id:${id}\n`).join('');
+                      const program = 'shell:/vendor/bin/diag --query "vendor:status  A"';
+                      const quick = 'shell,v2,raw:/vendor/bin/check';
+                      // stdout, stderr and nonzero exit. The upstream closes immediately.
+                      const finalFrames = Buffer.from([1, 2, 0, 0, 0, 255, 0, 2, 1, 0, 0, 0, 128, 3, 1, 0, 0, 0, 17]);
+                      const vendor = 'vendor:status', customHost = 'host:vendor:status';
+                      const blocked = ['vendor:status:verbose', 'vendor:status --verbose', 'vendor:Status',
+                          'tcpip:5555', 'usb:', 'reverse:list-forward', customHost, 'host-serial:CI456:vendor:status'];
+                      const forwarded = [];
                       let tracker;
                       const adb = await listen(socket => {
                           let request = '', serial;
@@ -173,6 +181,9 @@ jobs:
                               if (request.length < 4 || request.length < 4 + parseInt(request.slice(0, 4), 16)) return;
                               const command = request.slice(4);
                               request = '';
+                              // Record before dispatch: a mock FAIL must not mask a policy leak.
+                              if (command === program || command === vendor || blocked.includes(command))
+                                  forwarded.push([serial, command]);
                               if (!serial) {
                                   if (command === 'host:devices-l')
                                       return socket.end('OKAY' + frame(rows + 'CI124 unauthorized\nCI125 offline\n'));
@@ -187,7 +198,9 @@ jobs:
                               if (command.startsWith('exec:') && command.includes('sys.boot_completed'))
                                   return socket.end('OKAYshell\nboot\npackage\nRUNNING_UNLOCKED\n');
                               if (command === 'exec:echo ok') return socket.end('OKAYok\n');
-                              if (command !== 'shell:getprop ro.serialno; cat' && command !== 'tcp:7100')
+                              if (command === program) return socket.end('OKAYdiag\n');
+                              if (command === quick) return socket.end(Buffer.concat([Buffer.from('OKAY'), finalFrames]));
+                              if (![vendor, 'shell:getprop ro.serialno; cat', 'tcp:7100'].includes(command))
                                   return socket.end('FAIL0000');
                               socket.off('data', receive);
                               socket.write('OKAY' + serial + '\n');
@@ -270,6 +283,11 @@ jobs:
                           assert.equal((await once(invalid, 'close'))[0], 1);
                           assert(invalid.output.includes('--usb-host'));
                       }
+                      for (const args of [['--group', 'ci'], ['--usb-host'], ['--usbip']]) {
+                          const invalid = localClient('--mixed', '--server', `${host}:${bridge}`, ...args);
+                          assert.equal((await once(invalid, 'close'))[0], 1);
+                          assert(invalid.output.includes('--mixed'));
+                      }
                       if (process.platform === 'linux') {
                           const refused = start('client', occupied, '--usb-host', '--server', `${host}:${bridge}`);
                           assert.equal((await once(refused, 'close'))[0], 1);
@@ -278,8 +296,8 @@ jobs:
                       }
 
                       // Talk to the packed client just as adb does. TCP chunks need not match ADB frames.
-                      function open(command) {
-                          const socket = connect(localAdb, host);
+                      function open(command, port = localAdb) {
+                          const socket = connect(port, host);
                           t.after(() => socket.destroy());
                           socket.write(frame(command));
                           return socket;
@@ -288,25 +306,27 @@ jobs:
                       const stopped = () => assert.rejects(query('host:devices'), { code: 'ECONNREFUSED' });
                       function reader(socket) {
                           const chunks = socket[Symbol.asyncIterator]();
-                          let buffer = '';
+                          let buffer = Buffer.alloc(0);
                           return async expected => {
+                              expected = Buffer.from(expected);
                               while (buffer.length < expected.length) {
                                   const { value, done } = await chunks.next();
                                   assert(!done, 'ADB stream closed early');
-                                  buffer += value;
+                                  buffer = Buffer.concat([buffer, value]);
                               }
-                              assert.equal(buffer.slice(0, expected.length), expected);
-                              buffer = buffer.slice(expected.length);
+                              assert.deepEqual(buffer.subarray(0, expected.length), expected);
+                              buffer = buffer.subarray(expected.length);
                           };
                       }
-                      async function shell(serial) {
-                          const socket = open(`host:transport:${serial}`);
+                      async function service(serial, command, reply, port) {
+                          const socket = open(`host:transport:${serial}`, port);
                           const expect = reader(socket);
                           await expect('OKAY');
-                          socket.write(frame('shell:getprop ro.serialno; cat'));
-                          await expect(`OKAY${serial}\n`);
+                          socket.write(frame(command));
+                          await expect(reply);
                           return { socket, expect };
                       }
+                      const shell = serial => service(serial, 'shell:getprop ro.serialno; cat', `OKAY${serial}\n`);
                       async function transport() {
                           const list = await query('host:devices-l');
                           const row = /^OKAY[\da-f]{4}(CI123 +device usb:1-41 model:Mock transport_id:(\d+)\n)$/.exec(list);
@@ -345,12 +365,23 @@ jobs:
                       assert(!pre.clients[0].approved && pre.groups[0].devices[0] === device.id);
                       await api({ op: 'deleteGroup', group: 'precreated', revision: pre.groups[0].revision });
                       assert.equal((await fetch(origin + '/api/shell', { method: 'POST', headers: { origin } })).status, 401);
-                      const assign = devices => api({ op: 'assign', client: peer.id, devices });
+                      assert(typeof peer.revision === 'string' && peer.revision.length > 0);
+                      const assign = async devices => {
+                          const { revision } = (await api()).clients.find(c => c.id === peer.id);
+                          return api({ op: 'assign', client: peer.id, devices, revision });
+                      };
                       const one = 'CI123\tdevice\n';
                       assert.deepEqual((await assign([device.id])).clients[0].devices, [device.id]);
+                      // Stale pages must not restore other devices or undo a concurrent edit.
+                      const staleEdit = await fetch(origin + '/api/action', { method: 'POST', headers: {
+                          origin, authorization: `Bearer ${secret}`, 'content-type': 'application/json',
+                      }, body: JSON.stringify({ op: 'assign', client: peer.id, devices: [other.id], revision: peer.revision }) });
+                      assert.equal(staleEdit.status, 400);
+                      assert.deepEqual((await api()).clients[0].devices, [device.id]);
                       await track(frame(one));
                       const first = await transport();
                       assert.equal(await query('host-usb:get-serialno'), 'OKAY' + frame('CI123'));
+                      assert.equal(await query('host:host-features'), 'OKAY0000');
                       assert.equal(await query('host-serial:CI123:features'), 'OKAY' + frame('shell_v2'));
                       assert.equal(await query('host:wait-for-any-device'), 'OKAYOKAY');
                       for (const cmd of ['host:kill', 'host:connect:localhost', 'host:transport:CI456',
@@ -371,6 +402,45 @@ jobs:
                       const kept = await shell('CI123');
                       await assign([device.id, other.id]);
                       await track(frame(one + 'CI456\tdevice\n'));
+
+                      // A vendor executable is ordinary shell. Only the exact service needs a grant.
+                      const extensions = services => api({ op: 'extensions', client: peer.id, device: other.id,
+                          rules: { adb: services, fastboot: [] } });
+                      await service(other.serial, program, 'OKAYdiag\n');
+                      const shortShell = await service(other.serial, quick, 'OKAY');
+                      await shortShell.expect(finalFrames);
+                      await service(other.serial, vendor, 'FAIL');
+                      await extensions([vendor]);
+                      const channel = await service(other.serial, vendor, `OKAY${other.serial}\n`);
+                      await service(device.serial, vendor, 'FAIL');
+                      for (const cmd of blocked) {
+                          const reason = ['tcpip:5555', 'usb:'].includes(cmd)
+                              ? frame('Staff shared ADB: switching the device adbd listener is disabled') : '';
+                          await service(other.serial, cmd, 'FAIL' + reason);
+                      }
+                      assert.match(await query(customHost), /^FAIL/);
+
+                      // A second signed client sharing the same device does not inherit the grant.
+                      const secondPort = localAdb + 1;
+                      const second = start('client', secondPort, '--server', `${host}:${bridge}`, '--name', 'second');
+                      const secondExit = once(second, 'close');
+                      const guest = await wait('second client', async () =>
+                          (await api()).clients.find(c => c.online && c.name === 'second'));
+                      await api({ op: 'assign', client: guest.id, devices: [other.id] });
+                      await wait('shared device', async () =>
+                          await text(open('host:devices', secondPort)) === 'OKAY' + frame('CI456\tdevice\n'));
+                      await service(other.serial, vendor, 'FAIL', secondPort);
+                      await api({ op: 'revoke', client: guest.id });
+                      assert.equal((await secondExit)[0], 0);
+
+                      const binary = Buffer.from([0, 0xff, 0x80, 10, 0]);
+                      channel.socket.write(binary);
+                      await channel.expect(binary);
+                      await extensions([]);
+                      await wait('vendor channel closed', () => channel.socket.closed);
+                      await service(other.serial, vendor, 'FAIL');
+                      assert.deepEqual(forwarded, [[other.serial, program], [other.serial, vendor]]);
+
                       // Don't mistake a stale detached transport for an absent phone. A conflict
                       // invalidates just this phone's channel, even if the online row comes first.
                       const beforeConflict = await shell('CI456');

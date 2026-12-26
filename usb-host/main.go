@@ -20,9 +20,10 @@ import (
 )
 
 const version = "0.2.3-preview.1"
-const help = `Usage: staff-device-usb check | serve | --version
-  check   Inspect local prerequisites; does not mount, connect or load modules.
-  serve   Only via staff-device-usb.service; STAFF_DEVICE_SERVER=host:port.
+const help = `Usage: staff-device-usb check | tool-isolation | serve | --version
+  check           Inspect local prerequisites; does not mount, connect or load modules.
+  tool-isolation  Print a systemd snippet for admin review (dedicated VHCI buses only).
+  serve           Only via staff-device-usb.service; STAFF_DEVICE_SERVER=host:port.
 Preview: Linux amd64, systemd/cgroup v2, Docker default profiles.
 Trust the upstream and use an isolated network. The USB stream reaches the kernel.`
 
@@ -71,6 +72,9 @@ func execute(args []string) error {
 	if args[0] == "--version" {
 		fmt.Println(version)
 		return nil
+	}
+	if args[0] == "tool-isolation" {
+		return toolIsolation()
 	}
 	if args[0] != "serve" && args[0] != "check" {
 		return errors.New(help)

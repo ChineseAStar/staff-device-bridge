@@ -5,7 +5,7 @@ import { heartbeat } from "../../../shared/adb-checks.js";
 import { portNumber } from "../../../shared/adb.js";
 import type { Attached } from "../../../shared/wire.js";
 
-export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP | --usbip | --usb-host] [--adb-port PORT]
+export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--name NAME] [--group GROUP | --usbip | --usb-host | --mixed] [--adb-port PORT]
        staff-device-client usb-receiver --server HOST[:PORT] --slot NAME --uid UID
        staff-device-client logs [--adb-port PORT]
        staff-device-client stop [--adb-port PORT]
@@ -22,6 +22,8 @@ export const usage = `Usage: staff-device-client [-d] --server HOST[:PORT] [--na
                         Requires Server --usbip and a USB receiver.
   --usb-host            Exclusive Linux USB via the host service (or STAFF_DEVICE_USB_HOST=1).
                         Requires a free local ADB port. No --group, --usbip or usb-receiver.
+  --mixed               One Linux gateway for shared + exclusive USB phones (per assignment).
+                        Requires matching Server --usbip, host service and adb. No group or slot.
   --adb-port PORT       Dedicated local ADB port (ANDROID_ADB_SERVER_PORT, default 5037)
   --device ID|SERIAL    Device ID, unique ID prefix (8+ characters) or exact ADB serial
   --timeout SECONDS     wait-ready deadline (default 180). Select one device if there are several.
@@ -75,9 +77,15 @@ export function validDevices(devices: Attached[]) {
     );
 }
 
+export type AccessMode = "shared" | "usb";
 export type Snapshot = {
     state: "disconnected" | "pending" | "approved" | "unavailable";
-    devices: (Required<Attached> & { adb: string; active: boolean; localTransport?: number })[];
+    devices: (Required<Attached> & {
+        adb: string;
+        active: boolean;
+        localTransport?: number;
+        mode?: AccessMode;
+    })[];
 };
 
 async function read(socket: Socket) {
@@ -102,6 +110,7 @@ async function readLock(port: number, signal: AbortSignal) {
         (snapshot.state !== "approved" && snapshot.devices.length) ||
         snapshot.devices.some(
             d =>
+                (d.mode !== undefined && d.mode !== "shared" && d.mode !== "usb") ||
                 typeof d.adb !== "string" ||
                 (d.adb && !serial.test(d.adb)) ||
                 (d.localTransport !== undefined &&
@@ -119,8 +128,12 @@ async function readLock(port: number, signal: AbortSignal) {
 
 // Ask the existing local daemon only. Invoking the adb CLI could start or replace it.
 export async function adbList(port: number, signal: AbortSignal, long = false) {
+    return queryAdb(port, signal, long ? "host:devices-l" : "host:devices");
+}
+
+export async function queryAdb(port: number, signal: AbortSignal, request: string) {
     const socket = createConnection({ host: "127.0.0.1", port, signal });
-    socket.write(long ? "000ehost:devices-l" : "000chost:devices");
+    socket.write(Buffer.byteLength(request).toString(16).padStart(4, "0") + request);
     const bytes = await read(socket);
     const header = bytes.toString("utf8", 0, 8);
     if (!/^OKAY[\da-fA-F]{4}$/.test(header) || bytes.length !== 8 + parseInt(header.slice(4), 16))
@@ -135,21 +148,28 @@ function matches(d: Snapshot["devices"][number], device?: string) {
     );
 }
 
-async function inspect(port: number, signal: AbortSignal, device?: string) {
-    const before = await readLock(port, signal);
+async function inspect(port: number, deadline: number, device?: string) {
+    // A slow heartbeat must not consume the final lock read's timeout. Every
+    // operation is still bounded by the same absolute wait-ready deadline.
+    function timeout() {
+        const remaining = Math.ceil(deadline - performance.now());
+        if (remaining <= 0) throw Error("Status timeout");
+        return AbortSignal.timeout(Math.min(2000, remaining));
+    }
+    const before = await readLock(port, timeout());
     const active = before.devices.filter(d => d.active && matches(d, device));
     if (!active.length) return before;
-    const rows = new Set((await adbList(port, signal).catch(() => "")).split("\n"));
+    const rows = new Set((await adbList(port, timeout()).catch(() => "")).split("\n"));
     // The local gateway builds its own list. Check the actual signed data path
     // before treating a row as usable, without disturbing existing device streams.
     await Promise.all(
         active.map(async d => {
             if (d.localTransport !== undefined && rows.has(`${d.adb}\tdevice`))
-                d.active = await heartbeat(port, d.localTransport, signal).catch(() => false);
+                d.active = await heartbeat(port, d.localTransport, timeout()).catch(() => false);
         }),
     );
     // A pause, revocation or reconnect can arrive while ADB is responding.
-    const current = await readLock(port, signal);
+    const current = await readLock(port, timeout());
     for (const d of current.devices) {
         d.active &&=
             rows.has(`${d.adb}\tdevice`) &&
@@ -158,6 +178,7 @@ async function inspect(port: number, signal: AbortSignal, device?: string) {
                     old.active &&
                     old.id === d.id &&
                     old.adb === d.adb &&
+                    old.mode === d.mode &&
                     old.bootId === d.bootId &&
                     old.localTransport === d.localTransport,
             );
@@ -199,8 +220,9 @@ function options(wait: boolean) {
 
 function result(snapshot: Snapshot, error: string | null = null) {
     const devices = snapshot.devices.map(
-        ({ id, model, adb, online, active, fastboot, status, bootId }) => ({
+        ({ id, model, adb, online, active, fastboot, status, bootId, mode }) => ({
             id,
+            mode,
             model,
             adb,
             online,
@@ -221,10 +243,7 @@ async function poll({ wait, port, device, timeout, after }: ReturnType<typeof op
     let snapshot: Snapshot;
     let id: string | undefined;
     do {
-        const ms = Math.max(1, Math.ceil(Math.min(2000, deadline - performance.now())));
-        const current = await inspect(port, AbortSignal.timeout(ms), device).catch(
-            () => unavailable,
-        );
+        const current = await inspect(port, deadline, device).catch(() => unavailable);
         const devices = current.devices.filter(d => matches(d, device));
         snapshot = { state: current.state, devices };
         if ((wait || device) && devices.length > 1) return result(snapshot, "ambiguous-device");
@@ -251,7 +270,7 @@ function text({ state, ready, devices, error }: ReturnType<typeof result>) {
     const lines = [state + (ready ? " ready" : " not ready")];
     for (const d of devices)
         lines.push(
-            `${d.id} ${d.adb || "-"} ${d.status} adb=${d.adbOnline ? "device" : "offline"} bootId=${d.bootId || "-"} ${d.model}`.trim(),
+            `${d.id} ${d.mode ? d.mode + " " : ""}${d.adb || "-"} ${d.status} adb=${d.adbOnline ? "device" : "offline"} bootId=${d.bootId || "-"} ${d.model}`.trim(),
         );
     if (error === "ambiguous-device") lines.push("Multiple matches; specify --device ID or SERIAL");
     else if (error) lines.push(error);

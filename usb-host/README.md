@@ -1,6 +1,6 @@
 # staff-device-usb：独立 Linux 宿主服务（限定预览）
 
-每台接收端宿主机只装一份，由本机 root 和 systemd 管理。办公电脑运行启用 USB 导出的 Server；容器中的 Client 选择 `--usb-host`。普通共享仍是默认，旧 `--usbip` slot 仍可单独使用。三者不自动切换。
+每台接收端宿主机只装一份，由本机 root 和 systemd 管理。办公电脑运行启用 USB 导出的 Server；容器中的 Client 选择 `--usb-host` 或 `--mixed`。普通共享仍是默认，旧 `--usbip` slot 仍可单独使用。各模式不自动切换。
 
 **只用于明确互信的隔离网络、可信的专用宿主及容器。** 设备流会进入宿主内核；审批和客户端签名不能替代传输加密或服务器身份认证。必须信任上游、DNS 和网络路径，不接入公网或不互信的多租户环境。服务只向管理员固定的 Server 建立设备连接，没有远端管理接口；不要对外开放 ADB、裸 USB/IP、Docker API 或宿主控制端口。
 
@@ -59,6 +59,18 @@ sha256sum -c SHA256SUMS
 STAFF_DEVICE_SERVER=192.168.1.100:9528 ./staff-device-usb check
 ```
 
+## 可选：隔离接收端宿主的 ADB 和 Fastboot
+
+仅限上述已验证基线。安装启动后、接入前，由管理员确认 `vhci_hcd.0` 的两条总线均为本产品专用；隔离会隐藏同一总线上的所有设备。模块已加载且总线稳定时，在宿主交付目录运行：
+
+```sh
+./staff-device-usb tool-isolation
+```
+
+命令只读，核对 USB 2 和 USB 3 根集线器、当前总线号及对应设备节点。核验失败时非零退出，标准输出无片段；不要猜测编号。成功时只打印 `[Service]` 和 `TemporaryFileSystem=` 片段，不写配置、不挂载、不加载模块、不启停服务。
+
+管理员核对后，仅将片段用于**新受管的宿主 ADB 服务进程和每个 Fastboot 进程**的 systemd unit，使其在私有挂载命名空间内看到空的只读总线目录。不要应用到全局 `/dev`、容器或 `staff-device-usb.service`。只隔离 `adb` 客户端对已有 ADB 服务无效；不要为此重启现有服务。宿主重启、模块重载或总线变化后，使用前必须重新生成并核对，不能沿用旧编号。未受管进程不受限制；无法保证专用或隔离时，请改用普通共享或专用接收环境。
+
 ## 日常接入
 
 办公电脑用匹配版本的 `staff-device-server --usbip --host 192.168.1.100` 启用导出。容器内安装同批 Client 和原版 `adb`，保留空闲的本地 ADB 端口；在任何可能启动 ADB 的工具之前执行。每容器只启动一次：
@@ -71,6 +83,8 @@ staff-device-client status --json
 语法为 `staff-device-client --usb-host --server HOST[:PORT] [--name NAME] [-d]`。省略端口时为 9528，补全后必须与宿主配置完全一致，不要互换域名和 IP。前台运行去掉 `-d`；不与 `--usbip`、`STAFF_DEVICE_USBIP=1` 或 `--group` 混用。Client 管理自己的回环 ADB，容器仅经本地端点请求服务，不能选择另一个上游。每个环境单独保管可写的客户端身份目录（默认 `~/.staff-device`）和 `~/.android`，不要共用密钥。
 
 在 Server 管理页核对完整指纹、选择设备并批准 USB 独占，在手机上核验并允许容器的独立调试密钥。启动成功不等于获批或 Android 就绪。`status` 取得设备 ID 后，可执行 `staff-device-client wait-ready --device DEVICE_ID --timeout 180 --json`。独占期间这台手机的普通共享和网页操作暂停。
+
+**混合接入（可选）**：将上面的 `--usb-host` 替换为 `--mixed`，使用同批三件套，清除旧 USB 环境开关。新身份需单独审批，按手机选择普通共享或 USB 独占。仅 USB 分配会导入设备；共享数据也经此服务转到固定上游。每个容器本地通道上限为 40（控制、USB、共享流和正在握手的连接合计）。容器默认 5037 为统一入口，另有随机回环端口的原版 adb；需要完整原版 ADB Server 协议时使用纯 `--usb-host`。不要开放任何回环端口或在不互信用户间共用容器。维护前也要停止混合 Client。
 
 ## 查询、归还、维护与回退
 

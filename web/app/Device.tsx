@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
     labels,
     usbReturnLabels,
@@ -9,7 +9,7 @@ import {
     type ScreenChange,
 } from "../../shared/admin";
 import { describe, duration, ScreenTimeout } from "./ScreenTimeout";
-import { UsbNotice, usbRestriction } from "./Clients";
+import { UsbNotice, usesUsb, choices, useAssignment, selectDevice, ModeSelect } from "./Clients";
 import Terminal from "./Terminal";
 import Mirror from "./Mirror";
 import { KeepAlive } from "./KeepAlive";
@@ -63,48 +63,74 @@ function Profile({ d, submit }: { d: DeviceView; submit: Submit }) {
 }
 function instance(client: ClientView) {
     const group = client.group ? ` · 组 ${client.group}` : "";
-    return `${client.name} · ${client.id.slice(0, 8)}${group}${client.usb ? " · USB 独占" : ""}`;
+    const mode = client.usbDevices ? " · 混合接入" : client.usb ? " · USB 独占" : "";
+    return `${client.name} · ${client.id.slice(0, 8)}${group}${mode}`;
 }
-function Independent({ d, data, submit, client }: Props & { client: ClientView }) {
+function Independent({
+    d,
+    data,
+    submit,
+    client,
+    children,
+}: Props & { client: ClientView; children?: ReactNode }) {
     const assigned = client.devices.includes(d.id);
-    const [boot, allow] = useState(client.fastboot.includes(d.id));
-    const restriction = client.usb && !assigned && usbRestriction(d, data);
-    if (restriction) return <p>{restriction}</p>;
-    const canBoot =
-        !d.remote && data.fastbootEnabled && (d.state !== "usb" || (client.usb && assigned));
-    const authorize = client.usb ? "允许 USB 独占" : "授权此设备";
-    async function assign(remove: boolean) {
-        const devices = client.devices.filter(key => key !== d.id);
-        const fastboot = client.fastboot.filter(key => key !== d.id);
+    const hadBoot = client.fastboot.includes(d.id);
+    const { selection, change, save, conflict } = useAssignment(client, submit);
+    if (conflict) return conflict;
+    const usb = !!selection.usb || usesUsb(selection, d.id);
+    const boot = selection.fastboot.includes(d.id);
+    const options = choices(data, d, d.id, client);
+    if (client.usb && options.restriction) return <p>{options.restriction}</p>;
+    const mode = usb ? "usb" : "shared";
+    const authorize = usb ? "允许 USB 独占" : "授权此设备";
+    function assign(remove: boolean) {
+        const next = selectDevice(selection, d.id, remove ? "none" : mode, boot);
         if (remove) {
-            const question = devices.length
+            const question = next.devices.length
                 ? "移除此手机的访问权？"
                 : "移除最后一台手机？仅清空设备，保留客户端身份。";
             if (!confirm(question)) return;
-        } else {
-            devices.push(d.id);
-            if (boot) fastboot.push(d.id);
         }
-        await submit({ op: "assign", client: client.id, usb: client.usb, devices, fastboot });
+        return save(next);
     }
     return (
         <>
-            {!client.usb && <div>ADB · 已含设备操作权限</div>}
-            {(canBoot || client.fastboot.includes(d.id)) && (
+            {client.usbDevices ? (
+                <ModeSelect
+                    name="此设备接入方式"
+                    mode={mode}
+                    options={options}
+                    change={value => change(selectDevice(selection, d.id, value, boot))}
+                />
+            ) : (
+                !client.usb && <div>ADB · 已含设备操作权限</div>
+            )}
+            {(options.boot || boot || hadBoot) && (
                 <label>
-                    <input type="checkbox" checked={boot} onChange={e => allow(e.target.checked)} />
+                    <input
+                        type="checkbox"
+                        checked={boot}
+                        onChange={e =>
+                            change(selectDevice(selection, d.id, mode, e.target.checked))
+                        }
+                    />
                     另允许 Fastboot 查询和重启
                 </label>
             )}
             <div className="actions">
                 <button
-                    disabled={!client.online || (!assigned && d.state === "usb")}
+                    disabled={
+                        !options[mode] ||
+                        (boot && !hadBoot && !options.boot) ||
+                        (!client.online && boot === hadBoot)
+                    }
                     onClick={() => assign(false)}
                 >
                     {assigned ? "更新权限" : authorize}
                 </button>
                 {assigned && <button onClick={() => assign(true)}>移除设备</button>}
             </div>
+            {!usb && children}
         </>
     );
 }
@@ -120,8 +146,21 @@ function Permissions({
     const locked = !!data.limited && !!owner;
     const client = locked ? owner : data.clients.find(c => c.id === id);
     const assigned = client && occupants.includes(client);
-    const here = client?.devices.includes(d.id);
-    const canExtend = !data.limited && !usbBusy && !client?.usb && here;
+    const here = client && client.devices.includes(d.id);
+    const extensions = !data.limited &&
+        !usbBusy &&
+        here &&
+        client.online &&
+        client.approved &&
+        !usesUsb(client, d.id) && (
+            <Extensions
+                key={`${client.id}:${client.fastboot.includes(d.id)}:${JSON.stringify(client.extensions?.[d.id])}`}
+                d={d}
+                owner={client}
+                usbAvailable={data.usbAvailable && data.fastbootEnabled}
+                submit={submit}
+            />
+        );
     function exclusive(target: ClientView) {
         if (
             confirm(
@@ -156,6 +195,9 @@ function Permissions({
                         <div className="event" key={c.id}>
                             <small>
                                 {instance(c)} · {c.online ? "在线" : "离线"}
+                                {c.usbDevices &&
+                                    c.devices.includes(d.id) &&
+                                    (usesUsb(c, d.id) ? " · USB 独占" : " · 普通共享")}
                                 {c.saved && " · 已保存"}
                                 {!c.devices.includes(d.id) && " · 其他入口"}
                                 {c.fastboot.includes(d.id) && " · Fastboot"}
@@ -164,6 +206,7 @@ function Permissions({
                             </small>
                             {!usbBusy &&
                                 !c.usb &&
+                                !usesUsb(c, d.id) &&
                                 (d.exclusive === c.id ? (
                                     <button
                                         onClick={() =>
@@ -213,32 +256,26 @@ function Permissions({
                 <>
                     <small>{client.address} · 请核对 SHA256</small>
                     <code>{client.id}</code>
-                    {client.usb && <UsbNotice client={client} />}
+                    {(client.usb || client.usbDevices) && <UsbNotice client={client} />}
                     {client.group ? (
-                        !data.limited &&
-                        assigned &&
-                        client.approved && (
-                            <button onClick={() => revokeMember(client)}>撤销此成员权限</button>
-                        )
+                        <>
+                            {!data.limited && assigned && client.approved && (
+                                <button onClick={() => revokeMember(client)}>撤销此成员权限</button>
+                            )}
+                            {extensions}
+                        </>
                     ) : assigned && !here ? (
                         <p>同一手机已通过其他入口分配，请在原入口管理授权。</p>
                     ) : (
                         <Independent
-                            key={`${client.id}:${client.usb}:${here}:${client.fastboot.includes(d.id)}`}
+                            key={JSON.stringify([client.id, client.online])}
                             d={d}
                             data={data}
                             submit={submit}
                             client={client}
-                        />
-                    )}
-                    {canExtend && client.online && client.approved && (
-                        <Extensions
-                            key={`${client.id}:${client.fastboot.includes(d.id)}:${JSON.stringify(client.extensions?.[d.id])}`}
-                            d={d}
-                            owner={client}
-                            usbAvailable={data.usbAvailable && data.fastbootEnabled}
-                            submit={submit}
-                        />
+                        >
+                            {extensions}
+                        </Independent>
                     )}
                 </>
             )}
@@ -267,7 +304,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
             setChanging(false);
         }
     }
-    const usbBusy = !!d.usbBusy;
+    const usbBusy = !!d.usbBusy || d.state === "usb";
     const active = d.state === "device" && !usbBusy;
     const canMirror = data.mirror && active;
     const control = view === "control";
@@ -275,7 +312,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
     let access = assigned ? "已分配" : "未分配";
     if (occupants.length === 1) access += ` · ${occupants[0].name}`;
     if (occupants.length > 1) access = `共享 · ${occupants.length} 个实例`;
-    if (usbBusy && exclusive?.usb)
+    if (usbBusy && exclusive && (usesUsb(exclusive, d.id) || !exclusive.devices.includes(d.id)))
         access = `USB 独占 · ${exclusive.name} · ${exclusive.id.slice(0, 8)}`;
     function open(mode?: "view" | "control") {
         setView(mode);

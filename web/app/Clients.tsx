@@ -28,7 +28,7 @@ function Identity({ client }: { client: ClientView }) {
                 <span className="tag">{status}</span>
             </div>
             <small>
-                {!client.usb && "ADB 序列号共享 · "}
+                {!client.usb && !client.usbDevices && "ADB 序列号共享 · "}
                 {client.persistent ? "持久身份" : "临时身份"} · 来源 {client.address || "未记录"}
             </small>
             <small>核对客户端 SHA256</small>
@@ -38,22 +38,31 @@ function Identity({ client }: { client: ClientView }) {
 }
 
 export function UsbNotice({ client }: { client: ClientView }) {
+    const mode = client.usbDevices ? "混合接入" : "USB 独占";
     return (
         <>
-            <strong>{client.approved ? "USB 独占客户端" : "申请 USB 独占"}</strong>
+            <strong>{client.approved ? `${mode}客户端` : `申请 ${mode}`}</strong>
             <p>
-                仅限本机 USB 设备。独占期间，其他客户端暂停访问该手机，网页无法投屏或控制。
-                首次连接需在手机上允许 USB 调试。交出的是完整 ADB 接口，不再限制 ADB
-                服务或进入引导模式的命令。
+                {client.usbDevices && "逐台选择接入方式。切回共享后需等待 USB 归还确认。"}
+                USB 独占仅限本机设备，会暂停该机的共享、网页投屏和控制。首次连接需在手机上允许调试。
+                交出完整 ADB 接口，不限制 ADB 服务或进入引导模式的命令。Fastboot 需单独授权。
             </p>
         </>
     );
 }
 
-export function usbRestriction(d: DeviceView, data: Dashboard) {
+export function usesUsb(client: ClientView, id: string) {
+    return client.usbDevices?.includes(id) ?? (!!client.usb && client.devices.includes(id));
+}
+
+function usbRestriction(d: DeviceView, data: Dashboard) {
     if (d.remote) return "USB 独占不支持远程设备";
-    if (data.clients.some(c => c.usb && (d.occupants?.includes(c.id) ?? c.devices.includes(d.id))))
+    if (!data.usbEnabled) return "Server 未启用 USB 导出";
+    if (data.clients.some(c => usesUsb(c, d.id) || (c.usb && d.occupants?.includes(c.id))))
         return "已分配给其他 USB 独占客户端";
+    // A retained Android return warning doesn't invalidate a verified Fastboot path.
+    if (d.usbBusy || d.state === "usb" || (d.usbReturn && d.state !== "fastboot"))
+        return "请等待 USB 归还确认";
     if (d.exclusive) return "请先解除临时独占";
 }
 
@@ -80,75 +89,192 @@ function Revoke({ client, submit }: Pick<Props, "submit"> & { client: ClientView
     );
 }
 
+type Selection = Grant & { usbDevices?: string[] };
+type Mode = "shared" | "usb" | "none";
+
 function toggle(ids: string[], id: string, checked: boolean) {
+    if (ids.includes(id) === checked) return ids;
     return checked ? [...ids, id] : ids.filter(key => key !== id);
+}
+
+// Edit only the selected entry. Other grants may not be in the live inventory.
+export function selectDevice(grant: Selection, id: string, mode: Mode, boot: boolean): Selection {
+    const next: Selection = {
+        devices: toggle(grant.devices, id, mode !== "none"),
+        fastboot: toggle(grant.fastboot, id, mode !== "none" && boot),
+    };
+    if (grant.usbDevices) next.usbDevices = toggle(grant.usbDevices, id, mode === "usb");
+    return next;
+}
+
+export function assignAction(
+    client: ClientView,
+    { devices, fastboot, usbDevices }: Selection,
+): Action {
+    const mode =
+        client.usbDevices !== undefined
+            ? { usbDevices: usbDevices ?? client.usbDevices }
+            : client.usb
+              ? { usb: true }
+              : {};
+    return {
+        op: "assign",
+        client: client.id,
+        revision: client.revision,
+        devices,
+        fastboot,
+        ...mode,
+    };
+}
+
+// Both editors replace the whole grant. Never rebase an edit onto a newer poll,
+// even if this particular device still has the same permissions.
+export function useAssignment(client: ClientView, submit: Props["submit"]) {
+    const [draft, edit] = useState<ClientView>();
+    const selection = draft ?? client;
+    const conflict = !client.group &&
+        (!client.revision || selection.revision !== client.revision) && (
+            <>
+                <p role="alert">客户端分配已变化或版本缺失，请重新核对后编辑。</p>
+                {client.revision && <button onClick={() => edit(undefined)}>重新载入分配</button>}
+            </>
+        );
+    function change(next: Selection) {
+        edit({ ...selection, ...next });
+    }
+    async function save(next: Selection = selection) {
+        if (!conflict && (await submit(assignAction(selection, next)))) edit(undefined);
+    }
+    return { draft, selection, change, save, conflict };
+}
+
+export function choices(
+    data: Dashboard,
+    d: DeviceView | undefined,
+    id: string,
+    client?: ClientView,
+) {
+    const assigned = !!client?.devices.includes(id);
+    const usb = !!client && usesUsb(client, id);
+    const online = d?.state === "device" || d?.state === "fastboot";
+    const editable = !client || client.online;
+    const restriction = !usb && d && (client?.usb || client?.usbDevices) && usbRestriction(d, data);
+    const available = editable && (online || (usb && d?.state === "usb"));
+    return {
+        shared: (assigned && !usb) || available,
+        usb: usb || (available && !restriction),
+        restriction,
+        boot: available && data.fastbootEnabled && !d?.remote,
+    };
+}
+
+export function ModeSelect({
+    name,
+    mode,
+    options,
+    change,
+    removable,
+}: {
+    name: string;
+    mode: Mode;
+    options: ReturnType<typeof choices>;
+    change: (value: Mode) => void;
+    removable?: boolean;
+}) {
+    return (
+        <>
+            <label>
+                {name}
+                <select value={mode} onChange={e => change(e.target.value as Mode)}>
+                    {removable && <option value="none">未授权</option>}
+                    <option value="shared" disabled={!options.shared}>
+                        普通共享
+                    </option>
+                    <option value="usb" disabled={!options.usb}>
+                        USB 独占
+                    </option>
+                </select>
+            </label>
+            {options.restriction && <small>{options.restriction}</small>}
+        </>
+    );
 }
 
 function Permissions({
     data,
     grant,
-    usb,
+    client,
     draft,
     change,
 }: {
     data: Dashboard;
     grant: Grant;
-    usb?: boolean;
-    draft?: Grant;
-    change?: (selection: Grant) => void;
+    client?: ClientView;
+    draft?: Selection;
+    change?: (selection: Selection) => void;
 }) {
-    const { devices, fastboot } = draft ?? grant;
+    const selection: Selection = draft ?? client ?? grant;
+    const { devices, fastboot, usbDevices } = selection;
     const known = new Map(data.devices.map(d => [d.id, d]));
     // A persistent grant can outlive the device inventory, including after a server restart.
-    const ids = change ? [...new Set([...known.keys(), ...grant.devices, ...devices])] : devices;
+    const ids =
+        change && (!client || client.online)
+            ? [...new Set([...known.keys(), ...grant.devices, ...devices])]
+            : grant.devices;
     if (!ids.length) return <p>暂无设备。</p>;
     return ids.map(id => {
         const d = known.get(id);
         const name = d ? `${d.alias || d.model} ${d.serial} · ${labels[d.state]}` : `${id} · 离线`;
         const checked = devices.includes(id);
         const boot = fastboot.includes(id);
+        const mode = client?.usb || usbDevices?.includes(id) ? "usb" : "shared";
         if (!change)
             return (
                 <p key={id}>
                     {name} · ADB · Fastboot {boot ? "允许" : "未授权"}
                 </p>
             );
-        const restriction = usb && d && !grant.devices.includes(id) && usbRestriction(d, data);
-        const available = !restriction && (d?.state === "device" || d?.state === "fastboot");
-        const canBoot =
-            data.fastbootEnabled &&
-            d &&
-            !d.remote &&
-            (d.state !== "usb" || (usb && grant.devices.includes(id)));
+        const options = choices(data, d, id, client);
+        const available = client?.usb ? options.usb : options.shared;
+        const original = grant.devices.includes(id);
         return (
             <div key={id}>
-                <label>
-                    <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={!checked && !grant.devices.includes(id) && !available}
-                        onChange={e =>
-                            change({
-                                devices: toggle(devices, id, e.target.checked),
-                                fastboot: e.target.checked
-                                    ? fastboot
-                                    : fastboot.filter(key => key !== id),
-                            })
-                        }
+                {usbDevices ? (
+                    <ModeSelect
+                        name={name}
+                        mode={checked ? mode : "none"}
+                        removable
+                        options={options}
+                        change={value => change(selectDevice(selection, id, value, boot))}
                     />
-                    {name}
-                    {restriction && ` · ${restriction}`}
-                </label>
-                {checked && (canBoot || grant.fastboot.includes(id)) && (
+                ) : (
+                    <label>
+                        <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!checked && !original && !available}
+                            onChange={e =>
+                                change(
+                                    selectDevice(
+                                        selection,
+                                        id,
+                                        e.target.checked ? mode : "none",
+                                        boot,
+                                    ),
+                                )
+                            }
+                        />
+                        {name}
+                        {client?.usb && options.restriction && ` · ${options.restriction}`}
+                    </label>
+                )}
+                {checked && (options.boot || boot || grant.fastboot.includes(id)) && (
                     <label>
                         <input
                             type="checkbox"
                             checked={boot}
                             onChange={e =>
-                                change({
-                                    devices,
-                                    fastboot: toggle(fastboot, id, e.target.checked),
-                                })
+                                change(selectDevice(selection, id, mode, e.target.checked))
                             }
                         />
                         另允许 Fastboot 查询和重启
@@ -164,20 +290,41 @@ function members(data: Dashboard, name: string) {
 }
 
 function Client({ client, data, submit }: Props & { client: ClientView }) {
-    const [draft, edit] = useState<Grant>();
+    const { draft, selection, change, save, conflict } = useAssignment(client, submit);
     const group = data.groups.find(g => g.name === client.group);
     const existing = group ? members(data, group.name) : [];
-    const { devices, fastboot } = draft ?? client;
+    if (conflict)
+        return (
+            <article className="client">
+                <Identity client={client} />
+                {conflict}
+                <Revoke client={client} submit={submit} />
+            </article>
+        );
+    const { devices, fastboot } = selection;
+    const invalid =
+        draft &&
+        !client.group &&
+        devices.some(id => {
+            const d = data.devices.find(d => d.id === id);
+            const options = choices(data, d, id, client);
+            const usb = client.usb || draft.usbDevices?.includes(id);
+            return (
+                !(usb ? options.usb : options.shared) ||
+                (fastboot.includes(id) && !client.fastboot.includes(id) && !options.boot)
+            );
+        });
     const clear = client.approved && client.devices.length > 0 && !devices.length;
     let action = client.approved ? "更新分配" : "允许接入";
     if (client.group) action = group ? "批准并加入" : "批准并创建组";
     if (client.usb && !client.approved) action = "允许 USB 独占";
+    if (client.usbDevices && !client.approved) action = "允许混合接入";
+    if (!client.online) action = "缩减权限";
     if (clear) action = "清空设备";
     function approve() {
         const id = client.id;
         if (clear && !confirm(`清空 ${client.name} 的全部设备？保留客户端身份。`)) return;
-        if (!client.group)
-            return submit({ op: "assign", client: id, usb: client.usb, devices, fastboot });
+        if (!client.group) return save();
         if (group)
             return submit({ op: "join", client: id, group: group.name, revision: group.revision });
         return submit({
@@ -192,7 +339,7 @@ function Client({ client, data, submit }: Props & { client: ClientView }) {
     return (
         <article className="client">
             <Identity client={client} />
-            {client.usb ? (
+            {client.usb || client.usbDevices ? (
                 <UsbNotice client={client} />
             ) : (
                 <strong>{client.group ? `申请组 · ${client.group}` : "独立客户端"}</strong>
@@ -215,18 +362,23 @@ function Client({ client, data, submit }: Props & { client: ClientView }) {
                     <Permissions
                         data={data}
                         grant={client}
-                        usb={client.usb}
+                        client={client}
                         draft={draft}
-                        change={client.saved ? undefined : edit}
+                        change={change}
                     />
                 </>
             )}
+            {invalid && <small role="alert">设备状态已变化，请重新核对接入方式和权限。</small>}
             <div className="actions">
-                {!client.saved && (
+                {(client.online || client.devices.length > 0) && (
                     <button
                         key={group?.revision}
                         className="primary"
-                        disabled={!client.online || (!group && !devices.length && !clear)}
+                        disabled={
+                            invalid ||
+                            (!client.online && !draft) ||
+                            (!group && !devices.length && !clear)
+                        }
                         onClick={approve}
                     >
                         {action}
@@ -371,14 +523,7 @@ export default function Clients({ data, submit }: Props) {
             <div className="grid">
                 {clients.map(c => (
                     <Client
-                        key={JSON.stringify([
-                            c.id,
-                            c.group,
-                            c.usb,
-                            c.approved,
-                            c.devices,
-                            c.fastboot,
-                        ])}
+                        key={JSON.stringify([c.id, c.group, c.online])}
                         data={data}
                         client={c}
                         submit={submit}

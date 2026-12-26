@@ -74,9 +74,12 @@ export function serveAdbService(
     let length = 0;
     socket.on("readable", receive);
 
-    function fail() {
+    function reject(reason: string) {
         if (!socket.destroyed && !socket.writableEnded)
-            socket.end("FAIL" + frame("ADB service unavailable")).destroySoon();
+            socket.end("FAIL" + frame(reason)).destroySoon();
+    }
+    function fail() {
+        reject("ADB service unavailable");
     }
 
     function receive() {
@@ -106,7 +109,19 @@ export function serveAdbService(
             return fail();
         }
         const allowed = () => allowedService(name, allowFastboot(), rules);
-        if (!allowed()) return fail();
+        if (!allowed()) {
+            // Distinguish gateway policy from a device failure. Never echo a
+            // service name: some requests contain commands or arguments.
+            if (/^(?:tcpip|usb):/.test(name))
+                return reject("Staff shared ADB: switching the device adbd listener is disabled");
+            if (name.startsWith("reverse:"))
+                return reject("Staff shared ADB: reverse is not supported");
+            if (/^(?:vendor|odm|oem)(?:[._-][\w.-]+)?:/.test(name))
+                return reject(
+                    "Staff shared ADB: vendor service not approved for this client and device",
+                );
+            return reject("Staff shared ADB: device service unsupported or not authorized");
+        }
 
         // No pipelining: even after selection, ADB is still parsing privileged requests
         // until the device service itself replies OKAY.

@@ -52,6 +52,7 @@ export type LaunchOptions = {
     local: boolean;
     daemon: boolean;
     usbHost: boolean;
+    mixed?: boolean;
 };
 export const initialOptions: LaunchOptions = {
     target: "",
@@ -59,6 +60,7 @@ export const initialOptions: LaunchOptions = {
     local: false,
     daemon: true,
     usbHost: false,
+    mixed: false,
 };
 export type CommandProps = {
     data: Dashboard;
@@ -81,6 +83,7 @@ export function ConnectionOptions({
     groupPage = false,
 }: { groupPage?: boolean } & CommandProps) {
     const usbHost = !groupPage && options.usbHost && data.usbEnabled;
+    const mixed = !groupPage && options.mixed && data.usbEnabled;
     return (
         <>
             {data.endpoint.startsWith("0.0.0.0:") && (
@@ -103,10 +106,17 @@ export function ConnectionOptions({
                 <label>
                     接入方式
                     <select
-                        value={usbHost ? "usb" : "shared"}
-                        onChange={e => change({ ...options, usbHost: e.target.value === "usb" })}
+                        value={usbHost ? "usb" : mixed ? "mixed" : "shared"}
+                        onChange={e =>
+                            change({
+                                ...options,
+                                usbHost: e.target.value === "usb",
+                                mixed: e.target.value === "mixed",
+                            })
+                        }
                     >
                         <option value="shared">普通共享</option>
+                        <option value="mixed">混合接入 · 逐台选择共享或 USB 独占（预览）</option>
                         <option value="usb">USB 独占 · 统一宿主服务（预览）</option>
                     </select>
                 </label>
@@ -119,7 +129,19 @@ export function ConnectionOptions({
                     Fastboot 时请先看「常用命令 → Docker 宿主机」的隔离说明。
                 </small>
             )}
-            {!groupPage && !usbHost && (
+            {mixed && (
+                <small>
+                    混合接入使用独立身份，审批时逐台分配，不能加入权限组。需匹配版本的独立宿主服务
+                    staff-device-usb，地址须与宿主配置一致；容器内需 Linux 原版 adb 和空闲端口。
+                    请勿同时启用旧 USB 参数或环境变量 STAFF_DEVICE_USB_HOST、STAFF_DEVICE_USBIP。
+                </small>
+            )}
+            {!groupPage && !data.usbEnabled && (options.usbHost || options.mixed) && (
+                <button onClick={() => change({ ...options, usbHost: false, mixed: false })}>
+                    改用普通共享
+                </button>
+            )}
+            {!groupPage && !options.usbHost && !options.mixed && (
                 <label>
                     申请权限组（可选，--group）
                     <input
@@ -158,13 +180,16 @@ export function ConnectionOptions({
 }
 
 export function LaunchCommand({ data, options }: Pick<CommandProps, "data" | "options">) {
-    const usbHost = data.usbEnabled && options.usbHost;
+    const { usbHost, mixed } = options;
+    if ((usbHost || mixed) && !data.usbEnabled)
+        return <p role="alert">Server 未启用 USB 导出，请重新选择接入方式。</p>;
     const command = clientCommand(
         endpointFor(data, options.target),
         options.local,
-        usbHost ? "" : options.group,
+        usbHost || mixed ? "" : options.group,
         options.daemon,
         usbHost,
+        mixed,
     );
     if (!command)
         return <p role="alert">组名须为 1–64 位英文字母、数字或 ._-，首位须为字母或数字。</p>;
@@ -207,6 +232,14 @@ function UsbHostCommands({ data, options }: Pick<CommandProps, "data" | "options
                         业务混用。此方案仅在隔离模拟中验证，Staff
                         不修改宿主工具；已运行或单独启动的进程不受保护。
                     </p>
+                    <Command
+                        label="检查当前专用总线并打印工具隔离配置（只读）"
+                        command="./staff-device-usb tool-isolation"
+                    />
+                    <small>
+                        先启动宿主服务。输出仅供管理员审核，不能套给 Staff
+                        服务或容器；失败或总线归属不清时不要使用。每次重启或重载模块后重新核对，不能沿用旧编号。
+                    </small>
                 </details>
                 <details>
                     <summary>首次安装</summary>
@@ -291,7 +324,7 @@ export function Commands(props: CommandProps) {
     const client = clientPrefix(options.local);
     const [host, port] = data.endpoint.split(":");
     const server = "staff-device-server";
-    const shared = !data.usbEnabled || !options.usbHost;
+    const shared = !options.usbHost && !options.mixed;
     const commands = [
         ["查看运行状态", `${client} status`],
         ["查看后台日志（最近 50 行）", `${client} logs`],
@@ -319,6 +352,14 @@ export function Commands(props: CommandProps) {
                         普通共享默认由 Client 监听 127.0.0.1:5037，无需逐个终端设置环境变量。
                         同一容器内共用回环网络的独立终端（包括之前打开的终端），只要原版 adb
                         未指定其他地址或端口，获批后就能直接使用。能访问此端口的进程共用同一份授权。
+                    </p>
+                )}
+                {(shared || options.mixed) && (
+                    <p>
+                        统一入口只支持部分 ADB Server 协议。共享手机不支持 adb tcpip、adb usb 或
+                        reverse。厂商程序与独立设备服务的区别见「兼容性检测」。
+                        {options.mixed &&
+                            "USB 手机的设备服务由容器内的原版 adb 处理。需要完整本机主机协议时请选纯 USB 独占。"}
                     </p>
                 )}
                 <small>

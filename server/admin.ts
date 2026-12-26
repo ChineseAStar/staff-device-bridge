@@ -121,6 +121,14 @@ export function admin(
     }
     async function act(data: Action) {
         if (
+            (data.op === "createGroup" ||
+                data.op === "join" ||
+                data.op === "group" ||
+                data.op === "deleteGroup") &&
+            ("usb" in data || "usbDevices" in data)
+        )
+            throw Error("权限组不支持 USB 独占");
+        if (
             data.op === "check" ||
             data.op === "screen" ||
             data.op === "invite" ||
@@ -250,7 +258,20 @@ export function admin(
                         data.fastboot.some(id => typeof id !== "string"))
                 )
                     break;
-                return sessions.assign(data.client, data.devices, data.fastboot, data.usb);
+                if (
+                    data.usbDevices !== undefined &&
+                    (!Array.isArray(data.usbDevices) ||
+                        data.usbDevices.some(id => typeof id !== "string"))
+                )
+                    break;
+                return sessions.assign(
+                    data.client,
+                    data.devices,
+                    data.fastboot,
+                    data.usb,
+                    data.usbDevices,
+                    data.revision,
+                );
             case "revoke":
                 return sessions.revoke(data.client);
             case "add":

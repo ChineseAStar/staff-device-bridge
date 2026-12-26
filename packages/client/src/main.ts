@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { SharedAdb } from "./adb-server.js";
 import { UsbClient } from "./usb-client.js";
-import { connectUsbHost, guardAdb, HostAdb, requestUsbHost } from "./usb-host.js";
+import { connectUsbHost, guardAdb, HostAdb, privateAdbPort, requestUsbHost } from "./usb-host.js";
 import { receiverPath, receiveUsb } from "./usb-receiver.js";
 import { sign } from "node:crypto";
 import { connect, createServer, type Socket } from "node:net";
@@ -18,6 +18,7 @@ import { backgroundLog, launch, showLogs, superviseUsb } from "./background.js";
 import { lockPath, query, usage, validDevices, type Snapshot } from "./status.js";
 import {
     adbControl,
+    mixedControl,
     fastbootPrefix,
     usbControl,
     fingerprint,
@@ -48,6 +49,7 @@ function clientOptions() {
         args: process.argv.slice(localCommand || receiver ? 3 : 2),
         options: {
             usbip: { type: "boolean" },
+            mixed: { type: "boolean" },
             "usb-host": { type: "boolean" },
             slot: { type: "string" },
             uid: { type: "string" },
@@ -71,6 +73,7 @@ function clientOptions() {
         if (
             values.daemon ||
             values.usbip ||
+            values.mixed ||
             values["usb-host"] ||
             values.server !== undefined ||
             values.name !== undefined ||
@@ -79,7 +82,21 @@ function clientOptions() {
             throw Error(`${localCommand} only accepts --adb-port`);
         return { localCommand, adbPort } as const;
     }
-    const usbHost = values["usb-host"] || process.env.STAFF_DEVICE_USB_HOST === "1";
+    const mixed = !!values.mixed;
+    const dedicated = values["usb-host"] || process.env.STAFF_DEVICE_USB_HOST === "1";
+    if (
+        mixed &&
+        (dedicated ||
+            receiver ||
+            values.group !== undefined ||
+            values.usbip ||
+            process.env.STAFF_DEVICE_USBIP === "1" ||
+            process.platform !== "linux")
+    )
+        throw Error(
+            "--mixed requires an independent Linux client without --usb-host, --usbip, --group or usb-receiver",
+        );
+    const usbHost = mixed || dedicated;
     const usbip = !receiver && (values.usbip || process.env.STAFF_DEVICE_USBIP === "1");
     if (usbHost && (receiver || usbip || values.group !== undefined))
         throw Error("--usb-host cannot be used with --usbip, --group or usb-receiver");
@@ -104,6 +121,7 @@ function clientOptions() {
     return {
         usbip,
         usbHost,
+        mixed,
         receiver,
         slot: values.slot ?? "",
         uid: Number(values.uid),
@@ -127,7 +145,7 @@ if (options.localCommand) {
     const port = options.adbPort;
     process.exit(options.localCommand === "stop" ? await requestStop(port) : showLogs(port));
 }
-const { host, port, adbPort, name, group, daemon, usbip, usbHost } = options;
+const { host, port, adbPort, name, group, daemon, usbip, usbHost, mixed } = options;
 if (options.receiver) {
     try {
         await receiveUsb(host, port, options.slot, options.uid);
@@ -179,9 +197,15 @@ async function fastboot(action: "connect" | "disconnect", target: string) {
     });
 }
 const hostAdb = usbHost ? new HostAdb() : undefined;
+const backendPort = mixed
+    ? await privateAdbPort().catch(() => failStartup("No free loopback port for private adb"))
+    : adbPort;
 const usb =
-    usbip || usbHost ? new UsbClient(adbPort, open, log, sendUsbStatus, hostAdb) : undefined;
-const shared = usb ? undefined : new SharedAdb(open);
+    usbip || usbHost
+        ? new UsbClient(backendPort, open, log, sendUsbStatus, hostAdb, mixed)
+        : undefined;
+const shared = !usb || mixed ? new SharedAdb(open) : undefined;
+const controlName = mixed ? mixedControl : usb ? usbControl : adbControl;
 const listeners = new Map<string, FastbootEndpoint>();
 let control: Socket | undefined;
 let latest: Update | undefined;
@@ -227,10 +251,7 @@ function open(device: string, ready: (socket: Socket) => void) {
                 return;
             }
             clearTimeout(timer);
-            stage =
-                device === adbControl || device === usbControl
-                    ? "control channel"
-                    : "device channel";
+            stage = device === controlName ? "control channel" : "device channel";
             const hello: Omit<Hello, "signature"> = {
                 v: protocolVersion,
                 name,
@@ -341,16 +362,28 @@ function update(input: unknown) {
         (state === "pending" && devices.length)
     )
         throw Error("Invalid server state");
-    usb?.sync(devices, (input as Update).usb);
-    shared?.sync(devices, (input as Update).adb);
-    latest = {
-        v,
-        state,
-        devices,
-        usbFeedback: (input as Update).usbFeedback === true ? true : undefined,
-    };
+    const next = input as Update;
+    const ids = next.usbDevices;
+    if (mixed) {
+        if (
+            !Array.isArray(ids) ||
+            ids.length > devices.length ||
+            new Set(ids).size !== ids.length ||
+            !ids.every(id => devices.some(d => d.id === id && !d.online && !d.fastboot)) ||
+            next.usbFeedback !== true ||
+            !Array.isArray(next.adb) ||
+            !Array.isArray(next.usb) ||
+            next.usb.some(t => next.adb!.some(a => a.serial === t.serial))
+        )
+            throw Error("Invalid mixed assignment");
+    }
+    // Remove obsolete mounts before publishing a new shared route (and vice
+    // versa). No USB target can be inferred merely from an offline ADB row.
+    usb?.sync(mixed ? devices.filter(d => ids!.includes(d.id)) : devices, next.usb);
+    shared?.sync(devices, next.adb, mixed ? usb?.routes() : undefined);
+    latest = next;
     lastUpdate = Date.now();
-    if (usb) {
+    if (usb && !mixed) {
         report(
             state === "pending"
                 ? "Waiting for USB approval"
@@ -359,12 +392,22 @@ function update(input: unknown) {
         return;
     }
     const online = devices.filter(d => d.online || d.fastboot).length;
-    const statuses = devices.filter(d => d.status).map(d => `[${d.id.slice(0, 8)}] ${d.status}`);
-    report(
-        state === "pending"
-            ? "Waiting for approval"
-            : [`Approved: ${online}/${devices.length} online`, ...statuses].join(" "),
-    );
+    if (mixed)
+        report(
+            state === "pending"
+                ? "Waiting for mixed approval"
+                : `Mixed approved: ${devices.length - ids!.length} shared, ${ids!.length} USB assigned`,
+        );
+    else {
+        const statuses = devices
+            .filter(d => d.status)
+            .map(d => `[${d.id.slice(0, 8)}] ${d.status}`);
+        report(
+            state === "pending"
+                ? "Waiting for approval"
+                : [`Approved: ${online}/${devices.length} online`, ...statuses].join(" "),
+        );
+    }
     // Only authorized Fastboot devices need a separate loopback TCP registration.
     const targets = new Set(devices.filter(d => d.fastboot).map(d => d.id));
     for (const [id, endpoint] of listeners) {
@@ -380,14 +423,18 @@ function update(input: unknown) {
     }
 }
 function sendUsbStatus() {
-    if (usb && latest?.usbFeedback && !stopping && control?.writable) control.write(usb.feedback());
+    if (!usb || !latest || stopping) return;
+    if (mixed) shared!.sync(latest.devices, latest.adb, usb.routes());
+    if (latest.usbFeedback && control?.writable) control.write(usb.feedback());
 }
 function dial(startup?: { resolve(): void; reject(error: Error): void }) {
     if (stopping) return;
     let reason = "connection closed before challenge";
-    const socket = open(usb ? usbControl : adbControl, stream => {
-        startup?.resolve();
-        startup = undefined;
+    const socket = open(controlName, stream => {
+        if (!mixed) {
+            startup?.resolve();
+            startup = undefined;
+        }
         lastUpdate = Date.now();
         // A challenge alone isn't a lease. The remote may still be draining a
         // previous session and some proxies do not propagate its close promptly.
@@ -395,6 +442,12 @@ function dial(startup?: { resolve(): void; reject(error: Error): void }) {
         messages(stream, input => {
             clearTimeout(first);
             update(input);
+            // Old receivers and shared-only Servers can offer a v2 challenge
+            // but cannot accept this control type. Require its first snapshot.
+            if (mixed && !stopping) {
+                startup?.resolve();
+                startup = undefined;
+            }
         });
         const beat = setInterval(() => {
             if (stopping) return;
@@ -461,9 +514,11 @@ function snapshot(): Snapshot {
     return {
         state: "approved",
         devices: latest.devices.map(({ id, online, fastboot, status, model, bootId }) => {
-            if (usb)
+            const target = shared?.target(id);
+            if (usb && (!mixed || latest?.usbDevices?.includes(id)))
                 return {
                     id,
+                    mode: mixed ? ("usb" as const) : undefined,
                     model: model ?? "",
                     online: false,
                     fastboot: false,
@@ -471,11 +526,11 @@ function snapshot(): Snapshot {
                     bootId: "",
                     adb: "",
                     active: false,
-                    ...usb.view(id),
+                    ...usb.view(id, target),
                 };
-            const target = shared?.target(id);
             return {
                 id,
+                mode: mixed ? ("shared" as const) : undefined,
                 online,
                 fastboot: fastboot ?? false,
                 status: status ?? "unknown",
@@ -499,7 +554,7 @@ await once(lock, "listening").catch(() => {
 });
 let identity;
 try {
-    identity = clientIdentity(address, adbPort, usb ? usbControl : group);
+    identity = clientIdentity(address, adbPort, usb ? controlName : group);
 } catch {
     failStartup(
         "Cannot load or save client identity. Check STAFF_DEVICE_HOME/client, key integrity and owner-only permissions.",
@@ -523,11 +578,19 @@ if (hostAdb) {
     try {
         if (recovering) log("Resuming USB client; waiting for the private USB host socket");
         await requestUsbHost(adbPort, recovering);
-        await hostAdb.start(adbPort, log, error => {
-            if (stopping) return;
-            log(error);
-            void stop(1);
-        });
+        if (mixed) await shared!.listen(adbPort);
+        await hostAdb.start(
+            backendPort,
+            message => {
+                if (mixed) sendUsbStatus();
+                log(message);
+            },
+            error => {
+                if (stopping) return;
+                log(error);
+                void stop(1);
+            },
+        );
         // The first launch requires a verified host challenge, not approval. A
         // supervised replacement keeps retrying even if the upstream is offline.
         if (!recovering) await new Promise<void>((resolve, reject) => dial({ resolve, reject }));

@@ -17,6 +17,9 @@ import (
 
 var server string
 
+const mixedControl = "mixed:control:1"
+
+var sharedChannel = regexp.MustCompile(`^(adb:[0-9a-f]{32}|fastboot:[0-9a-f-]{36})$`)
 var channel = regexp.MustCompile(`^usb:([0-9a-f-]{36}):(adb|fastboot):([0-7][a-f0-9]{7})$`)
 var serialText = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,126}$`)
 var nonce = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -53,7 +56,7 @@ func header(conn net.Conn, v any) bool {
 }
 
 func verify(h hello, q string) bool {
-	if h.V != 2 || !nonce.MatchString(q) || !serialText.MatchString(h.Name) || !(h.Device == "usb:control" || channel.MatchString(h.Device)) {
+	if h.V != 2 || !nonce.MatchString(q) || !serialText.MatchString(h.Name) || !(h.Device == "usb:control" || h.Device == mixedControl || channel.MatchString(h.Device) || sharedChannel.MatchString(h.Device)) {
 		return false
 	}
 	raw, e := base64.StdEncoding.Strict().DecodeString(h.Key)
@@ -80,7 +83,8 @@ func verify(h hello, q string) bool {
 // its signing key. Replacement of a lease also cancels pending imports.
 type lease struct {
 	context.Context
-	key string
+	key   string
+	mixed bool
 }
 
 func (w *owner) active(ctx context.Context, ctrl *lease) bool {
@@ -98,10 +102,39 @@ func relay(ctx context.Context, a, b net.Conn) {
 	<-done
 }
 
+// A short shell can finish before adb writes its shell_v2 close-stdin frame.
+// A full Unix close then gives the Client EPIPE, discarding unread stdout and
+// the exit status. Signal EOF in one direction and let the Client finish reading.
+// serve still closes both sockets immediately on cancellation or lease loss.
+func relayShared(c *net.UnixConn, r net.Conn) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		io.Copy(c, r)
+		c.CloseWrite()
+		c.SetReadDeadline(time.Now().Add(time.Second))
+		r.Close()
+	}()
+	_, err := io.Copy(r, c)
+	until := time.Now().Add(time.Second)
+	c.SetWriteDeadline(until)
+	if err == nil {
+		r.Close() // Client left, e.g. an interactive shell was cancelled.
+	} else {
+		// A failed upstream write need not mean its reply has been read.
+		r.SetReadDeadline(until)
+	}
+	<-done
+	if err != nil {
+		// Consume late input locally, never send it to another connection.
+		io.CopyN(io.Discard, c, 64<<10)
+	}
+}
+
 func (w *owner) relayControl(ctx context.Context, c, r net.Conn, h hello) {
 	ctl, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ctrl := &lease{Context: ctl, key: h.Key}
+	ctrl := &lease{Context: ctl, key: h.Key, mixed: h.Device == mixedControl}
 	if ctx.Err() != nil || w.dirty.Load() || frozen.Load() || !w.control.CompareAndSwap(nil, ctrl) {
 		return
 	}
@@ -114,8 +147,8 @@ func (w *owner) relayControl(ctx context.Context, c, r net.Conn, h hello) {
 	relay(ctl, c, r)
 }
 
-// All input from a container is a bounded signed handshake followed by
-// control heartbeats. Only the administrator-configured Server speaks USB/IP
+// After the signed handshake only a mixed lease may relay a shared channel.
+// Only the administrator-configured Server speaks USB/IP
 // to VHCI, and the client cannot specify a host path or an upstream address.
 func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease) {
 	defer w.contain()
@@ -147,20 +180,32 @@ func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease) {
 	if json.NewEncoder(c).Encode(q) != nil || !header(c, &h) || !verify(h, q.Challenge) {
 		return
 	}
-	if h.Device == "usb:control" {
+	if h.Device == "usb:control" || h.Device == mixedControl {
 		if ctrl == nil {
 			w.relayControl(ctx, c, r, h)
 		}
 		return
 	}
-	if !w.active(ctx, ctrl) || ctrl.key != h.Key || !reserve(pins) {
+	if !w.active(ctx, ctrl) || ctrl.key != h.Key {
+		return
+	}
+	stopControl := context.AfterFunc(ctrl, cancel)
+	defer stopControl()
+	c.SetDeadline(time.Time{})
+	if sharedChannel.MatchString(h.Device) {
+		// No VHCI, pins or host ADB access. The Server still checks the
+		// current assignment and protocol policy for every stream.
+		if ctrl.mixed && json.NewEncoder(r).Encode(h) == nil && w.active(ctx, ctrl) {
+			r.SetDeadline(time.Time{})
+			relayShared(c, r)
+		}
+		return
+	}
+	if !reserve(pins) {
 		return
 	}
 	n := &node{w: w}
 	defer func() { returned(pins - n.saved) }()
-	stopControl := context.AfterFunc(ctrl, cancel)
-	defer stopControl()
-	c.SetDeadline(time.Time{})
 	// A data socket is a one-way acknowledgement, not a USB data source.
 	// Observe its close even while the Server is preparing the interface.
 	go func() { var b [1]byte; c.Read(b[:]); cancel() }()
@@ -191,7 +236,16 @@ func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease) {
 		return
 	}
 	defer n.remove()
-	if !w.active(ctx, ctrl) || json.NewEncoder(c).Encode(t) != nil {
+	var ack any = t
+	if ctrl.mixed {
+		// Bind the local ADB row to the path of this enumerated, granted
+		// node. The upstream cannot choose the value of this field.
+		ack = struct {
+			target
+			USBPath string `json:"usbPath"`
+		}{t, strings.Fields(d.status)[6]}
+	}
+	if !w.active(ctx, ctrl) || json.NewEncoder(c).Encode(ack) != nil {
 		return
 	}
 	beat := time.NewTicker(300 * time.Millisecond)
@@ -229,7 +283,7 @@ func (w *owner) run(parent context.Context) {
 	var tasks sync.WaitGroup
 	defer tasks.Wait()
 	defer stop()
-	// Maximum 32 approved devices plus a control socket and brief overlap.
+	// Bounded per owner: control, USB imports and shared streams together.
 	pending := make(chan struct{}, 40)
 	for ctx.Err() == nil && current(w.pidfd) {
 		w.listener.SetDeadline(time.Now().Add(300 * time.Millisecond))

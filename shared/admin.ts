@@ -74,12 +74,15 @@ export interface Grant {
     devices: string[];
     fastboot: string[];
 }
-export interface GroupView extends Grant {
-    name: string;
+export interface GrantSnapshot extends Grant {
     revision: string;
 }
-export interface ClientView extends Grant {
+export interface GroupView extends GrantSnapshot {
+    name: string;
+}
+export interface ClientView extends GrantSnapshot {
     usb?: boolean;
+    usbDevices?: string[];
     group?: string;
     persistent: boolean;
     approved: boolean;
@@ -168,7 +171,15 @@ export type Action =
     | { op: "group"; group: string; revision: string; devices: string[]; fastboot: string[] }
     | { op: "deleteGroup"; group: string; revision: string }
     | { op: "exclusive"; device: string; client: string | null }
-    | { op: "assign"; usb?: boolean; client: string; devices: string[]; fastboot?: string[] }
+    | {
+          op: "assign";
+          revision: string;
+          usb?: boolean;
+          usbDevices?: string[];
+          client: string;
+          devices: string[];
+          fastboot?: string[];
+      }
     | { op: "revoke"; client: string }
     | { op: "pause"; device: string; paused: boolean }
     | { op: "profile"; device: string; alias: string; note: string }

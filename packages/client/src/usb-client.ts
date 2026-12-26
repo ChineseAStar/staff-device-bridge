@@ -1,11 +1,12 @@
-import { randomInt } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import type { Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { adb } from "../../../shared/adb.js";
 import type { UsbStatus } from "../../../shared/checks.js";
 import { probe } from "../../../shared/adb-checks.js";
 import { messages, type Attached, type UsbTarget } from "../../../shared/wire.js";
-import { adbList } from "./status.js";
+import { adbList, queryAdb } from "./status.js";
+import type { NativeTarget } from "./adb-server.js";
 import type { HostAdb } from "./usb-host.js";
 
 function same(a: UsbTarget, b: UsbTarget) {
@@ -15,10 +16,13 @@ function same(a: UsbTarget, b: UsbTarget) {
 interface Mount {
     target: UsbTarget;
     socket: Socket;
+    controller: AbortController;
     mounted: boolean;
     bus: string;
     status: UsbStatus;
     bootId?: string;
+    usbPath?: string;
+    route?: NativeTarget & { revoke: AbortController };
 }
 
 export class UsbClient {
@@ -29,6 +33,7 @@ export class UsbClient {
         private log: (message: string) => void,
         private changed: () => void,
         private readonly hostAdb?: HostAdb,
+        private readonly mixed = false,
     ) {}
 
     sync(devices: Attached[], targets: UsbTarget[] | undefined) {
@@ -50,6 +55,7 @@ export class UsbClient {
         for (const [id, mount] of this.mounts) {
             if (!targets.some(t => same(t, mount.target))) {
                 this.mounts.delete(id);
+                mount.controller.abort();
                 mount.socket.destroy();
             }
         }
@@ -61,13 +67,28 @@ export class UsbClient {
             const socket = this.open(`usb:${id}:${mode}:${bus}`, stream => {
                 messages(stream, input => {
                     if (mount.mounted || !same(input as UsbTarget, target)) return stream.destroy();
+                    if (this.mixed) {
+                        // This is a post-grant observation from the local broker,
+                        // not a path supplied by the Server or a persistent ID.
+                        const path = (input as { usbPath?: string }).usbPath;
+                        if (typeof path !== "string" || !/^[1-9]\d*-[1-9]\d*$/.test(path))
+                            return stream.destroy();
+                        mount.usbPath = `usb:${path}`;
+                    }
                     mount.mounted = true;
                     this.changed();
                     this.log(`USB ${mode} mounted [${id.slice(0, 8)}]`);
-                    if (mode === "adb") void this.monitor(mount, controller.signal);
+                    if (mode === "adb") void this.monitor(mount);
                 });
             });
-            const mount: Mount = { target, socket, bus, mounted: false, status: "mounted" };
+            const mount: Mount = {
+                target,
+                socket,
+                controller,
+                bus,
+                mounted: false,
+                status: "mounted",
+            };
             this.mounts.set(id, mount);
             // Retry on the next control update, never from stale cached grants.
             socket.once("close", () => {
@@ -75,8 +96,10 @@ export class UsbClient {
                 const forget = () => {
                     if (this.mounts.get(id) === mount) this.mounts.delete(id);
                 };
-                if (mount.mounted) forget();
-                else setTimeout(forget, 2000).unref();
+                if (mount.mounted) {
+                    forget();
+                    this.changed();
+                } else setTimeout(forget, 2000).unref();
                 this.log(
                     `USB ${mode} ${mount.mounted ? "unmounted" : "not mounted"} [${id.slice(0, 8)}]`,
                 );
@@ -84,9 +107,27 @@ export class UsbClient {
         }
     }
 
-    private async monitor(mount: Mount, signal: AbortSignal) {
-        while (!signal.aborted) {
-            const previous = mount.status;
+    routes(): NativeTarget[] {
+        return [...this.mounts.values()].flatMap(m =>
+            m.route && !m.socket.destroyed && !m.route.signal.aborted ? [m.route] : [],
+        );
+    }
+
+    private publish(mount: Mount, status: UsbStatus, route?: Mount["route"], bootId?: string) {
+        if (mount.controller.signal.aborted || mount.socket.destroyed) return;
+        const old = mount.route;
+        if (old === route && mount.status === status && mount.bootId === bootId) return;
+        mount.route = route;
+        mount.status = status;
+        mount.bootId = bootId;
+        if (old !== route) old?.revoke.abort();
+        this.changed();
+    }
+
+    private async monitor(mount: Mount) {
+        const { signal } = mount.controller;
+        while (!signal.aborted && !mount.socket.destroyed) {
+            let route = mount.route;
             const session = this.hostAdb?.signal;
             const active = session ? AbortSignal.any([signal, session]) : signal;
             try {
@@ -98,33 +139,70 @@ export class UsbClient {
                           true,
                       )
                     : await adb(this.port, "devices", "-l");
-                const rows = listing
-                    .split("\n")
-                    .map(line => line.trim().split(/\s+/))
-                    .filter(row => row[0] === mount.target.serial);
+                const list = listing.split("\n").map(line => line.trim().split(/\s+/));
+                const rows = list.filter(row => row[0] === mount.target.serial);
                 const row = rows[0];
-                const transport = Number(
-                    row?.find(field => field.startsWith("transport_id:"))?.slice(13),
-                );
+                const ids = row?.filter(field => field.startsWith("transport_id:"));
+                const transport = Number(ids?.[0]?.slice(13));
+                const paths = row?.filter(field => field.startsWith("usb:"));
                 active.throwIfAborted();
                 if (
                     rows.length === 1 &&
                     row[1] === "device" &&
-                    row.some(field => field.startsWith("usb:")) &&
-                    transport
+                    paths.length === 1 &&
+                    ids.length === 1 &&
+                    Number.isSafeInteger(transport) &&
+                    transport > 0 &&
+                    (!this.mixed ||
+                        (session &&
+                            paths[0] === mount.usbPath &&
+                            !list.some(
+                                r => r !== row && (r.includes(paths[0]) || r.includes(ids[0])),
+                            )))
                 ) {
-                    const result = await probe(this.port, transport, active);
-                    mount.status = result.readiness;
-                    mount.bootId = result.bootId;
+                    if (
+                        this.mixed &&
+                        (!route || route.signal.aborted || route.transportId !== transport)
+                    ) {
+                        // Other mounts and control updates can publish during either await.
+                        // Retire the old channel before even asking for the new features.
+                        this.publish(mount, "waiting");
+                        const features = await queryAdb(
+                            this.port,
+                            AbortSignal.any([active, AbortSignal.timeout(4000)]),
+                            `host-transport-id:${transport}:features`,
+                        );
+                        active.throwIfAborted();
+                        if (!/^[\w,.-]{0,4096}$/.test(features))
+                            throw Error("Invalid ADB features");
+                        const revoke = new AbortController();
+                        route = {
+                            id: mount.target.id,
+                            serial: mount.target.serial,
+                            remote: false,
+                            channel: "local:" + randomBytes(16).toString("hex"),
+                            port: this.port,
+                            revoke,
+                            signal: AbortSignal.any([active, revoke.signal]),
+                            transportId: transport,
+                            features,
+                            details: row
+                                .filter(s => /^(usb|product|model|device):[\w.:/-]{1,96}$/.test(s))
+                                .slice(0, 4)
+                                .join(" "),
+                        };
+                        this.publish(mount, "waiting", route);
+                    }
+                    const current = route?.signal ?? active;
+                    const result = await probe(this.port, transport, current);
+                    current.throwIfAborted();
+                    this.publish(mount, result.readiness, route, result.bootId);
                 } else {
-                    mount.status = row?.[1] === "unauthorized" ? "unauthorized" : "offline";
-                    mount.bootId = undefined;
+                    this.publish(mount, row?.[1] === "unauthorized" ? "unauthorized" : "offline");
                 }
             } catch {
-                mount.status = "unavailable";
-                mount.bootId = undefined;
+                this.publish(mount, "unavailable");
             }
-            if (!signal.aborted && previous !== mount.status) this.changed();
             await delay(mount.status === "ready" ? 10000 : 3000, undefined, {
                 signal: active,
             }).catch(() => {});
@@ -135,22 +213,32 @@ export class UsbClient {
         const reports = [];
         for (const [id, mount] of this.mounts) {
             if (mount.mounted && !mount.socket.destroyed)
-                reports.push({ id, bus: mount.bus, status: mount.status });
+                reports.push({
+                    id,
+                    bus: mount.bus,
+                    status: mount.route?.signal.aborted ? "unavailable" : mount.status,
+                });
         }
         return JSON.stringify(reports) + "\n";
     }
 
-    view(id: string) {
+    view(id: string, target?: { channel: string; transport: number }) {
         const mount = this.mounts.get(id);
         if (!mount?.mounted || mount.socket.destroyed) return;
         const online = mount.target.mode === "adb";
+        // Never pair one enumeration's probe with another gateway transport.
+        const route = mount.route;
+        const stale =
+            route && (route.signal.aborted || (target && target.channel !== route.channel));
+        const local = route && !stale ? target : undefined;
         return {
             online,
             fastboot: !online,
             adb: online ? mount.target.serial : "",
-            active: online,
-            status: online ? mount.status : "fastboot",
-            bootId: mount.bootId ?? "",
+            active: online && (!this.mixed || !!local),
+            ...(local && { localTransport: local.transport }),
+            status: !online ? "fastboot" : stale ? "unavailable" : mount.status,
+            bootId: stale ? "" : (mount.bootId ?? ""),
         };
     }
 }

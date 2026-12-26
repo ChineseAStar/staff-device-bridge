@@ -2,16 +2,29 @@ import { validGroup } from "../shared/client.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Action, Grant, GroupView } from "../shared/admin.js";
+import type { Action, ClientView, Grant, GrantSnapshot, GroupView } from "../shared/admin.js";
 import type { Devices } from "./devices.js";
 
 interface Member {
     id: string;
     name: string;
     group?: string;
-    personal?: Grant;
+    personal?: GrantSnapshot;
     usb?: true;
+    usbDevices?: string[];
 }
+
+// Empty mixed assignments are still a distinct personal identity. Never infer
+// the control type from which devices happen to be online or assigned.
+export function sameMode(
+    client: Pick<ClientView, "usb" | "usbDevices">,
+    usb: boolean | undefined,
+    mixed: boolean,
+) {
+    if (usb === false && !mixed) usb = undefined;
+    return client.usb === usb && (client.usbDevices !== undefined) === mixed;
+}
+
 type GroupAction = Extract<Action, { op: "join" | "group" | "deleteGroup" }>;
 
 // Only approved identities are stored. A group membership references its grant;
@@ -33,19 +46,42 @@ export class Access {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
             throw error;
         }
-        if (data?.version !== 1 || !Array.isArray(data.groups) || !Array.isArray(data.members))
+        if (
+            !Array.isArray(data?.groups) ||
+            !Array.isArray(data.members) ||
+            data.version !==
+                (data.members.some((row: Member) => row?.usbDevices !== undefined) ? 2 : 1)
+        )
             throw Error("无效的授权记录");
         // USB grants keep the ID used by wait-ready across a Server restart.
         // Restore these entries first: a shared grant may reference the same phone.
         for (const row of data.members) {
-            if (row?.usb !== true || !Array.isArray(row.targets)) continue;
-            for (const target of row.targets) {
-                if (target?.deviceId !== undefined)
-                    this.devices.restore(target.serial, target.hardware, target.deviceId);
+            const mixed = row?.usbDevices !== undefined;
+            if (
+                mixed &&
+                (!Array.isArray(row.usbDevices) || row.usb !== undefined || row.group !== undefined)
+            )
+                throw Error("无效的混合授权");
+            if ((!mixed && row?.usb !== true) || !Array.isArray(row.targets)) continue;
+            // Early v1 USB records may lack deviceId. Mixed USB targets always pin it.
+            const pinned = row.targets.filter(
+                (target: { deviceId?: string }) => target?.deviceId !== undefined,
+            );
+            if (mixed && pinned.length !== row.usbDevices.length)
+                throw Error("混合授权的设备编号不一致");
+            for (const target of pinned) {
+                if (mixed && !row.usbDevices.includes(target.deviceId))
+                    throw Error("无效的 USB 设备编号");
+                this.devices.restore(target.serial, target.hardware, target.deviceId);
             }
         }
         for (const row of data.groups) {
-            if (!validGroup(row?.name) || this.groups.has(row.name) || row.usb !== undefined)
+            if (
+                !validGroup(row?.name) ||
+                this.groups.has(row.name) ||
+                row.usb !== undefined ||
+                row.usbDevices !== undefined
+            )
                 throw Error("权限组无效或重复");
             this.groups.set(row.name, {
                 name: row.name,
@@ -62,12 +98,12 @@ export class Access {
                 !/^[-\w.]{1,64}$/.test(row.name)
             )
                 throw Error("授权身份无效或重复");
-            const { id, name, group, usb } = row;
+            const { id, name, group, usb, usbDevices } = row;
             if (usb !== undefined && (usb !== true || group !== undefined))
                 throw Error("无效的 USB 独占授权");
             if (group === undefined) {
-                const personal = this.restore(row.targets);
-                this.members.set(id, { id, name, personal, usb });
+                const personal = { ...this.restore(row.targets), revision: randomUUID() };
+                this.members.set(id, { id, name, personal, usb, usbDevices });
             } else {
                 if (!this.groups.has(group) || row.targets !== undefined)
                     throw Error("成员的组授权不一致");
@@ -78,11 +114,10 @@ export class Access {
     }
     private checkMembers(members: Map<string, Member>) {
         const reserved = new Set<string>();
-        for (const { personal, usb } of members.values()) {
+        for (const { personal, usb, usbDevices } of members.values()) {
             if (!personal) continue;
-            // A cleared personal assignment can retain an approved identity.
-            if (!usb) continue;
-            for (const id of personal.devices) {
+            for (const id of usb ? personal.devices : (usbDevices ?? [])) {
+                if (!personal.devices.includes(id)) throw Error("USB 独占设备必须属于本次分配");
                 const d = this.devices.entries.get(id);
                 if (!d?.hardware || d.remote) throw Error("USB 独占仅可分配本机 USB 设备");
                 if (reserved.has(d.hardware)) throw Error("该手机已授权给其他 USB 独占客户端");
@@ -109,12 +144,12 @@ export class Access {
         }
         return { devices, fastboot };
     }
-    private targets(grant: Grant, usb = false) {
+    private targets(grant: Grant, usbDevices?: string[]) {
         return grant.devices.map(id => {
             const d = this.devices.entries.get(id);
             if (!d?.hardware) throw Error("找不到已授权的设备");
             return {
-                deviceId: usb ? d.id : undefined,
+                deviceId: usbDevices?.includes(id) ? d.id : undefined,
                 serial: d.serial,
                 hardware: d.hardware,
                 fastboot: grant.fastboot.includes(id),
@@ -123,14 +158,18 @@ export class Access {
     }
     private commit(members: Map<string, Member>, groups = this.groups) {
         const data = {
-            version: 1,
+            // v1 readers must not interpret mixed USB grants as ordinary shared access.
+            version: [...members.values()].some(m => m.usbDevices !== undefined) ? 2 : 1,
             groups: Array.from(groups.values(), g => ({ name: g.name, targets: this.targets(g) })),
             members: Array.from(members.values(), m => ({
                 id: m.id,
                 name: m.name,
                 group: m.group,
                 usb: m.usb,
-                targets: m.personal && this.targets(m.personal, m.usb),
+                usbDevices: m.usbDevices,
+                targets:
+                    m.personal &&
+                    this.targets(m.personal, m.usb ? m.personal.devices : m.usbDevices),
             })),
         };
         const temp = `${this.path}.${randomUUID()}.tmp`;
@@ -157,7 +196,7 @@ export class Access {
     member(id: string) {
         return this.members.get(id);
     }
-    grant(id: string): Grant | undefined {
+    grant(id: string): GrantSnapshot | undefined {
         const member = this.members.get(id);
         return member?.group ? this.groups.get(member.group) : member?.personal;
     }
@@ -166,6 +205,7 @@ export class Access {
         devices: string[],
         fastboot: string[] = [],
         exported?: (id: string) => boolean,
+        switching?: (id: string) => boolean,
     ): Grant {
         if (
             !Array.isArray(devices) ||
@@ -191,6 +231,7 @@ export class Access {
             seen.add(d.hardware);
             if (
                 !previous?.devices.includes(id) ||
+                switching?.(id) ||
                 (fastboot.includes(id) && !previous.fastboot.includes(id))
             ) {
                 if (d.state !== "device" && d.state !== "fastboot" && !exported?.(id))
@@ -201,15 +242,21 @@ export class Access {
         }
         return { devices, fastboot };
     }
-    assign(id: string, name: string, personal: Grant, usb = false) {
+    assign(id: string, name: string, personal: Grant, usb?: boolean, usbDevices?: string[]) {
         const previous = this.members.get(id);
-        if (previous && (previous.group || !!previous.usb !== usb))
+        if (usb === false && usbDevices === undefined) usb = undefined;
+        if (
+            (usb !== undefined && (usb !== true || usbDevices !== undefined)) ||
+            (usbDevices !== undefined && !Array.isArray(usbDevices)) ||
+            (previous && (previous.group || !sameMode(previous, usb, usbDevices !== undefined)))
+        )
             throw Error("接入方式不符，请先撤销原授权");
         const members = new Map(this.members).set(id, {
             id,
             name,
-            personal,
-            usb: usb || undefined,
+            personal: { ...personal, revision: randomUUID() },
+            usb,
+            usbDevices,
         });
         this.checkMembers(members);
         this.commit(members);
@@ -282,7 +329,7 @@ export class Access {
                 changed = true;
                 members.set(m.id, {
                     ...m,
-                    personal: { devices: m.personal.devices, fastboot: [] },
+                    personal: { ...m.personal, fastboot: [], revision: randomUUID() },
                 });
             }
         if (changed) this.commit(members, groups);

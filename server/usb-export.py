@@ -155,6 +155,7 @@ class Adb:
     def __init__(self, cfg):
         self.cfg = cfg
         self.transport = str(cfg['transport'])
+        self.conflict = False
         self.env = os.environ.copy()
         for key in ('ANDROID_SERIAL', 'ADB_SERVER_SOCKET', 'ANDROID_ADB_SERVER_ADDRESS'):
             self.env.pop(key, None)
@@ -194,12 +195,15 @@ class Adb:
             row = line.split()
             if row and (row[0] in self.cfg['aliases'] or usb in row or transport in row):
                 matches.append(row)
-        require(len(matches) == 1, 'adb identity missing or ambiguous')
+        require(matches, 'adb identity missing')
         row = matches[0]
-        require(len(row) >= 4 and row[0] == self.cfg['serial']
+        if not (len(matches) == 1 and len(row) >= 4 and row[0] == self.cfg['serial']
                 and [v for v in row[2:] if v.startswith('usb:')] == [usb]
-                and [v for v in row[2:] if v.startswith('transport_id:')] == [transport],
-                'adb transport mismatch')
+                and [v for v in row[2:] if v.startswith('transport_id:')] == [transport]):
+            # Even a brief overlap after detach invalidates our right to attach.
+            # Unlike a missing row or failed poll, this is positive evidence.
+            self.conflict = True
+            raise ExportError('adb transport mismatch')
         return row[1]
 
     def restore(self, target):
@@ -230,12 +234,14 @@ class Adb:
                         # Check the server before the last USB check. A transient
                         # failure here hasn't sent anything to the transport.
                         cmd = None
-                        if was_free and attach_at <= time.monotonic() < deadline:
+                        if not self.conflict and was_free and attach_at <= time.monotonic() < deadline:
                             cmd = self.command('-t', self.transport, 'attach')
                         require(locate(self.cfg) == target, 'USB identity changed')
                         # Require two successive idle polls. A local probe can claim
                         # the interface just after our export handle closes.
-                        if target.driver.is_symlink():
+                        if self.conflict:
+                            failure = 'unconfirmed'
+                        elif target.driver.is_symlink():
                             failure = 'busy'
                         elif cmd and time.monotonic() < deadline:
                             # A failed libusb attach can leave a detached transport

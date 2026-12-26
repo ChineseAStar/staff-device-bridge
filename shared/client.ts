@@ -18,10 +18,13 @@ export function clientCommand(
     group = "",
     daemon = false,
     usbHost = false,
+    mixed = false,
 ) {
-    if (group && (usbHost || !validGroup(group))) return "";
+    if (usbHost && mixed) return "";
+    if (group && (usbHost || mixed || !validGroup(group))) return "";
+    const mode = mixed ? " --mixed" : usbHost ? " --usb-host" : "";
     return (
-        `${clientPrefix(local)}${daemon ? " -d" : ""}${usbHost ? " --usb-host" : ""} --server ${endpoint}` +
+        `${clientPrefix(local)}${daemon ? " -d" : ""}${mode} --server ${endpoint}` +
         (group ? ` --group ${group}` : "")
     );
 }

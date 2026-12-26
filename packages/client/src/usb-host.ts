@@ -37,8 +37,15 @@ async function checkPort(port: number) {
             `Cannot bind ${loopback}:${port}. Leave existing ADB running; choose a free --adb-port.`,
         );
     });
+    const address = test.address();
     await new Promise<void>(resolve => test.close(() => resolve()));
+    if (!address || typeof address === "string") throw Error("No local ADB port");
+    return address.port;
 }
+
+// The guardian repeats the bind check and verifies its own listener. Never
+// adopt another process which bound the chosen port in the meantime.
+export const privateAdbPort = () => checkPort(0);
 
 export async function requestUsbHost(port: number, recovering: boolean) {
     await checkPort(port);
