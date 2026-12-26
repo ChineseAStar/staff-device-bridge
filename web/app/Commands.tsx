@@ -115,7 +115,8 @@ export function ConnectionOptions({
                 <small>
                     仅适用于已安装并启动 staff-device-usb 的受支持 Linux Docker
                     宿主机。地址须与宿主服务配置完全一致。容器内须有原版 adb 和空闲端口；请单独保留
-                    Android 调试密钥。独占期间该机的共享、网页投屏和终端暂停。
+                    Android 调试密钥。独占期间该机的共享、网页投屏和终端暂停。 宿主也用 ADB 或
+                    Fastboot 时请先看「常用命令 → Docker 宿主机」的隔离说明。
                 </small>
             )}
             {!groupPage && !usbHost && (
@@ -170,11 +171,127 @@ export function LaunchCommand({ data, options }: Pick<CommandProps, "data" | "op
     return <Command label="Client 启动命令" key={command} command={command} />;
 }
 
+// Local operator instructions only. Keep maintenance visible even after Server
+// has disabled USB export. Never run host commands from a browser session.
+function UsbHostCommands({ data, options }: Pick<CommandProps, "data" | "options">) {
+    const endpoint = endpointFor(data, options.target);
+    const [host] = endpoint.split(":");
+    const installable =
+        data.usbEnabled &&
+        data.network.hosts.includes(host) &&
+        !host.startsWith("127.") &&
+        /^(?:\d{1,3}\.){3}\d{1,3}:[1-9]\d{0,4}$/.test(endpoint);
+    return (
+        <>
+            <h2>Docker 宿主机 · USB 独占（预览）</h2>
+            <article>
+                <strong>普通共享无需安装。以下命令只供管理员在接收端宿主机手动执行。</strong>
+                <p>
+                    仅限可信隔离网络。宿主 ADB 可能抢占导入的手机，Fastboot 也可能枚举到它。
+                    换端口或指定序列号不能隔离 USB。无法隔离宿主工具时，请用普通共享或专用宿主。
+                </p>
+                <small>
+                    网页只提供命令，不检测或控制宿主。先按独立 staff-device-usb 包的 README
+                    核对环境和来源。请在 root 所有、其他用户不可写、无链接的完整七文件目录中以 root
+                    逐条操作。保留原包，失败即停。
+                </small>
+                <details>
+                    <summary>宿主也要用 ADB 或 Fastboot 怎么办？</summary>
+                    <p>
+                        安装工具本身不冲突。宿主的 ADB 服务会自行扫描 USB，Fastboot 则直接访问设备。
+                        只要能访问导入节点，即使不在终端执行 adb，宿主也可能抢占设备。
+                    </p>
+                    <p>
+                        受管工具可由管理员在启动前单独隔离：只对宿主 ADB 服务和每个 Fastboot
+                        进程隐藏接收端的专用 VHCI 总线目录。需核对总线归属与编号，不能与其他 USB/IP
+                        业务混用。此方案仅在隔离模拟中验证，Staff
+                        不修改宿主工具；已运行或单独启动的进程不受保护。
+                    </p>
+                </details>
+                <details>
+                    <summary>首次安装</summary>
+                    {installable ? (
+                        <>
+                            <p>
+                                核对上方客户端连接地址 {endpoint}，须与容器启动命令完全一致。
+                                不要仅凭网页或同包清单信任安装文件和地址。
+                            </p>
+                            <Command label="核对安装文件" command="sha256sum -c SHA256SUMS" />
+                            <Command
+                                key={endpoint}
+                                label="安装宿主服务（不启动）"
+                                command={`./install.sh install --server ${endpoint} --trust-isolated-network`}
+                            />
+                        </>
+                    ) : (
+                        <p>
+                            {data.usbEnabled
+                                ? "请先选择宿主机可达的内网 IPv4 地址，不能用回环或通配地址安装。"
+                                : "Server 未启用 USB 导出。首次安装前需在接手机的 Linux 电脑上启用 --usbip。"}
+                        </p>
+                    )}
+                    {installable && <small>安装成功后，展开下方的「启动与状态」继续。</small>}
+                </details>
+                <details>
+                    <summary>启动与状态</summary>
+                    <Command label="启动并启用开机自启" command="./install.sh start" />
+                    <small>启动后查状态，确认 active/running 且 StatusText=Ready。</small>
+                    <Command label="查看宿主服务状态" command="./install.sh status" />
+                    <Command
+                        label="查看本次开机日志"
+                        command="journalctl -u staff-device-usb.service -b --no-pager"
+                    />
+                </details>
+                <details>
+                    <summary>停止、升级或卸载</summary>
+                    <p>
+                        先归还全部设备，停用各 USB Client 的自动启动并停止 Client。
+                        在办公电脑核对原设备、Android Shell 和归还告警。只归还一台无需停服务。
+                    </p>
+                    <Command label="停止并取消开机自启" command="./install.sh stop" />
+                    <p>
+                        再查状态：须为 inactive/dead、Result=success、disabled、无排队任务、
+                        NFileDescriptorStore=0 且 inventory 为 empty 或 absent。
+                        异常时保留原文件和记录，不要强制清理。停妥后按需二选一：
+                    </p>
+                    <Command
+                        label="升级（在独立核验过的新版目录执行）"
+                        command="./install.sh upgrade"
+                    />
+                    <small>升级保留配置，不自动启动。确认后执行上面的启动和状态命令。</small>
+                    <Command
+                        label="卸载宿主服务（在原包目录执行）"
+                        command="./install.sh uninstall"
+                    />
+                    <small>
+                        仅移除已核验的安装文件、收据和配置。不删运行记录、审批或身份，
+                        不卸载内核模块。虚拟根集线器仍可见不代表手机未归还。
+                    </small>
+                </details>
+                <details>
+                    <summary>卸载后仍有 USB 模块？通常无需处理</summary>
+                    <p>
+                        服务启动时加载或复用 vhci_hcd，不另写开机加载配置。它与 usbip_core
+                        都可能被其他程序使用。保留模块不会自动接回手机。
+                    </p>
+                    <p>
+                        只有服务已正常卸载、确认没有导入设备且没有其他业务依赖该模块时，
+                        管理员才可在宿主机手动执行 <kbd>rmmod vhci_hcd</kbd>。如仍需移除
+                        usbip_core，须重新核实无人使用后再单独执行 <kbd>rmmod usbip_core</kbd>。
+                        占用、报错或来源不明就保留，不要强制卸载。
+                    </p>
+                </details>
+            </article>
+        </>
+    );
+}
+
 export function Commands(props: CommandProps) {
     const { data, options } = props;
     const client = clientPrefix(options.local);
     const [host, port] = data.endpoint.split(":");
     const server = "staff-device-server";
+    const shared = !data.usbEnabled || !options.usbHost;
     const commands = [
         ["查看运行状态", `${client} status`],
         ["查看后台日志（最近 50 行）", `${client} logs`],
@@ -197,9 +314,17 @@ export function Commands(props: CommandProps) {
                     请在首次运行 adb 命令前启动 Client，每个容器一次。留空本地 5037
                     端口，不要对外开放。端口占用时启动失败，不会强停已有服务。
                 </p>
+                {shared && (
+                    <p>
+                        普通共享默认由 Client 监听 127.0.0.1:5037，无需逐个终端设置环境变量。
+                        同一容器内共用回环网络的独立终端（包括之前打开的终端），只要原版 adb
+                        未指定其他地址或端口，获批后就能直接使用。能访问此端口的进程共用同一份授权。
+                    </p>
+                )}
                 <small>
-                    后台启动成功不代表已审批或设备已就绪。托管前台进程时取消勾选「后台运行」。每个环境单独保留私有的
-                    STAFF_DEVICE_HOME 目录。
+                    启动成功不代表已审批或设备已就绪。容器重启后须重新启动 Client。
+                    平台会随终端回收后台进程时，请在容器启动流程中托管前台
+                    Client（取消「后台运行」）。 每个环境单独保留私有的 STAFF_DEVICE_HOME 目录。
                 </small>
             </article>
             <h2>客户端 · 在同一容器执行</h2>
@@ -227,6 +352,7 @@ export function Commands(props: CommandProps) {
                 <Command label="查看 PM2 日志" command="pm2 logs staff-device --lines 50" />
                 <Command label="重启 PM2 服务" command="pm2 restart staff-device" />
             </article>
+            <UsbHostCommands data={data} options={options} />
         </section>
     );
 }
