@@ -1,21 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { AdbServerClient } from "@yume-chan/adb";
-import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
+import { adbList, AdbListTimeout } from "./adb/list.js";
 import { adb } from "../shared/adb.js";
 import type { ConnectionInfo, ConnectionPolicy, DeviceView, ModeSerials } from "../shared/admin.js";
 import { Profiles, validSerial } from "./profiles.js";
 import { Remotes } from "./remotes.js";
-import { heartbeat, probe, selfCheck } from "../shared/adb-checks.js";
+import { usbEnumeration } from "./adb/usb.js";
+import { validOfflineDetails } from "../shared/wire.js";
+import { heartbeat, probe, selfCheck, usbSerial } from "../shared/adb-checks.js";
 import { Fastboot } from "./fastboot.js";
 
 interface Entry extends Omit<DeviceView, "occupants"> {
     transport?: number;
     bootId?: string;
     inspection?: AbortController;
-    web?: AbortController;
+    web?: { generation: string; signal: AbortSignal; cancel: AbortController };
     adbSeen?: boolean;
     adbRow?: AdbRow;
+    handoff?: AdbRow & {
+        invalidate(): void;
+        attaching(): boolean;
+        gap?: boolean;
+        opaque?: boolean;
+        phase: "detaching" | "leaving" | "detached" | "returning";
+    };
+    handback?: { row: AdbRow; returning: boolean; cancel: AbortController };
+    enumeration?: string;
     features: string;
     hardware?: string;
     retry: number;
@@ -34,6 +44,7 @@ interface AdbRow {
     transport: number;
     usb?: string;
     model?: string;
+    shadow?: number;
 }
 
 // parseDeviceList filters out detached, authorizing and other nonstandard
@@ -41,6 +52,8 @@ interface AdbRow {
 function adbRows(text: string) {
     const rows: AdbRow[] = [];
     const claims = new Map<string, AdbRow>();
+    const paths = new Map<string, AdbRow[]>();
+    const strict = new Set<AdbRow>();
     for (const line of text.split("\n")) {
         const columns = line.trim().split(/\s+/);
         const [serial, state, ...fields] = columns;
@@ -57,15 +70,81 @@ function adbRows(text: string) {
         // Count every claim, including detached and malformed lines. A row with
         // multiple fields still conflicts with other users of *each* value.
         if (sources.length > 1) row.transport = 0;
+        if (
+            sources.length === 1 &&
+            ids.length === 1 &&
+            validOfflineDetails(fields.filter(f => f !== ids[0]).join(" "))
+        )
+            strict.add(row);
         for (const field of columns) {
-            if (!field.startsWith("usb:") && !field.startsWith("transport_id:")) continue;
-            const prior = claims.get(field);
+            if (field.startsWith("usb:")) {
+                const list = paths.get(field) ?? [];
+                list.push(row);
+                paths.set(field, list);
+            }
+            if (!field.startsWith("transport_id:")) continue;
+            const key = field.replace(/^transport_id:0+(?=\d)/, "transport_id:");
+            const prior = claims.get(key);
             if (prior) prior.transport = row.transport = 0;
-            else claims.set(field, row);
+            else claims.set(key, row);
         }
         rows.push(row);
     }
-    return rows;
+    for (const group of paths.values()) {
+        if (group.length === 1) continue;
+        const [a, b] = group;
+        if (
+            process.platform === "linux" &&
+            group.length === 2 &&
+            a.serial === b.serial &&
+            group.every(
+                r => strict.has(r) && Number.isSafeInteger(r.transport) && r.transport > 0,
+            ) &&
+            group.some(r => r.state === "detached")
+        ) {
+            a.shadow = b.transport;
+            b.shadow = a.transport;
+        } else {
+            for (const r of group) r.transport = 0;
+        }
+    }
+    return { rows, claims, paths };
+}
+
+const ackRecheckDelays = [0, 3000, 5000, 15000];
+const handoffStates = new Set(["device", "offline", "detached", "authorizing", "connecting"]);
+
+// Never pick a detached transport. Only a live handoff can recognize its own
+// transition to two detached rows, using the two IDs pinned before detach.
+function pairedRow(rows: AdbRow[], handoff?: AdbRow) {
+    if (rows.length !== 2) return;
+    const active = rows.find(r =>
+        handoff ? r.transport === handoff.transport : r.state === "device",
+    );
+    if (!active?.shadow || !rows.some(r => r.transport === active.shadow && r.state === "detached"))
+        return;
+    if (
+        handoff &&
+        (handoff.serial !== active.serial ||
+            handoff.shadow !== active.shadow ||
+            handoff.usb !== active.usb ||
+            !handoffStates.has(active.state))
+    )
+        return;
+    return active;
+}
+
+// A post-return query may advance only the same tracker observation.
+function originalRow(rows: AdbRow[], original: AdbRow) {
+    if (original.shadow) return pairedRow(rows, original);
+    const [row] = rows;
+    if (
+        rows.length === 1 &&
+        row.serial === original.serial &&
+        row.transport === original.transport &&
+        row.usb === original.usb
+    )
+        return row;
 }
 
 function probeDelay(state: Entry["readiness"]) {
@@ -86,21 +165,23 @@ export class Devices {
     fastboot?: Fastboot;
     private tracking?: AbortController;
     private latestList = "";
+    // Only siblings pinned by an actual USB handoff, never ordinary shared
+    // transports. Numbers have no meaning across an ADB tracker disconnect.
+    private excluded?: Set<number>;
     private bootDevices = new Map<string, number>();
-    readonly client: AdbServerClient;
     constructor(
         readonly port: number,
         private readonly changed: () => void,
         private readonly home: string,
+        readonly managedAdb = false,
     ) {
         this.profiles = new Profiles(home);
         this.remotes = new Remotes(home);
         // Restore address, identity pin and policy. Statistics and leases stay process-local.
-        for (const [address, { hardware }] of this.remotes.entries())
+        for (const [address, { hardware }] of this.remotes.entries()) {
+            if (managedAdb) throw Error("受管 ADB 配置不支持远程登记");
             this.register(address, true).hardware = hardware ?? undefined;
-        this.client = new AdbServerClient(
-            new AdbServerNodeTcpConnector({ host: "127.0.0.1", port }),
-        );
+        }
         setInterval(() => {
             this.retry();
             this.maintain();
@@ -124,7 +205,7 @@ export class Devices {
         if (this.bootDevices.size) {
             // Drop stale transports (and their data streams) before the next enumeration.
             this.bootDevices.clear();
-            this.refresh(this.latestList);
+            this.refresh();
         }
         if (this.fastboot) void this.watchFastboot(this.fastboot);
     }
@@ -144,6 +225,7 @@ export class Devices {
                 assigned,
                 nextProbe,
                 bootSerial,
+                enumeration,
                 readiness,
                 connection,
                 report,
@@ -151,6 +233,7 @@ export class Devices {
                 alias: hardware && this.profiles.get(hardware)?.alias,
                 note: hardware && this.profiles.get(hardware)?.note,
                 modes: remote ? undefined : this.profiles.get(serial)?.modes,
+                detachedSibling: state === "device" && enumeration ? true : undefined,
                 bootSerial,
                 readiness:
                     connection && !assigned && nextProbe && nextProbe <= Date.now()
@@ -210,9 +293,11 @@ export class Devices {
         return entry.id;
     }
     addRemote(address: string) {
+        // Reject before persisting a registration the managed launcher cannot load.
+        if (this.managedAdb) throw Error("受管 ADB 配置不支持远程登记");
         this.register(this.remotes.add(address), true);
         // An already connected TCP transport may not trigger another track-devices event.
-        this.refresh(this.latestList);
+        this.refresh();
     }
     configureConnections(ids: string[], patch: Partial<ConnectionPolicy>) {
         if (
@@ -275,13 +360,23 @@ export class Devices {
             entry.nextProbe = 0;
         }
     }
-    // Web operations end on either a new enumeration or USB takeover. The
-    // background inspection must survive takeover to verify a later handback.
-    webSignal(id: string) {
+    // A USB reservation ends web access before export. The actual handoff
+    // also stops the old host inspection; return always needs a fresh one.
+    webSession(id: string) {
         const entry = this.entries.get(id);
-        if (!entry?.inspection) throw Error("设备尚未连接");
-        entry.web ??= new AbortController();
-        return AbortSignal.any([entry.inspection.signal, entry.web.signal]);
+        if (!entry?.inspection || entry.inspection.signal.aborted) throw Error("设备尚未连接");
+        if (!entry.web) {
+            const cancel = new AbortController();
+            entry.web = {
+                generation: randomUUID(),
+                signal: AbortSignal.any([entry.inspection.signal, cancel.signal]),
+                cancel,
+            };
+        }
+        return entry.web;
+    }
+    webSignal(id: string) {
+        return this.webSession(id).signal;
     }
     contact(id: string) {
         const entry = this.entries.get(id);
@@ -408,16 +503,17 @@ export class Devices {
         }
         this.profiles.bind(serial, id, validated);
         for (const old of stale) this.entries.delete(old);
-        this.refresh(this.latestList);
+        // The old proof did not cover the newly registered aliases.
+        this.refresh(undefined, entry.adbRow?.shadow ? id : undefined);
     }
     // Preserve only the original device annotations, never a raw host list or its
     // transport IDs. The client numbers transports in its own namespace.
-    adbDetails(serial: string, transport: number) {
+    adbDetails(serial: string, transport: number, expected: "device" | "offline" = "device") {
         for (const line of this.latestList.split("\n")) {
             const [name, state, ...fields] = line.trim().split(/\s+/);
             if (
                 name !== serial ||
-                state !== "device" ||
+                state !== expected ||
                 !fields.includes(`transport_id:${transport}`)
             )
                 continue;
@@ -428,18 +524,122 @@ export class Devices {
         }
         return "";
     }
+    beginHandoff(id: string, invalidate: () => void, attaching: () => boolean) {
+        const entry = this.entries.get(id)!;
+        const row = entry.adbRow!;
+        entry.inspection?.abort();
+        entry.handback?.cancel.abort();
+        entry.handoff = { ...row, invalidate, attaching, phase: "detaching" };
+        if (row.shadow) (this.excluded ??= new Set()).add(row.shadow);
+    }
     // The tracker may coalesce detach/attach, or see a new transport before the
     // helper finishes. Neither one's earlier probe can confirm a later handback.
-    recheckUsb(id: string) {
-        if (this.entries.get(id)?.state === "device") this.refresh(this.latestList, id);
+    recheckUsb(id: string, recheckList?: "once" | "acknowledged", proto = false) {
+        const entry = this.entries.get(id);
+        if (!entry) return;
+        const handoff = entry.handoff;
+        // While handoff is set, adbRow is the original T even when D comes first.
+        const row = entry.adbRow;
+        entry.handback?.cancel.abort();
+        entry.handoff = undefined;
+        if (handoff || entry.state === "device") this.refresh(undefined, id);
+        if (
+            recheckList &&
+            handoff &&
+            !handoff.gap &&
+            (!handoff.opaque || proto) &&
+            row &&
+            row.state !== "device" &&
+            row.serial === handoff.serial &&
+            row.transport === handoff.transport &&
+            row.usb === handoff.usb &&
+            row.shadow === handoff.shadow &&
+            this.online
+        ) {
+            void this.recheckReturn(
+                entry,
+                row,
+                handoff.phase === "returning",
+                recheckList === "acknowledged" ? ackRecheckDelays : [0],
+            );
+        }
     }
-    private refresh(text: string, recheck?: string) {
-        this.latestList = text;
-        const rows = adbRows(text);
+    // ADB may not finish the handshake until after the first list read. Only
+    // an acknowledged, unresolved return gets a bounded set of later reads.
+    private async recheckReturn(entry: Entry, row: AdbRow, returning: boolean, waits: number[]) {
+        const cancel = new AbortController();
+        const { signal } = cancel;
+        const check = { row, returning, cancel };
+        entry.handback = check;
+        const current = () =>
+            !signal.aborted &&
+            this.online &&
+            !entry.handoff &&
+            this.entries.get(entry.id) === entry;
+        try {
+            for (const wait of waits) {
+                if (wait) await delay(wait, undefined, { signal, ref: false }).catch(() => {});
+                if (!current()) return;
+                const before = check.row;
+                const wasReturning = check.returning;
+                let text: string;
+                try {
+                    text = await adbList(this.port, signal);
+                } catch (error) {
+                    if (current() && error instanceof AdbListTimeout) continue;
+                    return;
+                }
+                if (!current()) return;
+                const rows = adbRows(text).rows.filter(
+                    r => this.profiles.primary(r.serial) === entry.serial,
+                );
+                const result = originalRow(rows, row);
+                if (!result) return;
+                // A stale opaque row from the verified single-row handoff is
+                // inconclusive, not evidence of detachment. Only the existing
+                // ACK budget can fund another read, never an attach.
+                if (result.state === "unknown" && before.state === "unknown" && !wasReturning)
+                    continue;
+                if (!handoffStates.has(result.state)) return;
+                if (result.state === "detached" && wasReturning) return;
+                // Discard a stale response across a tracker transition. An old
+                // detached snapshot must not cancel a newer authorizing frame.
+                if (check.row !== before) continue;
+                if (result.state !== "detached") check.returning = true;
+                if (result.state !== "device") continue;
+                const ours = (line: string) => line.trim().split(/\s+/, 1)[0] === entry.serial;
+                const other = this.latestList.split("\n").filter(line => !ours(line));
+                this.latestList = other.concat(text.split("\n").filter(ours)).join("\n");
+                this.refresh();
+                return;
+            }
+        } finally {
+            if (entry.handback === check) entry.handback = undefined;
+        }
+    }
+    // Recomputing cached rows (Fastboot, one phone's list merge, etc.) is
+    // not a fresh tracker event for any other phone.
+    private refresh(snapshot?: string, recheck?: string) {
+        if (snapshot !== undefined) this.latestList = snapshot;
+        if (!this.online) this.excluded = undefined;
+        const { rows, claims, paths } = adbRows(this.latestList);
+        // A different serial can't borrow a transport or USB path from an
+        // unfinished export, even if its original row is missing this frame.
+        for (const { handoff } of this.entries.values()) {
+            if (!handoff) continue;
+            const owner = claims.get(`transport_id:${handoff.transport}`);
+            if (owner && owner.serial !== handoff.serial) owner.transport = 0;
+            for (const other of paths.get(`usb:${handoff.usb}`) ?? []) {
+                if (other.serial !== handoff.serial) other.transport = 0;
+            }
+        }
         const known = new Set(Array.from(this.entries.values(), d => d.serial));
         const primary = (serial: string) => this.profiles.primary(serial);
         const byDevice = new Map<string, typeof rows>();
         for (const row of rows) {
+            // A prior sibling must not become selectable via a single row,
+            // a role swap, or a different serial after the helper exits.
+            if (row.state !== "detached" && this.excluded?.has(row.transport)) row.transport = 0;
             const key = primary(row.serial);
             const group = byDevice.get(key);
             if (group) group.push(row);
@@ -460,15 +660,78 @@ export class Devices {
         }
         for (const entry of this.entries.values()) {
             const matches = byDevice.get(entry.serial) ?? [];
-            const row = matches[0];
+            const handoff = entry.handoff;
+            const pair = !entry.remote && pairedRow(matches, handoff);
+            const row = pair || matches[0];
             const previous = entry.adbRow;
             entry.adbRow = row;
             const transport = row?.transport;
             const boot = entry.remote ? [] : (boots.get(entry.serial) ?? []);
+            const check = entry.handback;
+            if (check) {
+                const tracked = originalRow(matches, check.row);
+                const stillOpaque =
+                    tracked?.state === "unknown" &&
+                    check.row.state === "unknown" &&
+                    !check.returning;
+                if (
+                    boot.length ||
+                    !this.online ||
+                    !tracked ||
+                    (!stillOpaque && !handoffStates.has(tracked.state)) ||
+                    tracked.state === "device" ||
+                    (snapshot !== undefined && tracked.state === "detached" && check.returning)
+                ) {
+                    check.cancel.abort();
+                } else if (tracked.state !== check.row.state) {
+                    check.returning = true;
+                    check.row = tracked;
+                }
+            }
+            if (handoff) {
+                // On 35.0.2 the helper tracks the exact USB transport in proto
+                // while our text tracker reads unknown. Repeated snapshots from
+                // other phones are not an attach transition. An actual gap or
+                // a return to unknown after a transition still vetoes late reads.
+                const opaque =
+                    row?.state === "unknown" &&
+                    !handoff.shadow &&
+                    (!handoff.attaching() ||
+                        (previous?.state === "unknown" && handoff.phase !== "returning"));
+                if (!this.online || !row) handoff.gap = true;
+                else if (opaque) handoff.opaque = true;
+                else if (!handoffStates.has(row.state)) handoff.gap = true;
+                // A missing single row alone is inconclusive. Check *raw*
+                // claims too, including fields invalidated by the parser.
+                const changed = handoff.shadow
+                    ? !pair
+                    : row
+                      ? matches.length !== 1 ||
+                        row.serial !== handoff.serial ||
+                        row.usb !== handoff.usb ||
+                        transport !== handoff.transport
+                      : paths.has(`usb:${handoff.usb}`) ||
+                        claims.has(`transport_id:${handoff.transport}`);
+                if (changed || boot.length) handoff.invalidate();
+                else if (snapshot !== undefined && row?.state === "detached") {
+                    // Never take over a subsequent detach by another user.
+                    if (handoff.phase === "returning") handoff.invalidate();
+                    else handoff.phase = "detached";
+                } else if (snapshot !== undefined && row) {
+                    if (handoff.attaching() && !opaque) handoff.phase = "returning";
+                    else if (
+                        handoff.phase === "detached" ||
+                        (handoff.phase === "leaving" && row.state === "device")
+                    )
+                        handoff.invalidate();
+                    else if (row.state !== "device") handoff.phase = "leaving";
+                }
+            }
             if (
                 entry.id !== recheck &&
                 !boot.length &&
-                matches.length === 1 &&
+                ((!handoff?.shadow && matches.length === 1) || !!pair) &&
+                previous?.shadow === row.shadow &&
                 row.serial === entry.serial &&
                 row.state === "device" &&
                 previous?.usb === row.usb &&
@@ -490,11 +753,12 @@ export class Devices {
             entry.android = undefined;
             entry.battery = undefined;
             entry.transport = undefined;
+            entry.enumeration = undefined;
             entry.bootSerial = undefined;
             if (
                 boot.length > 1 ||
                 (boot.length && row) ||
-                matches.length > 1 ||
+                ((handoff?.shadow || matches.length > 1) && !pair) ||
                 (row &&
                     (row.serial !== entry.serial ||
                         !Number.isSafeInteger(transport) ||
@@ -528,9 +792,18 @@ export class Devices {
                         : "offline";
                 continue;
             }
+            // T can come back while the exporter is still checking its attach.
+            // Retire the old USB route, but don't probe it in parallel. Child
+            // close calls recheckUsb and starts a completely new pair proof.
+            if (entry.handoff) {
+                entry.state = "checking";
+                continue;
+            }
             entry.transport = transport;
-            entry.state = "checking";
-            entry.model = row.model || "";
+            // A persisted grant may already have hardware. Do not advertise an
+            // offline hint, route or new model until the entire proof succeeds.
+            entry.state = pair ? "conflict" : "checking";
+            entry.model = pair ? "" : row.model || "";
             this.identify(entry, transport);
         }
         this.changed();
@@ -568,6 +841,25 @@ export class Devices {
         this.identifying++;
         void this.inspect(entry, transport).finally(() => this.identifying--);
     }
+    private async confirmPair(entry: Entry, row: AdbRow, signal: AbortSignal) {
+        const { serial, usb, transport, shadow } = row;
+        if (!usb || !shadow || !validSerial(serial)) return;
+        const aliases = new Set([serial, ...Object.values(this.profiles.get(serial)?.modes ?? {})]);
+        const rows = adbRows(await adbList(this.port, signal)).rows.filter(r =>
+            aliases.has(r.serial),
+        );
+        const active = pairedRow(rows);
+        if (
+            !active ||
+            active.serial !== serial ||
+            active.usb !== usb ||
+            active.transport !== transport ||
+            active.shadow !== shadow
+        )
+            return;
+        signal.throwIfAborted();
+        return usbEnumeration(serial, usb, aliases);
+    }
     private async inspect(entry: Entry, transport: number) {
         const inspection = new AbortController();
         entry.inspection = inspection;
@@ -576,7 +868,25 @@ export class Devices {
             entry.transport === transport &&
             this.entries.has(entry.id);
         try {
+            const row = entry.adbRow;
+            const pair = row?.shadow ? row : undefined;
+            const signal = AbortSignal.any([inspection.signal, AbortSignal.timeout(12000)]);
+            const before = pair && (await this.confirmPair(entry, pair, signal));
+            if (
+                pair &&
+                (!before || (await usbSerial(this.port, transport, signal)) !== entry.serial)
+            )
+                throw Error("USB identity not confirmed");
+            if (!current()) return;
             const features = await adb(this.port, "-t", String(transport), "features");
+            if (pair) {
+                if (before !== (await this.confirmPair(entry, pair, signal)))
+                    throw Error("USB enumeration changed");
+                signal.throwIfAborted();
+                if (!current()) return;
+                entry.enumeration = before;
+                entry.model = pair.model || "";
+            }
             if (!current()) return;
             // TCP addresses may be reassigned. Never restore a lease solely by IP.
             const hardware = entry.remote
@@ -697,7 +1007,7 @@ export class Devices {
                 [...current].some(([s, n]) => this.bootDevices.get(s) !== n)
             ) {
                 this.bootDevices = current;
-                this.refresh(this.latestList);
+                this.refresh();
             }
             await delay(failed ? 10000 : 2000);
         }
@@ -705,21 +1015,14 @@ export class Devices {
     private async watch(signal: AbortSignal) {
         while (!signal.aborted) {
             try {
-                await adb(this.port, "start-server");
+                // Only the source profile's existing-only adapter accepts this
+                // read-only check. Never try start-server on a failed check.
+                await adb(this.port, this.managedAdb ? "staff-check" : "start-server");
                 if (signal.aborted) return;
-                const stream = await this.client.createConnection("host:track-devices-l", {
-                    signal,
+                await adbList(this.port, signal, list => {
+                    this.online = true;
+                    this.refresh(list);
                 });
-                try {
-                    for (;;) {
-                        const list = await stream.readString();
-                        if (signal.aborted) return;
-                        this.online = true;
-                        this.refresh(list);
-                    }
-                } finally {
-                    await stream.dispose();
-                }
             } catch {
                 if (signal.aborted) return;
                 if (this.online) console.warn("本机 ADB 连接中断，等待恢复");

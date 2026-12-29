@@ -44,8 +44,10 @@ export function UsbNotice({ client }: { client: ClientView }) {
             <strong>{client.approved ? `${mode}客户端` : `申请 ${mode}`}</strong>
             <p>
                 {client.usbDevices && "逐台选择接入方式。切回共享后需等待 USB 归还确认。"}
-                USB 独占仅限本机设备，会暂停该机的共享、网页投屏和控制。首次连接需在手机上允许调试。
-                交出完整 ADB 接口，不限制 ADB 服务或进入引导模式的命令。Fastboot 需单独授权。
+                USB 独占仅限本机设备，会暂停该机的共享和扫码投屏。首次连接需在手机上允许调试。容器
+                ADB
+                就绪后，管理员可通过网页投屏、控制设备、使用终端和设置屏幕，操作可能影响客户端。独占会交出完整
+                ADB 接口，不限制 ADB 服务或进入引导模式的命令。Fastboot 需单独授权。
             </p>
         </>
     );
@@ -231,7 +233,7 @@ function Permissions({
         if (!change)
             return (
                 <p key={id}>
-                    {name} · ADB · Fastboot {boot ? "允许" : "未授权"}
+                    {name} · ADB · Fastboot {boot ? "仅查询和标准重启" : "未授权"}
                 </p>
             );
         const options = choices(data, d, id, client);
@@ -277,7 +279,7 @@ function Permissions({
                                 change(selectDevice(selection, id, mode, e.target.checked))
                             }
                         />
-                        另允许 Fastboot 查询和重启
+                        另允许 Fastboot 查询和标准重启
                     </label>
                 )}
             </div>

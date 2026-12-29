@@ -38,7 +38,7 @@ Examples (Windows or Linux):
 
 By default, share approved devices by real serial on 127.0.0.1. Start before local adb.
 Use a free --adb-port and the same port for adb -P. Existing ADB servers are not replaced.
-Requires Server 0.2.8+ (protocol v2). TCP is unencrypted; use a trusted isolated network.
+Use the matching Server build (protocol v2). TCP is unencrypted; use a trusted isolated network.
 Keep STAFF_DEVICE_HOME/client private and writable across restarts. Never bake keys into images.
 No prompts. Verify the client fingerprint and approve on the host.
 Use ADB_PATH (USB) and FASTBOOT_PATH (shared Fastboot TCP) to override tool paths.

@@ -1,0 +1,16 @@
+[Unit]
+Description=Staff source - Bridge with guarded USB handoff (manual start)
+Requisite=staff-source-adb.service
+After=staff-source-adb.service
+
+[Service]
+Type=exec
+Environment=HOME=%h PATH=/usr/bin:/bin
+EnvironmentFile=%h/.config/staff-source/bridge.env
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+ExecStart=/usr/bin/python3 -ISB %h/.local/opt/staff-source/linux-source/source.py bridge
+Restart=no
+KillMode=control-group
+TimeoutStopSec=120s

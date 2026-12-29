@@ -19,6 +19,8 @@ var server string
 
 const mixedControl = "mixed:control:1"
 
+// A one-shot Android operation, never a USB/IP stream or a host request.
+var webChannel = regexp.MustCompile(`^usb-web:[0-9a-f-]{36}:[0-9a-f]{32}$`)
 var sharedChannel = regexp.MustCompile(`^(adb:[0-9a-f]{32}|fastboot:[0-9a-f-]{36})$`)
 var channel = regexp.MustCompile(`^usb:([0-9a-f-]{36}):(adb|fastboot):([0-7][a-f0-9]{7})$`)
 var serialText = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,126}$`)
@@ -56,7 +58,7 @@ func header(conn net.Conn, v any) bool {
 }
 
 func verify(h hello, q string) bool {
-	if h.V != 2 || !nonce.MatchString(q) || !serialText.MatchString(h.Name) || !(h.Device == "usb:control" || h.Device == mixedControl || channel.MatchString(h.Device) || sharedChannel.MatchString(h.Device)) {
+	if h.V != 2 || !nonce.MatchString(q) || !serialText.MatchString(h.Name) || !(h.Device == "usb:control" || h.Device == mixedControl || channel.MatchString(h.Device) || sharedChannel.MatchString(h.Device) || webChannel.MatchString(h.Device)) {
 		return false
 	}
 	raw, e := base64.StdEncoding.Strict().DecodeString(h.Key)
@@ -150,7 +152,7 @@ func (w *owner) relayControl(ctx context.Context, c, r net.Conn, h hello) {
 // After the signed handshake only a mixed lease may relay a shared channel.
 // Only the administrator-configured Server speaks USB/IP
 // to VHCI, and the client cannot specify a host path or an upstream address.
-func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease) {
+func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease, regular, web chan struct{}) {
 	defer w.contain()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -180,6 +182,19 @@ func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease) {
 	if json.NewEncoder(c).Encode(q) != nil || !header(c, &h) || !verify(h, q.Challenge) {
 		return
 	}
+	// Classify only signed requests. Never queue behind a full class or
+	// evict an existing connection to admit a new one.
+	isWeb := webChannel.MatchString(h.Device)
+	slots := regular
+	if isWeb {
+		slots = web
+	}
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	default:
+		return
+	}
 	if h.Device == "usb:control" || h.Device == mixedControl {
 		if ctrl == nil {
 			w.relayControl(ctx, c, r, h)
@@ -192,6 +207,15 @@ func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease) {
 	stopControl := context.AfterFunc(ctrl, cancel)
 	defer stopControl()
 	c.SetDeadline(time.Time{})
+	if isWeb {
+		// The control lease pins both endpoints. Server consumes a single
+		// invitation; the container, not this privileged broker, runs the SDK.
+		if json.NewEncoder(r).Encode(h) == nil && w.active(ctx, ctrl) {
+			r.SetDeadline(time.Time{})
+			relay(ctx, c, r)
+		}
+		return
+	}
 	if sharedChannel.MatchString(h.Device) {
 		// No VHCI, pins or host ADB access. The Server still checks the
 		// current assignment and protocol policy for every stream.
@@ -236,15 +260,13 @@ func (w *owner) serve(parent context.Context, c *net.UnixConn, ctrl *lease) {
 		return
 	}
 	defer n.remove()
-	var ack any = t
-	if ctrl.mixed {
-		// Bind the local ADB row to the path of this enumerated, granted
-		// node. The upstream cannot choose the value of this field.
-		ack = struct {
-			target
-			USBPath string `json:"usbPath"`
-		}{t, strings.Fields(d.status)[6]}
-	}
+	// Only the local broker can attest the path of this enumerated, granted
+	// node. Do not pass through any path or capability from the upstream.
+	ack := struct {
+		target
+		USBPath string `json:"usbPath"`
+		USBWeb  int    `json:"usbWeb"`
+	}{t, strings.Fields(d.status)[6], 1}
 	if !w.active(ctx, ctrl) || json.NewEncoder(c).Encode(ack) != nil {
 		return
 	}
@@ -283,8 +305,12 @@ func (w *owner) run(parent context.Context) {
 	var tasks sync.WaitGroup
 	defer tasks.Wait()
 	defer stop()
-	// Bounded per owner: control, USB imports and shared streams together.
-	pending := make(chan struct{}, 40)
+	// Per owner, keep the original 40 slots for control, imports and shared
+	// traffic. Match the Client's web limit. The outer cap includes unsigned
+	// handshakes, from before dialing through final connection cleanup.
+	regular := make(chan struct{}, 40)
+	web := make(chan struct{}, 6)
+	pending := make(chan struct{}, cap(regular)+cap(web))
 	for ctx.Err() == nil && current(w.pidfd) {
 		w.listener.SetDeadline(time.Now().Add(300 * time.Millisecond))
 		c, e := w.listener.AcceptUnix()
@@ -304,6 +330,10 @@ func (w *owner) run(parent context.Context) {
 		// signing key can reconnect while this socket is still negotiating.
 		ctrl := w.control.Load()
 		tasks.Add(1)
-		go func() { defer tasks.Done(); defer func() { <-pending }(); w.serve(ctx, c, ctrl) }()
+		go func() {
+			defer tasks.Done()
+			defer func() { <-pending }()
+			w.serve(ctx, c, ctrl, regular, web)
+		}()
 	}
 }

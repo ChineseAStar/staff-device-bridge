@@ -4,11 +4,21 @@ import type { Socket } from "node:net";
 import {
     adbAccepted,
     adbControl,
+    legacyAdbControl,
+    type AdbPickRow,
+    adbPick,
+    pickReply,
+    matchesPick,
+    moreTargets,
+    noTarget,
+    validOfflineDetails,
+    type AdbOffline,
     type AdbTarget,
     type Hello,
     mixedControl,
     usbControl,
     usbChannel,
+    usbWebChannel,
     fastbootPrefix,
     fingerprint,
     proof,
@@ -19,11 +29,17 @@ import {
 import { validateExtensions } from "./extensions.js";
 import { Access, sameMode } from "./access.js";
 import type { Action, ClientView, DeviceView, Extensions, Grant } from "../shared/admin.js";
+import { UsbWeb } from "./usb-web.js";
 import { UsbExports } from "./usbip.js";
 import { Devices } from "./devices.js";
+import { validSerial } from "./profiles.js";
 import { serveAdbService, sharedFeatures } from "./adb/smart.js";
 
 interface Lease extends ClientView {
+    leaseRevision: string;
+    web?: UsbWeb;
+    rowHints: boolean;
+    pickRows?: AdbPickRow[];
     channels?: Map<string, { device: string; transport: number }>;
     control: Socket;
     streams: Map<Socket, { device: string; transport: number | string; close(): void }>;
@@ -31,12 +47,6 @@ interface Lease extends ClientView {
 }
 function usbIds(lease: Lease) {
     return lease.usb ? lease.devices : lease.usbDevices;
-}
-function clearBootExtensions(lease: Lease, device: string) {
-    const rules = lease.extensions[device];
-    if (!rules) return;
-    if (rules.adb.length) rules.fastboot = [];
-    else delete lease.extensions[device];
 }
 function authenticate(challenge: string, input: unknown) {
     const h = input as Hello;
@@ -76,12 +86,18 @@ export class Sessions {
         readonly devices: Devices,
         home: string,
         private readonly usbChanged?: () => void,
+        automount?: typeof import("./automount.js").inhibitAutomount,
     ) {
         // A shared-only restart must still observe interrupted USB handoffs.
-        this.usb = new UsbExports(devices, home, () => {
-            this.sync();
-            usbChanged?.();
-        });
+        this.usb = new UsbExports(
+            devices,
+            home,
+            () => {
+                this.sync();
+                usbChanged?.();
+            },
+            automount,
+        );
         this.access = new Access(devices, home);
         setInterval(() => this.sync(), 5000).unref();
     }
@@ -107,6 +123,7 @@ export class Sessions {
                 devices,
                 fastboot,
                 revision,
+                leaseRevision,
                 extensions,
             }) => ({
                 id,
@@ -121,6 +138,7 @@ export class Sessions {
                 devices,
                 fastboot,
                 revision,
+                leaseRevision,
                 extensions,
             }),
         );
@@ -195,18 +213,32 @@ export class Sessions {
             return "checking";
         return state;
     }
-    setExclusive(device: string, id: string | null) {
+    private checkLease(id: string | undefined, revision: string) {
+        const lease = id && this.leases.get(id);
+        if (!lease || !revision || lease.leaseRevision !== revision || lease.expires <= Date.now())
+            throw Error("客户端连接或临时权限已变化，请刷新后重新核对");
+        return lease;
+    }
+    // A takeover also invalidates other clients' pending confirmations for the
+    // same phone, including a release followed by a new lock for the same ID.
+    private changeExclusive(serial: string, owner?: string) {
+        if (owner) this.exclusive.set(serial, owner);
+        else this.exclusive.delete(serial);
+        for (const lease of this.leases.values()) {
+            if (this.hasPhone(lease.devices, serial)) lease.leaseRevision = randomUUID();
+        }
+    }
+    setExclusive(device: string, id: string | null, leaseRevision: string) {
         const serial = this.devices.entries.get(device)?.hardware;
         if (!serial) throw Error("设备身份未确认");
         if (id !== null && this.usbOwner(serial)) throw Error("请先移除 USB 独占分配");
         if (id !== null && this.usb.blocksHost(device)) throw Error("请先等待 USB 归还完成");
-        if (id === null) this.exclusive.delete(serial);
-        else {
-            const lease = this.leases.get(id);
-            if (!lease?.online || !this.hasPhone(lease.devices, serial))
-                throw Error("请选择已获该手机权限的在线客户端");
-            this.exclusive.set(serial, id);
-        }
+        // During the grace period the current holder may be offline. Release
+        // only that exact holder, never a replacement or a USB assignment.
+        const lease = this.checkLease(id === null ? this.exclusive.get(serial) : id, leaseRevision);
+        if (id !== null && (!lease.online || !this.hasPhone(lease.devices, serial)))
+            throw Error("请选择已获该手机权限的在线客户端");
+        this.changeExclusive(serial, id ?? undefined);
         this.sync();
     }
     private blocked(lease: Lease, id: string) {
@@ -241,25 +273,21 @@ export class Sessions {
         )
             return entry.bootSerial;
     }
-    setExtensions(client: string, device: string, rules: Extensions, usb: boolean) {
-        const lease = this.leases.get(client);
-        if (!lease?.online || usbIds(lease)?.includes(device) || !lease.devices.includes(device))
+    setExtensions(client: string, device: string, rules: Extensions, leaseRevision: string) {
+        const lease = this.checkLease(client, leaseRevision);
+        if (!lease.online || usbIds(lease)?.includes(device) || !lease.devices.includes(device))
             throw Error("请先授权在线客户端使用此设备");
         const next = validateExtensions(rules);
-        if (
-            next.fastboot.length &&
-            (!usb || !this.devices.fastboot || !lease.fastboot.includes(device))
-        )
-            throw Error("请先启用 USB 扩展并授予 Fastboot 权限");
         const old = lease.extensions[device];
-        if (next.adb.length || next.fastboot.length) lease.extensions[device] = next;
+        if (next.adb.length) lease.extensions[device] = next;
         else delete lease.extensions[device];
-        // Existing channels hold an immutable grant snapshot. Invalidate on change,
-        // including outstanding ADB streams and queued USB operations.
-        for (const stream of lease.streams.values()) {
-            if (stream.device !== device) continue;
-            const key = typeof stream.transport === "number" ? "adb" : "fastboot";
-            if (JSON.stringify(old?.[key] ?? []) !== JSON.stringify(next[key])) stream.close();
+        // Only ADB streams carry the approved ADB service list.
+        if (JSON.stringify(old?.adb ?? []) !== JSON.stringify(next.adb)) {
+            lease.leaseRevision = randomUUID();
+            for (const stream of lease.streams.values()) {
+                if (stream.device === device && typeof stream.transport === "number")
+                    stream.close();
+            }
         }
         this.sync();
     }
@@ -268,18 +296,18 @@ export class Sessions {
         for (const lease of this.leases.values()) {
             if (revoke && lease.fastboot.length) {
                 lease.fastboot = [];
+                lease.leaseRevision = randomUUID();
                 lease.revision = this.access.grant(lease.id)?.revision ?? randomUUID();
             }
-            for (const key of Object.keys(lease.extensions)) clearBootExtensions(lease, key);
         }
         this.sync();
     }
     private apply(lease: Lease, grant: Grant, usbDevices?: string[]) {
+        lease.leaseRevision = randomUUID();
         lease.usbDevices = usbDevices;
         for (const key of Object.keys(lease.extensions)) {
             if (!grant.devices.includes(key) || usbDevices?.includes(key))
                 delete lease.extensions[key];
-            else if (!grant.fastboot.includes(key)) clearBootExtensions(lease, key);
         }
         lease.devices = grant.devices;
         lease.fastboot = grant.fastboot;
@@ -405,6 +433,57 @@ export class Sessions {
             return;
         return this.usb.target(lease.id, id, lease.fastboot.includes(id));
     }
+    // Only the actual local USB record may acquire a return channel. A remote
+    // alias, a grant without a mount, or a status label is never sufficient.
+    usbWeb(id: string) {
+        const route = this.usb.webRoute(id);
+        if (!route || route.signal.aborted) return;
+        const lease = this.leases.get(route.owner);
+        if (!lease?.web || !lease.control.writable || this.usbTarget(lease, id)?.mode !== "adb")
+            return;
+        return { route, channel: lease.web };
+    }
+    private adbOffline(lease: Lease): AdbOffline[] | undefined {
+        if (!lease.rowHints) return;
+        if (!lease.online || !lease.approved || !this.devices.online) return [];
+        return lease.devices.flatMap(id => {
+            const d = this.devices.entries.get(id);
+            const row = d?.adbRow;
+            // refresh marks duplicate serial/alias, boot, USB and transport claims as
+            // conflict. Its fallback "offline" alone proves neither presence nor state.
+            if (
+                !d ||
+                d.remote ||
+                !validSerial(d.hardware) ||
+                d.hardware !== d.serial ||
+                d.bootSerial !== undefined ||
+                !row ||
+                row.serial !== d.hardware ||
+                row.shadow !== undefined ||
+                !row.usb ||
+                !Number.isSafeInteger(row.transport) ||
+                row.transport <= 0 ||
+                this.blocked(lease, id) ||
+                this.usb.blocksHost(id)
+            )
+                return [];
+            // A pinned USB row still counts while inspect awaits features for this
+            // enumeration. Use only current annotations; never promote it to a route.
+            const state = row.state;
+            const offline =
+                state === "offline" && d.state === "offline" && d.transport === undefined;
+            const checking =
+                state === "device" &&
+                d.state === "checking" &&
+                d.transport === row.transport &&
+                d.inspection?.signal.aborted === false;
+            if (!offline && !checking) return [];
+            const details = this.devices.adbDetails(d.serial, row.transport, state);
+            if (!validOfflineDetails(details) || !details.split(" ").includes(`usb:${row.usb}`))
+                return [];
+            return [{ id, serial: d.hardware, details }];
+        });
+    }
     private adbTargets(lease: Lease): AdbTarget[] | undefined {
         const channels = lease.channels;
         if (!channels) return;
@@ -437,7 +516,7 @@ export class Sessions {
             if (Date.now() >= lease.expires) this.disconnect(lease);
         for (const [serial, id] of this.exclusive) {
             const lease = this.leases.get(id);
-            if (!lease || !this.hasPhone(lease.devices, serial)) this.exclusive.delete(serial);
+            if (!lease || !this.hasPhone(lease.devices, serial)) this.changeExclusive(serial);
         }
         const assigned = new Set(
             Array.from(this.leases.values()).flatMap(l => (l.online ? l.devices : [])),
@@ -448,7 +527,7 @@ export class Sessions {
             // Cancel before publishing the USB assignment, including control
             // through a separate TCP transport for this same phone.
             if (d.web && this.usbBusy(d.id)) {
-                d.web.abort(new Error("设备正在交接 USB，网页操作已停止"));
+                d.web.cancel.abort(new Error("设备正在交接 USB，网页操作已停止"));
                 d.web = undefined;
             }
         }
@@ -462,11 +541,22 @@ export class Sessions {
         for (const lease of this.leases.values()) {
             if (!lease.online) continue;
             const usb = usbIds(lease);
+            const adb = this.adbTargets(lease);
+            const adbOffline = this.adbOffline(lease);
+            // The latest published view for just this lease, even if delivery is still in flight.
+            if (lease.rowHints)
+                lease.pickRows = [
+                    ...(adb ?? []),
+                    ...(adbOffline ?? []).map(({ details }) => ({ remote: false, details })),
+                ];
             writeMessage(lease.control, {
                 v: protocolVersion,
                 state: lease.approved ? "approved" : "pending",
-                adb: this.adbTargets(lease),
+                adb,
+                adbOffline,
                 usbFeedback: usb ? true : undefined,
+                usbClose: usb ? 1 : undefined,
+                usbWeb: usb ? 1 : undefined,
                 usb: usb?.flatMap(id => this.usbTarget(lease, id) ?? []),
                 usbDevices: lease.usbDevices,
                 devices: lease.devices.map(id => {
@@ -489,7 +579,7 @@ export class Sessions {
         const timeout = setTimeout(() => socket.destroy(), 8000);
         socket.once("close", () => clearTimeout(timeout));
         const challenge = randomBytes(32).toString("hex");
-        writeMessage(socket, { v: protocolVersion, challenge });
+        writeMessage(socket, { v: protocolVersion, challenge, adbControl });
         messages(
             socket,
             input => {
@@ -505,6 +595,14 @@ export class Sessions {
                 const usb = device === usbControl || undefined;
                 const mixed = device === mixedControl;
                 const withUsb = usb || mixed;
+                const invited = usbWebChannel.exec(device);
+                if (invited) {
+                    const active = this.usbWeb(invited[1]);
+                    if (!active || group || !prior?.online || active.channel !== prior.web)
+                        return socket.destroy();
+                    active.channel.accept(invited[1], invited[2], active.route, socket);
+                    return;
+                }
                 if (device.startsWith("usb:") && !usb) {
                     const match = usbChannel.exec(device);
                     const target = match && this.usbTarget(prior, match[1]);
@@ -512,11 +610,26 @@ export class Sessions {
                     this.usb.open(id, target, match[3], socket);
                     return;
                 }
-                if (!withUsb && device !== adbControl) {
+                const rowHints = device === adbControl;
+                if (!withUsb && device !== legacyAdbControl && !rowHints) {
+                    if (!prior?.online || prior.streams.size >= 64) return socket.destroy();
                     const boot = device.startsWith(fastbootPrefix);
-                    const channel = prior?.channels?.get(device);
+                    const pick = prior.rowHints && adbPick.exec(device);
+                    let selected = device;
+                    let index = 0;
+                    if (pick) {
+                        const rows = prior.pickRows?.filter(row => matchesPick(row, pick[2])) ?? [];
+                        if (rows.length > 1) return socket.end(pickReply(moreTargets));
+                        // A stale list can shrink from AB to A. Only a previously visible,
+                        // still-live channel can win; never substitute a new enumeration.
+                        const channel = rows[0]?.channel;
+                        if (!channel || (index = pick[1].split(",").indexOf(channel)) < 0)
+                            return socket.end(pickReply(noTarget));
+                        selected = channel;
+                    }
+                    const channel = prior.channels?.get(selected);
                     const key = boot ? device.slice(fastbootPrefix.length) : channel?.device;
-                    if (!prior || !key || prior.streams.size >= 64) return socket.destroy();
+                    if (!key) return socket.destroy();
                     const entry = this.devices.entries.get(key);
                     const transport = this.transport(prior, key);
                     if (
@@ -542,26 +655,20 @@ export class Sessions {
                         session.abort();
                         prior.streams.delete(socket);
                     });
-                    const rules = prior.extensions[key];
                     if (typeof transport === "string") {
                         if (!this.devices.fastboot) return socket.destroy();
-                        void this.devices.fastboot.serve(
-                            socket,
-                            transport,
-                            session.signal,
-                            rules?.fastboot,
-                        );
+                        void this.devices.fastboot.serve(socket, transport, session.signal);
                     } else {
                         // The challenge authenticates the client, not the assignment. Only
                         // acknowledge selection after validating this live channel and quota.
-                        socket.write(adbAccepted);
+                        socket.write(pick ? pickReply(adbAccepted, index) : adbAccepted);
                         serveAdbService(
                             socket,
                             transport,
                             this.devices.port,
                             entry.features,
                             () => !!this.devices.fastboot && prior.fastboot.includes(key),
-                            rules?.adb ?? [],
+                            prior.extensions[key]?.adb ?? [],
                             this.devices.contact(key),
                         );
                     }
@@ -581,6 +688,8 @@ export class Sessions {
                 const approved = !!member || !!prior?.approved;
                 const lease: Lease = {
                     control: socket,
+                    web: withUsb ? new UsbWeb(socket) : undefined,
+                    rowHints,
                     channels: usb ? undefined : new Map(),
                     usb,
                     usbDevices: mixed ? (member?.usbDevices ?? prior?.usbDevices ?? []) : undefined,
@@ -594,6 +703,7 @@ export class Sessions {
                     devices: grant?.devices ?? [],
                     fastboot: grant?.fastboot ?? [],
                     revision: grant?.revision ?? randomUUID(),
+                    leaseRevision: randomUUID(),
                     extensions: prior?.extensions ?? {},
                     streams: new Map(),
                     expires: approved ? Infinity : Date.now() + 300000,
@@ -630,6 +740,7 @@ export class Sessions {
                 socket.once("close", () => {
                     clearInterval(check);
                     lease.online = false;
+                    lease.leaseRevision = randomUUID();
                     lease.expires = Math.min(lease.expires, Date.now() + 120000);
                     for (const stream of lease.streams.values()) stream.close();
                     if (withUsb) {

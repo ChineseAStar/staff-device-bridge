@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import type { Socket } from "node:net";
 import { promisify } from "node:util";
 import { validSerial, type Profiles } from "./profiles.js";
-import { exchangeUsb } from "./fastboot-usb.js";
+import { exchangeUsb, usbAvailable } from "./fastboot-usb.js";
 import type { Report, Check } from "../shared/checks.js";
 
 const run = promisify(execFile);
@@ -86,20 +86,20 @@ export class Fastboot {
             ],
         };
     }
-    private async command(
-        serial: string,
-        command: string,
-        signal: AbortSignal,
-        extensions: readonly string[] = [],
-    ) {
+    private async command(serial: string, command: string, signal: AbortSignal) {
+        // A variable is one literal CLI argument, never an option or a command line.
         const variable = /^getvar:([\w.][\w.:-]*)$/.exec(command)?.[1];
-        const vendor = extensions.includes(command);
-        if (!vendor && !variable && command !== "reboot" && command !== "reboot-bootloader") {
-            return packet("FAILOnly getvar and reboot are enabled");
-        }
+        let request: string[] | Buffer;
+        if (variable) request = ["getvar", variable];
+        else if (command === "reboot") request = ["reboot"];
+        else if (command === "reboot-bootloader") request = ["reboot", "bootloader"];
+        else if (command === "reboot-fastboot") request = Buffer.from(command, "latin1");
+        else return packet("FAILOnly getvar and reboot are enabled");
         if (this.busy.has(serial)) return packet("FAILDevice busy");
         this.busy.add(serial);
         try {
+            if (Buffer.isBuffer(request) && !(await usbAvailable()))
+                return packet("FAILreboot-fastboot requires the server's optional usb module");
             // Recheck the current enumeration, not just the last polling snapshot.
             const current = await this.scan(signal);
             const identity = this.profiles.primary(serial);
@@ -110,22 +110,17 @@ export class Fastboot {
                 )
             )
                 return packet("FAILDevice not unique or absent");
-            if (vendor) {
-                // The command is an exact match from this grant. Transfer the original
-                // bytes, never translate an OEM request into host CLI arguments.
+            if (Buffer.isBuffer(request)) {
+                // The CLI's `reboot fastboot` probes the mode and waits for a new device.
+                // Send only this frame, once, with no CLI fallback on an uncertain result.
                 const result = await exchangeUsb(
                     serial,
-                    Buffer.from(command, "latin1"),
+                    request,
                     AbortSignal.any([signal, this.stopped.signal]),
                 );
                 return Buffer.concat(result.map(packet));
             }
-            const args = variable
-                ? ["getvar", variable]
-                : command === "reboot"
-                  ? ["reboot"]
-                  : ["reboot", "bootloader"];
-            const { stderr, stdout } = await this.invoke(["-s", serial, ...args], signal);
+            const { stderr, stdout } = await this.invoke(["-s", serial, ...request], signal);
             // Some Platform Tools versions report FAILED on stderr but exit with 0.
             const lines = `${stderr}\n${stdout}`.split(/\r?\n/);
             if (
@@ -159,12 +154,7 @@ export class Fastboot {
 
     // Fastboot TCP v1: FB01 followed by 64-bit big-endian length-prefixed packets.
     // Download/data phases are intentionally not implemented by this recovery bridge.
-    async serve(
-        socket: Socket,
-        serial: string,
-        signal: AbortSignal,
-        extensions: readonly string[] = [],
-    ) {
+    async serve(socket: Socket, serial: string, signal: AbortSignal) {
         socket.setTimeout(20000, () => socket.destroy());
         let ready = false;
         let buffer: Buffer = Buffer.alloc(0);
@@ -184,7 +174,7 @@ export class Fastboot {
                     if (buffer.length < size + 8) break;
                     const cmd = buffer.toString("latin1", 8, size + 8);
                     buffer = buffer.subarray(size + 8);
-                    const reply = await this.command(serial, cmd, signal, extensions);
+                    const reply = await this.command(serial, cmd, signal);
                     if (socket.destroyed) return;
                     socket.write(reply);
                 }

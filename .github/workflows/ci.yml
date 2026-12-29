@@ -12,7 +12,7 @@ permissions:
     contents: read
 jobs:
     usb-host:
-        if: inputs.package == ''
+        if: inputs.package == '' || inputs.package == 'server'
         runs-on: ubuntu-latest
         defaults:
             run:
@@ -33,7 +33,23 @@ jobs:
                   cd dist/staff-device-usb-linux-amd64
                   sha256sum -c SHA256SUMS
                   ./staff-device-usb --help
-                  test "$(./staff-device-usb --version)" = 0.2.3-preview.1
+                  test "$(./staff-device-usb --version)" = 0.3.0
+            - name: Archive the verified receiver for the Server tag
+              if: inputs.package == 'server'
+              run: |
+                  set -eo pipefail
+                  cd dist
+                  name=staff-device-usb-linux-amd64
+                  tar --sort=name --mtime=@0 --numeric-owner --owner=0 --group=0 -cf - "$name" | gzip -n > "$name.tgz"
+                  sha256sum "$name.tgz" > "$name.tgz.sha256"
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              if: inputs.package == 'server'
+              with:
+                  name: usb-host-linux-amd64
+                  path: |
+                      usb-host/dist/staff-device-usb-linux-amd64.tgz
+                      usb-host/dist/staff-device-usb-linux-amd64.tgz.sha256
+                  if-no-files-found: error
     verify:
         strategy:
             matrix:
@@ -85,7 +101,7 @@ jobs:
                           if [[ $part == client ]]; then
                               diff <(LC_ALL=C sort expected) <(LC_ALL=C sort "$part.list")
                           else
-                              printf '%s\n' package/scrcpy-LICENSE.txt package/dist/THIRD-PARTY-NOTICES.txt package/dist/web/index.html package/dist/assets/adb-probe.js package/dist/assets/usb-export.py >> expected
+                              printf '%s\n' package/scrcpy-LICENSE.txt package/dist/THIRD-PARTY-NOTICES.txt package/dist/web/index.html package/dist/assets/adb-probe.js package/dist/assets/usb-export.py package/dist/assets/gnome-guard.py >> expected
                               grep -Ex 'package/dist/assets/scrcpy-server-v[0-9.]+' "$part.list"
                               grep -E 'package/dist/web/_next/static/.+\.js$' "$part.list"
                               grep -Fvx -f expected "$part.list" | grep -Ev '^package/dist/(assets/scrcpy-server-v[0-9.]+|web/_next/static/[A-Za-z0-9_./-]+\.(js|css))$' > extra || true
@@ -113,7 +129,10 @@ jobs:
                   int main(int n, char **args) {
                       if (n < 4 || !strcmp(args[3], "start-server")) return 0;
                       if (strcmp(args[3], "-t")) return 1;
-                      if (n == 6 && !strcmp(args[5], "features")) puts("shell_v2\nvendor_private");
+                      if (n == 6 && !strcmp(args[5], "features")) {
+                          if (!strcmp(args[4], "44")) return 1; /* Keep this enumeration in checking. */
+                          puts("shell_v2\nvendor_private");
+                      }
                       return 0;
                   }
                   C
@@ -225,13 +244,13 @@ jobs:
                           return { password, token: await res.text() };
                       }
                       const { token: secret } = await signIn(server, origin, home);
-                      async function api(action) {
+                      async function api(action, status = 200) {
                           const res = await fetch(origin + (action ? '/api/action' : '/api/state'), {
                               method: action ? 'POST' : 'GET', body: JSON.stringify(action), redirect: 'error',
                               headers: { origin, authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
                           });
-                          assert.equal(res.status, 200, action?.op ?? 'state');
-                          return res.json();
+                          assert.equal(res.status, status, action?.op ?? 'state');
+                          return status === 200 ? res.json() : res.text();
                       }
                       const page = await fetch(origin, { redirect: 'error' });
                       const html = await page.text();
@@ -255,6 +274,7 @@ jobs:
                           }
                           const offer = JSON.parse(header);
                           assert.equal(offer.v, 2);
+                          assert.equal(offer.adbControl, 'adb:control:2');
                           assert.match(offer.challenge, /^[a-f0-9]{64}$/);
                           return offer.challenge;
                       }
@@ -276,6 +296,15 @@ jobs:
                       assert.equal(await text(connect(occupied, host)), 'existing service');
                       assert.equal(connections, 1);
                       assert.equal((await api()).clients.length, 0);
+
+                      // A legacy v2 challenge is incompatible, not a transient disconnect.
+                      const legacy = await listen(socket => {
+                          socket.on('error', () => socket.destroy());
+                          socket.end(JSON.stringify({ v: 2, challenge: randomBytes(32).toString('hex') }) + '\n');
+                      });
+                      const mismatch = localClient('--server', `${host}:${legacy}`);
+                      assert.equal((await once(mismatch, 'close', { signal: AbortSignal.timeout(10000) }))[0], 1);
+                      assert(mismatch.output.includes('Incompatible shared ADB Server. Use the matching Server build.'));
 
                       // USB host mode is explicit, independent and cannot take over an existing listener.
                       for (const args of [['--group', 'ci'], ['--usbip']]) {
@@ -318,14 +347,15 @@ jobs:
                               buffer = buffer.subarray(expected.length);
                           };
                       }
-                      async function service(serial, command, reply, port) {
-                          const socket = open(`host:transport:${serial}`, port);
+                      async function exchange(selection, command, reply, port) {
+                          const socket = open(selection, port);
                           const expect = reader(socket);
                           await expect('OKAY');
                           socket.write(frame(command));
                           await expect(reply);
                           return { socket, expect };
                       }
+                      const service = (serial, ...args) => exchange(`host:transport:${serial}`, ...args);
                       const shell = serial => service(serial, 'shell:getprop ro.serialno; cat', `OKAY${serial}\n`);
                       async function transport() {
                           const list = await query('host:devices-l');
@@ -373,20 +403,22 @@ jobs:
                       const one = 'CI123\tdevice\n';
                       assert.deepEqual((await assign([device.id])).clients[0].devices, [device.id]);
                       // Stale pages must not restore other devices or undo a concurrent edit.
-                      const staleEdit = await fetch(origin + '/api/action', { method: 'POST', headers: {
-                          origin, authorization: `Bearer ${secret}`, 'content-type': 'application/json',
-                      }, body: JSON.stringify({ op: 'assign', client: peer.id, devices: [other.id], revision: peer.revision }) });
-                      assert.equal(staleEdit.status, 400);
+                      await api({ op: 'assign', client: peer.id, devices: [other.id], revision: peer.revision }, 400);
                       assert.deepEqual((await api()).clients[0].devices, [device.id]);
                       await track(frame(one));
                       const first = await transport();
                       assert.equal(await query('host-usb:get-serialno'), 'OKAY' + frame('CI123'));
-                      assert.equal(await query('host:host-features'), 'OKAY0000');
+                      // CI456 is online on the host, but outside this client's selection scope.
+                      await exchange('host:transport-any', 'host:get-serialno', 'OKAY' + frame('CI123'));
+                      assert.equal(await query('host:host-features'),
+                          'OKAY' + frame('devicetracker_proto_format,server_status'));
                       assert.equal(await query('host-serial:CI123:features'), 'OKAY' + frame('shell_v2'));
                       assert.equal(await query('host:wait-for-any-device'), 'OKAYOKAY');
                       for (const cmd of ['host:kill', 'host:connect:localhost', 'host:transport:CI456',
                           'host-serial:CI456:features', 'host:transport-id:41']) assert.match(await query(cmd), /^FAIL/, cmd);
 
+                      const currentLease = async () => (await api()).clients.find(c => c.id === peer.id).leaseRevision;
+                      const initialLease = await currentLease();
                       control.destroy();
                       await track(frame(''));
                       assert.equal(await query('host:devices'), 'OKAY0000');
@@ -396,6 +428,7 @@ jobs:
                       assert.notEqual(resumedId, first);
                       const [resumed] = (await api()).clients;
                       assert(resumed.online && resumed.approved && resumed.id === peer.id);
+                      assert(initialLease && resumed.leaseRevision && resumed.leaseRevision !== initialLease);
                       assert.deepEqual(resumed.devices, [device.id]);
 
                       // Live service streams follow only their selected grant, not the whole device list.
@@ -404,13 +437,18 @@ jobs:
                       await track(frame(one + 'CI456\tdevice\n'));
 
                       // A vendor executable is ordinary shell. Only the exact service needs a grant.
-                      const extensions = services => api({ op: 'extensions', client: peer.id, device: other.id,
-                          rules: { adb: services, fastboot: [] } });
+                      const extensions = async (adb, fastboot = [], status, revision) => api({ op: 'extensions', client: peer.id,
+                          device: other.id, leaseRevision: revision ?? await currentLease(), rules: { adb, fastboot } }, status);
                       await service(other.serial, program, 'OKAYdiag\n');
                       const shortShell = await service(other.serial, quick, 'OKAY');
                       await shortShell.expect(finalFrames);
                       await service(other.serial, vendor, 'FAIL');
+                      const beforeEdit = await currentLease();
+                      assert(beforeEdit && resumed.leaseRevision !== beforeEdit);
+                      await extensions([vendor], [], 400, resumed.leaseRevision);
                       await extensions([vendor]);
+                      await extensions([], [], 400, beforeEdit);
+                      assert.equal(await extensions([], ['oem get-version'], 400), 'Fastboot 不支持厂商扩展');
                       const channel = await service(other.serial, vendor, `OKAY${other.serial}\n`);
                       await service(device.serial, vendor, 'FAIL');
                       for (const cmd of blocked) {
@@ -441,6 +479,17 @@ jobs:
                       await service(other.serial, vendor, 'FAIL');
                       assert.deepEqual(forwarded, [[other.serial, program], [other.serial, vendor]]);
 
+                      // Releasing and re-acquiring a lock, even for the same holder, retires old confirmations.
+                      const exclusive = (client, leaseRevision, status) => api({ op: 'exclusive', client,
+                          device: other.id, leaseRevision }, status);
+                      await exclusive(peer.id, await currentLease());
+                      const firstLock = await currentLease();
+                      await exclusive(null, firstLock);
+                      await exclusive(peer.id, await currentLease());
+                      await exclusive(null, firstLock, 400);
+                      assert.equal((await api()).devices.find(d => d.id === other.id).exclusive, peer.id);
+                      await exclusive(null, await currentLease());
+
                       // Don't mistake a stale detached transport for an absent phone. A conflict
                       // invalidates just this phone's channel, even if the online row comes first.
                       const beforeConflict = await shell('CI456');
@@ -461,11 +510,35 @@ jobs:
                       await wait('ambiguous channel closed', () => beforeConflict.socket.closed);
                       await report(firstRow + stale, 'detached');
                       await report(firstRow + stale + stale, 'conflict');
+
+                      // Hold a fresh enumeration in checking. Only the ADB list projects it as offline.
+                      const offline = one + 'CI456\toffline\n';
+                      await report(rows.replace('transport_id:42', 'transport_id:44'), 'checking');
+                      await track(frame(offline));
+                      const status = localClient('status', '--device', other.id, '--json');
+                      const { devices } = JSON.parse(await output(status));
+                      assert.deepEqual(devices.map(d => [d.id, d.status, d.online, d.adbOnline, d.ready]),
+                          [[other.id, 'checking', false, false, false]]);
+                      // An absent phone, even with admin state offline, contributes no ADB row.
                       await report(firstRow, 'offline');
+                      await track(frame(one));
                       await report(stale.replace('CI456', 'CIboot') + rows, 'conflict');
                       await report(firstRow + 'CI456 unauthorized transport_id:42\n', 'unauthorized');
                       await report(firstRow + 'CI456 detached transport_id:bad\n', 'conflict');
                       assert.match(await query('host:transport:CI456'), /^FAIL/);
+
+                      // A real offline row counts for selection, but cannot carry a service.
+                      await report(rows.replace('CI456 device', 'CI456 offline'), 'offline');
+                      await track(frame(offline));
+                      assert.equal(await query('host:devices'), 'OKAY' + frame(offline));
+                      const ambiguous = 'FAIL' + frame('more than one device/emulator');
+                      assert.equal(await query('host:transport-any'), ambiguous);
+                      assert.equal(await query('host:features'), ambiguous);
+                      assert.equal(await query('host:wait-for-any-device'), 'OKAY' + ambiguous);
+                      assert.equal(await query('host:transport:CI456'), 'FAIL' + frame('device offline'));
+                      await service(device.serial, 'host:features', 'OKAY' + frame('shell_v2'));
+                      (await shell(device.serial)).socket.destroy();
+                      // Reinspection has the same short offline row; the next change must be online.
                       await report(rows, 'device');
                       await track(frame(one + 'CI456\tdevice\n'));
                       const removed = await shell('CI456');
@@ -506,9 +579,19 @@ jobs:
                       assert.equal(await query('host:devices'), 'OKAY0000');
                       await assign([device.id]);
                       await track(frame(one));
-                      assert.notEqual(await transport(), resumedId);
-                      assert.match(await query(`host:transport-id:${resumedId}`), /^FAIL/);
-                      assert.match(await query(`host-transport-id:${resumedId}:wait-for-any-device`), /^FAIL/);
+                      const currentId = await transport();
+                      assert.notEqual(currentId, resumedId);
+                      assert.equal(await query(`host:transport-id:${resumedId}`), 'FAIL' + frame('device not found'));
+                      // Unlike selection, a retired ID wait stays pending until the caller cancels.
+                      const retired = open(`host-transport-id:${resumedId}:wait-for-any-device`);
+                      let reply = '';
+                      retired.on('data', chunk => reply += chunk);
+                      await wait('retired wait acknowledged', () => reply.length >= 4);
+                      assert.equal(await query(`host-transport-id:${currentId}:wait-for-any-device`), 'OKAYOKAY');
+                      assert(retired.readable);
+                      retired.end();
+                      await once(retired, 'close', { signal: AbortSignal.timeout(5000) });
+                      assert.equal(reply, 'OKAY');
                       assert.equal((await api({ op: 'revoke', client: peer.id })).clients.length, 0);
                       assert.equal((await closed)[0], 0);
                       assert(client.output.includes('Access revoked'));

@@ -7,6 +7,7 @@ export interface ModeSerials {
 }
 export interface Extensions {
     adb: string[];
+    // Kept empty for compatibility. Fastboot is granted separately.
     fastboot: string[];
 }
 
@@ -26,18 +27,28 @@ export type ScreenState = {
     managed?: boolean;
     timeoutMs?: number | null;
     timeoutManaged?: boolean;
+    // Transient revisions, one per setting. Restore only the confirmed backup.
+    stayBackup?: string;
+    timeoutBackup?: string;
+    batch?: string;
 };
 export const usbReturnLabels = {
     pending: "正在归还，等待本机 ADB Shell",
+    acknowledged: "接回请求已确认，但本机 ADB 仍为 detached，USB 接口已被占用",
     busy: "归还时 ADB 仍为 detached，USB 接口已被占用",
     interrupted: "物理 USB 写入未确认，已停止自动接回 ADB，请检查该设备的 USB 连接",
-    storage: "无法清除 USB 交接记录，请检查配置目录中的记录和写入权限",
+    storage: "USB 交接记录创建或清理失败，请检查配置目录和写入权限",
     detached: "归还时 USB 接口空闲，但本机 ADB 仍为 detached",
     unconfirmed: "本机 ADB 归还未确认，请检查该设备的 USB 连接和授权",
 };
 export interface DeviceView {
     usbBusy?: boolean;
+    // Identifies one ready USB ADB session and device generation, not a credential.
+    usbWeb?: string;
+    // Ephemeral host ADB web route, independent of the stable device ID.
+    hostWeb?: string;
     usbReturn?: keyof typeof usbReturnLabels;
+    detachedSibling?: boolean;
     screen?: ScreenState;
     connection?: ConnectionInfo;
     id: string;
@@ -81,6 +92,8 @@ export interface GroupView extends GrantSnapshot {
     name: string;
 }
 export interface ClientView extends GrantSnapshot {
+    // Temporary permissions belong to a live lease, not the saved assignment.
+    leaseRevision?: string;
     usb?: boolean;
     usbDevices?: string[];
     group?: string;
@@ -117,6 +130,7 @@ export type MobileAccess = {
     invite?: string;
 };
 export type MobileView = {
+    hostWeb?: string;
     device: string;
     name: string;
     online: boolean;
@@ -139,7 +153,6 @@ export interface Dashboard {
     mirror: boolean;
     adbOnline: boolean;
     fastbootEnabled: boolean;
-    usbAvailable: boolean;
     usbEnabled: boolean;
     tools: ToolsView;
     devices: DeviceView[];
@@ -152,7 +165,14 @@ export type ScreenChange =
     { action: "stay" | "restore" } | { action: "timeout"; timeoutMs: number | null };
 export type Action =
     | { op: "createGroup"; group: string; devices: string[]; fastboot: string[] }
-    | ({ op: "screen"; device: string } & ScreenChange)
+    | ({
+          op: "screen";
+          backup?: string;
+          batch?: string;
+          device: string;
+          usbWeb?: string;
+          hostWeb?: string;
+      } & ScreenChange)
     | { op: "management"; password: string; currentPassword: string }
     | { op: "connection"; devices: string[]; policy: Partial<ConnectionPolicy> }
     | { op: "ping"; device: string }
@@ -170,7 +190,7 @@ export type Action =
       }
     | { op: "group"; group: string; revision: string; devices: string[]; fastboot: string[] }
     | { op: "deleteGroup"; group: string; revision: string }
-    | { op: "exclusive"; device: string; client: string | null }
+    | { op: "exclusive"; device: string; client: string | null; leaseRevision: string }
     | {
           op: "assign";
           revision: string;
@@ -185,7 +205,7 @@ export type Action =
     | { op: "profile"; device: string; alias: string; note: string }
     | { op: "identity"; device: string; serial: string; modes: ModeSerials | null }
     | { op: "check"; device: string }
-    | { op: "extensions"; device: string; client: string; rules: Extensions }
+    | { op: "extensions"; device: string; client: string; leaseRevision: string; rules: Extensions }
     | { op: "configure"; config: ToolConfig }
     | { op: "add"; address: string }
     | { op: "forget"; device: string };

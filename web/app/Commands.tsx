@@ -125,8 +125,9 @@ export function ConnectionOptions({
                 <small>
                     仅适用于已安装并启动 staff-device-usb 的受支持 Linux Docker
                     宿主机。地址须与宿主服务配置完全一致。容器内须有原版 adb 和空闲端口；请单独保留
-                    Android 调试密钥。独占期间该机的共享、网页投屏和终端暂停。 宿主也用 ADB 或
-                    Fastboot 时请先看「常用命令 → Docker 宿主机」的隔离说明。
+                    Android 调试密钥。独占期间暂停该机的共享和扫码投屏，容器 ADB
+                    就绪后可在管理页操作。宿主也用 ADB 或 Fastboot 时请先看「常用命令 → Docker
+                    宿主机」的隔离说明。
                 </small>
             )}
             {mixed && (
@@ -172,7 +173,7 @@ export function ConnectionOptions({
                 </label>
             </div>
             <small>
-                Client {clientVersion} 尚未发布，请使用与 Server 同批构建的版本。
+                请使用配套的 Client {clientVersion}，升级时先停止旧版客户端。
                 仅限可信隔离网络，传输不加密。每个新身份都需核对指纹并审批。
             </small>
         </>
@@ -382,7 +383,7 @@ export function Commands(props: CommandProps) {
             <h2>服务端 · 在接手机的电脑执行</h2>
             <article>
                 <small>
-                    请先安装配套的本地 Server 包。启动示例使用当前地址和端口，请勿重复启动。PM2
+                    请使用配套的 Server。以下是通用示例，受管服务请沿用原启动配置，勿重复启动。PM2
                     示例仅适用于已托管且命名为 staff-device 的进程。
                 </small>
                 <Command

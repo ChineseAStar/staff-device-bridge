@@ -14,6 +14,7 @@ import {
     messages,
     usbControl,
     usbChannel,
+    usbWebChannel,
     writeMessage,
     type Challenge,
     type Hello,
@@ -54,7 +55,7 @@ async function relay(
     const hello = (await header(local)) as Hello;
     const channel = hello?.device;
     if (typeof channel !== "string" || hello.group !== undefined) return;
-    if (channel === usbControl) {
+    if (channel === usbControl || usbWebChannel.test(channel)) {
         local.setTimeout(0);
         writeMessage(remote, hello);
         local.pipe(remote);
@@ -75,9 +76,10 @@ async function relay(
         !/^[\w.-]{1,126}$/.test(serial)
     )
         return;
-    await importUsb(remote, match[3], serial, mode, directory, uid, signal, () => {
+    await importUsb(remote, match[3], serial, mode, directory, uid, signal, usbPath => {
         local.setTimeout(0);
-        writeMessage(local, { id, mode, serial });
+        const ack = { id, mode, serial, usbPath, usbWeb: 1 };
+        writeMessage(local, ack);
     });
 }
 

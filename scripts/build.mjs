@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmod, copyFile, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import { resolve } from "node:path";
 import { build } from "esbuild";
 import scrcpy from "../server/scrcpy.json" with { type: "json" };
@@ -27,6 +28,44 @@ async function bundleScrcpy() {
         throw Error(`SHA256 mismatch for ${filename}`);
     await mkdir(resolve(out, "assets"), { recursive: true });
     await writeFile(resolve(out, "assets", filename), data);
+}
+
+async function addLicense(licenses, name, path) {
+    const text = (await readFile(path, "utf8")).trim();
+    if (!licenses.has(text)) licenses.set(text, []);
+    licenses.get(text).push(name);
+}
+
+async function clientNotices({ inputs, imports }) {
+    for (const { path } of imports) {
+        if (!isBuiltin(path)) throw Error(`Unexpected Client runtime dependency: ${path}`);
+    }
+
+    // Only count packages that survived tree shaking, using the exact installed copies.
+    const packages = new Map();
+    for (const [file, { bytesInOutput }] of Object.entries(inputs)) {
+        if (!bytesInOutput) continue;
+        const match = file.replaceAll("\\", "/").match(/^.*node_modules\/((?:@[^/]+\/)?[^/]+)\//);
+        if (!match) continue;
+        const name = match[1];
+        if (!name.startsWith("@yume-chan/")) throw Error(`Unexpected Client package: ${name}`);
+        packages.set(resolve(root, match[0]), name);
+    }
+    const licenses = new Map();
+    for (const [dir, name] of packages) {
+        await addLicense(licenses, name, resolve(dir, "LICENSE"));
+        if (name === "@yume-chan/scrcpy")
+            await addLicense(
+                licenses,
+                "scrcpy (via @yume-chan/scrcpy)",
+                resolve(dir, "scrcpy.LICENSE"),
+            );
+    }
+    let notices = "";
+    for (const [text, names] of licenses) {
+        notices += `\n/*!\n${names.join(", ")}\n\n${text.replaceAll("*/", "*\\/")}\n*/\n`;
+    }
+    return notices;
 }
 
 async function bundleWeb() {
@@ -61,9 +100,7 @@ async function bundleWeb() {
         const filename =
             { next: "license.md", "styled-jsx": "license.md", "yuv-buffer": "COPYING" }[name] ??
             "LICENSE";
-        const text = (await readFile(resolve(root, "node_modules", name, filename), "utf8")).trim();
-        if (!licenses.has(text)) licenses.set(text, []);
-        licenses.get(text).push(name);
+        await addLicense(licenses, name, resolve(root, "node_modules", name, filename));
     }
     // qrcode.react includes the MIT-licensed TypeScript QR generator in its bundle.
     const react = await readFile(resolve(root, "node_modules/react/LICENSE"), "utf8");
@@ -77,23 +114,35 @@ async function bundleWeb() {
 await rm(out, { recursive: true, force: true });
 await copyFile(resolve(root, "LICENSE"), resolve(workspace, "LICENSE"));
 const outfile = resolve(out, "main.js");
-await build({
+const { metafile, outputFiles } = await build({
     absWorkingDir: root,
     entryPoints: [target === "server" ? "server/main.ts" : "packages/client/src/main.ts"],
     bundle: true,
     platform: "node",
-    packages: "external",
+    packages: target === "server" ? "external" : "bundle",
+    external: ["ws"], // Server installs ws; clientNotices rejects it for Client.
+    metafile: target === "client",
+    write: target === "server",
     target: "node24",
     format: "esm",
     outfile,
 });
+if (target === "client") {
+    const notices = await clientNotices(Object.values(metafile.outputs)[0]);
+    await mkdir(out, { recursive: true });
+    await writeFile(outfile, outputFiles[0].text + notices);
+}
 await chmod(outfile, 0o755);
 if (target === "server") {
     await Promise.all([
         bundleWeb(),
         bundleScrcpy(),
         mkdir(resolve(out, "assets"), { recursive: true }).then(() =>
-            copyFile(resolve(root, "server/usb-export.py"), resolve(out, "assets/usb-export.py")),
+            Promise.all(
+                ["usb-export.py", "gnome-guard.py"].map(file =>
+                    copyFile(resolve(root, "server", file), resolve(out, "assets", file)),
+                ),
+            ),
         ),
         build({
             absWorkingDir: root,

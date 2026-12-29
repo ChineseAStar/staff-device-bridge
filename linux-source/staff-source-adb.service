@@ -1,0 +1,15 @@
+[Unit]
+Description=Staff source - pinned local ADB (manual start)
+
+[Service]
+Type=exec
+Environment=HOME=%h PATH=/usr/bin:/bin ADB_LIBUSB=1 ADB_MDNS_AUTO_CONNECT=0
+UnsetEnvironment=ADB_SERVER_SOCKET ANDROID_ADB_SERVER_ADDRESS ANDROID_ADB_SERVER_PORT ANDROID_SERIAL ADB_VENDOR_KEYS ANDROID_USER_HOME ANDROID_SDK_HOME ADB_TRACE
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+ExecStartPre=/usr/bin/python3 -ISB %h/.local/opt/staff-source/linux-source/source.py prepare 5
+ExecStart=%h/Android/Sdk/platform-tools/adb -L tcp:5037 nodaemon server
+Restart=no
+TimeoutStartSec=30s
+TimeoutStopSec=30s

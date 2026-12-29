@@ -114,7 +114,7 @@ function Independent({
                             change(selectDevice(selection, d.id, mode, e.target.checked))
                         }
                     />
-                    另允许 Fastboot 查询和重启
+                    另允许 Fastboot 查询和标准重启
                 </label>
             )}
             <div className="actions">
@@ -152,22 +152,25 @@ function Permissions({
         here &&
         client.online &&
         client.approved &&
+        client.leaseRevision &&
         !usesUsb(client, d.id) && (
-            <Extensions
-                key={`${client.id}:${client.fastboot.includes(d.id)}:${JSON.stringify(client.extensions?.[d.id])}`}
-                d={d}
-                owner={client}
-                usbAvailable={data.usbAvailable && data.fastbootEnabled}
-                submit={submit}
-            />
+            <Extensions key={client.leaseRevision} d={d} owner={client} submit={submit} />
         );
-    function exclusive(target: ClientView) {
+    function exclusive(target: ClientView, release = false) {
+        const { leaseRevision } = target;
+        if (!leaseRevision) return;
         if (
+            release ||
             confirm(
                 `让 ${instance(target)} 临时独占这台手机？所有入口的其他实例将暂停访问，不会撤销授权。`,
             )
         )
-            void submit({ op: "exclusive", device: d.id, client: target.id });
+            void submit({
+                op: "exclusive",
+                device: d.id,
+                client: release ? null : target.id,
+                leaseRevision,
+            });
     }
     function revokeMember(target: ClientView) {
         if (
@@ -205,16 +208,11 @@ function Permissions({
                                 {d.exclusive && d.exclusive !== c.id && " · 独占期间暂停"}
                             </small>
                             {!usbBusy &&
+                                c.leaseRevision &&
                                 !c.usb &&
                                 !usesUsb(c, d.id) &&
                                 (d.exclusive === c.id ? (
-                                    <button
-                                        onClick={() =>
-                                            submit({ op: "exclusive", device: d.id, client: null })
-                                        }
-                                    >
-                                        解除独占
-                                    </button>
+                                    <button onClick={() => exclusive(c, true)}>解除独占</button>
                                 ) : (
                                     c.online &&
                                     c.approved && (
@@ -282,6 +280,14 @@ function Permissions({
         </section>
     );
 }
+// A busy remote entry can still look online. Only the actual USB ADB entry may opt in.
+export function webTarget(d: DeviceView, limited = false) {
+    if (d.state === "device" && !d.usbBusy && d.hostWeb)
+        return { device: d.id, hostWeb: d.hostWeb };
+    if (!limited && !d.remote && d.state === "usb" && d.usbMode === "adb" && d.usbWeb)
+        return { device: d.id, usbWeb: d.usbWeb };
+}
+
 type Selection = { ids: Set<string>; select: (ids: Set<string>) => void };
 export default function Device({ d, data, submit, batch }: Props & { batch?: Selection }) {
     // The same phone may be assigned through a different USB or remote entry.
@@ -291,22 +297,31 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
     const assigned = !!d.allocated || occupants.length > 0;
     const exclusive = data.clients.find(c => c.id === d.exclusive);
     const [view, setView] = useState<"view" | "control">();
+    const [openedFor, remember] = useState<string>();
     const [expanded, expand] = useState(false);
     const [editing, edit] = useState(false);
     const [changing, setChanging] = useState(false);
-    const [sleep, toggleSleep] = useState(false);
+    const [sleepFor, toggleSleep] = useState<string>();
+    const target = webTarget(d, data.limited);
+    const generation = target?.hostWeb ?? target?.usbWeb;
+    const sleep = !!sleepFor && sleepFor === generation;
     async function screen(change: ScreenChange) {
-        if (!confirm(`${describe(change)}。将修改手机系统设置，是否继续？`)) return;
+        if (!target || !confirm(`${describe(change)}。将修改手机系统设置，是否继续？`)) return;
         setChanging(true);
         try {
-            await submit({ op: "screen", device: d.id, ...change });
+            const backup =
+                change.action === "restore"
+                    ? d.screen?.stayBackup
+                    : change.action === "timeout" && change.timeoutMs === null
+                      ? d.screen?.timeoutBackup
+                      : undefined;
+            await submit({ op: "screen", ...target, ...change, backup });
         } finally {
             setChanging(false);
         }
     }
     const usbBusy = !!d.usbBusy || d.state === "usb";
-    const active = d.state === "device" && !usbBusy;
-    const canMirror = data.mirror && active;
+    const canMirror = data.mirror && !!target;
     const control = view === "control";
     const busy = d.controlled && !control;
     let access = assigned ? "已分配" : "未分配";
@@ -315,16 +330,18 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
     if (usbBusy && exclusive && (usesUsb(exclusive, d.id) || !exclusive.devices.includes(d.id)))
         access = `USB 独占 · ${exclusive.name} · ${exclusive.id.slice(0, 8)}`;
     function open(mode?: "view" | "control") {
+        remember(mode && generation);
         setView(mode);
         if (!mode) expand(false);
     }
     // Losing the transport must still close the mirror without discarding remote edits.
-    if (view && !canMirror) open();
+    if (view && (!canMirror || openedFor !== generation)) open();
+    if (sleepFor && (!sleep || data.limited || control)) toggleSleep(undefined);
     return (
         <article className={"phone" + (expanded ? " expanded" : "")}>
             <div className="row">
                 <strong>{d.alias || d.model || "Android"}</strong>
-                <span className={active || d.state === "usb" ? "tag ok" : "tag"}>
+                <span className={target ? "tag ok" : "tag"}>
                     {labels[d.state]}
                     {d.usbMode && (d.usbMode === "adb" ? " · ADB" : " · Fastboot")}
                 </span>
@@ -374,11 +391,17 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                     <span>{access}</span>
                     {exclusive && !usbBusy && <span>临时独占 · {exclusive.name}</span>}
                     {d.paused && <span>已暂停远程访问</span>}
+                    {d.state === "device" && d.detachedSibling && (
+                        <span>本机 ADB 仍有旧分离记录，仅使用已核验的在线连接</span>
+                    )}
                     {d.usbReturn && <span>{usbReturnLabels[d.usbReturn]}</span>}
-                    {d.usbMode && (
+                    {d.usbMode && (d.usbStatus || !target) && (
                         <span>
                             {d.usbStatus ? usbStatusLabels[d.usbStatus] : "等待容器确认挂载"}
                         </span>
+                    )}
+                    {usbBusy && !data.limited && (
+                        <span>{target ? "管理页可操作" : "当前入口暂不可操作"}</span>
                     )}
                     {!usbBusy && d.readiness && <span>{readinessLabels[d.readiness]}</span>}
                     {d.bootSerial && d.serial !== d.bootSerial && (
@@ -413,7 +436,7 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                     </button>
                 )}
             </div>
-            {active && !expanded && !data.limited && (
+            {target && !expanded && !data.limited && (
                 <div className="actions">
                     {!control && (
                         <>
@@ -425,15 +448,18 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                             >
                                 {d.screen?.managed ? "恢复原常亮设置" : "充电常亮"}
                             </button>
-                            <button aria-expanded={sleep} onClick={() => toggleSleep(!sleep)}>
+                            <button
+                                aria-expanded={sleep}
+                                onClick={() => toggleSleep(sleep ? undefined : generation)}
+                            >
                                 自动休眠
                             </button>
                         </>
                     )}
-                    <Terminal d={d} />
+                    <Terminal key={generation} d={d} usbWeb={target.usbWeb} />
                 </div>
             )}
-            {sleep && active && !expanded && !control && !data.limited && (
+            {sleep && target && !expanded && !control && !data.limited && (
                 <ScreenTimeout
                     busy={!!busy || changing}
                     managed={!!d.screen?.timeoutManaged}
@@ -447,7 +473,13 @@ export default function Device({ d, data, submit, batch }: Props & { batch?: Sel
                             ? "控制模式 · 点击、滑动或长按画面"
                             : "只读模式 · 不会发送触摸操作"}
                     </div>
-                    <Mirror key={view} id={d.id} control={control} />
+                    <Mirror
+                        key={view}
+                        id={d.id}
+                        control={control}
+                        usbWeb={target?.usbWeb}
+                        hostWeb={target?.hostWeb}
+                    />
                 </div>
             )}
             {editing && !expanded && (

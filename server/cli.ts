@@ -22,6 +22,7 @@ const usage = `Usage: staff-device-server [options]
   --fastboot-path FILE Host fastboot executable (FASTBOOT_PATH)
   --scrcpy-server-path FILE  Android server file (SCRCPY_SERVER_PATH)
   --usbip              Enable experimental Linux USB interface handoff (Python 3, libusb ADB)
+  --gnome-automount-guard  Require GNOME session protection for USB handoffs (--usbip)
   --list-interfaces    List local IPv4 addresses and exit
   -h, --help           Show this help
   -v, --version        Show version
@@ -45,6 +46,7 @@ export function serverOptions() {
                 "fastboot-path": { type: "string" },
                 "scrcpy-server-path": { type: "string" },
                 usbip: { type: "boolean" },
+                "gnome-automount-guard": { type: "boolean" },
                 "list-interfaces": { type: "boolean" },
                 help: { type: "boolean", short: "h" },
                 version: { type: "boolean", short: "v" },
@@ -75,7 +77,14 @@ export function serverOptions() {
         const adbPort = portNumber(process.env.ANDROID_ADB_SERVER_PORT, 5037);
         if (web === adbPort) throw Error("--web-port and --adb-port must differ");
         if (process.env.DEVICE_PORT !== undefined) portNumber(process.env.DEVICE_PORT, 9528);
+        const automountGuard = !!values["gnome-automount-guard"];
+        if (
+            automountGuard &&
+            (!values.usbip || process.platform !== "linux" || process.env.WSL_DISTRO_NAME)
+        )
+            throw Error("--gnome-automount-guard requires --usbip on native Linux");
         return {
+            automountGuard,
             home,
             web,
             adbPort,

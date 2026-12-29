@@ -5,7 +5,12 @@ import Mirror, { BrowserCheck } from "./Mirror";
 export default function Mobile() {
     const [data, set] = useState<MobileView>();
     const [error, fail] = useState("");
-    const [view, show] = useState<"view" | "control">();
+    const [opened, show] = useState<{ mode: "view" | "control"; generation: string }>();
+    const view =
+        data?.online && opened && opened.generation === data.hostWeb ? opened.mode : undefined;
+    function open(mode: "view" | "control") {
+        if (data?.online && data.hostWeb) show({ mode, generation: data.hostWeb });
+    }
     useEffect(() => {
         let stopped = false;
         let timer: number;
@@ -35,7 +40,7 @@ export default function Mobile() {
                 const state: MobileView = await response.json();
                 if (stopped) return;
                 set(state);
-                if (!state.online) show(undefined);
+                if (!state.online || !state.hostWeb) show(undefined);
                 timer = window.setTimeout(poll, 2000);
             } catch (e) {
                 if (!stopped) {
@@ -61,15 +66,15 @@ export default function Mobile() {
                         <strong>{data.name}</strong>
                         <span className="tag">{data.control ? "可控制" : "只读"}</span>
                     </div>
-                    {!data.online ? (
+                    {!data.online || !data.hostWeb ? (
                         <p>设备离线或投屏不可用</p>
                     ) : (
                         <div className="actions">
                             {view !== "view" && (
-                                <button onClick={() => show("view")}>只读投屏</button>
+                                <button onClick={() => open("view")}>只读投屏</button>
                             )}
                             {data.control && view !== "control" && (
-                                <button disabled={data.controlled} onClick={() => show("control")}>
+                                <button disabled={data.controlled} onClick={() => open("control")}>
                                     {data.controlled ? "其他页面控制中" : "控制设备"}
                                 </button>
                             )}
@@ -86,6 +91,7 @@ export default function Mobile() {
                                 key={view}
                                 mobile
                                 id={data.device}
+                                hostWeb={data.hostWeb}
                                 control={view === "control"}
                             />
                         </div>

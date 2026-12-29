@@ -11,12 +11,7 @@ const shortcuts = [
 ];
 type Result = { output: string; exit: number; elapsed: number };
 
-export default function Terminal({ d }: { d: DeviceView }) {
-    if (d.state !== "device") return null;
-    return <ShellDialog key={d.id} d={d} />;
-}
-
-function ShellDialog({ d }: { d: DeviceView }) {
+export default function Terminal({ d, usbWeb }: { d: DeviceView; usbWeb?: string }) {
     const panel = useRef<HTMLDialogElement>(null);
     const input = useRef<HTMLInputElement>(null);
     const output = useRef<HTMLTextAreaElement>(null);
@@ -75,12 +70,12 @@ function ShellDialog({ d }: { d: DeviceView }) {
             const response = await fetch("/api/shell", {
                 method: "POST",
                 headers: { ...adminHeaders(), "Content-Type": "application/json" },
-                body: JSON.stringify({ device: d.id, command }),
+                body: JSON.stringify({ device: d.id, command, usbWeb, hostWeb: d.hostWeb }),
                 redirect: "error",
                 signal,
             });
             if (!response.ok) {
-                fail((await response.text()) || "Shell 请求失败");
+                fail((await response.text()) || "未收到退出码，请先核对手机状态。");
                 return;
             }
             const data: Result = await response.json();
@@ -95,7 +90,7 @@ function ShellDialog({ d }: { d: DeviceView }) {
         } catch {
             if (signal.reason === "timeout") fail("请求超时，手机上的命令可能仍在运行。");
             else if (signal.aborted) fail("已停止请求，手机上的命令可能仍在运行。");
-            else fail("未收到有效响应，请检查管理连接和手机状态。");
+            else fail("未收到有效响应，命令可能已执行，请先核对手机状态。");
         } finally {
             clearTimeout(timer);
             active.current = null;

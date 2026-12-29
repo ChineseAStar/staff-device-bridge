@@ -136,10 +136,14 @@ export default function Mirror({
     id,
     control,
     mobile = false,
+    usbWeb,
+    hostWeb,
 }: {
     id: string;
     control: boolean;
     mobile?: boolean;
+    usbWeb?: string;
+    hostWeb?: string;
 }) {
     const channel = useRef<WebSocket | null>(null);
     const [generation, retry] = useState(0);
@@ -175,6 +179,8 @@ export default function Mirror({
             url.protocol = "ws:";
             if (mode === "software") url.searchParams.set("decoder", mode);
             url.searchParams.set("id", id);
+            if (!mobile && usbWeb) url.searchParams.set("usbWeb", usbWeb);
+            if (hostWeb) url.searchParams.set("hostWeb", hostWeb);
             url.searchParams.set("control", control ? "1" : "0");
             function firstFrame() {
                 if (ready || signal.aborted) return;
@@ -182,6 +188,7 @@ export default function Mirror({
                 window.clearTimeout(timeout);
                 setStatus("");
                 if (control) {
+                    channel.current = socket;
                     controls(canvas, socket, signal);
                 }
             }
@@ -220,7 +227,6 @@ export default function Mirror({
             const socket = new WebSocket(url, (mobile ? "mobile." : "admin.") + token);
             ws = socket;
             socket.binaryType = "arraybuffer";
-            if (control) channel.current = socket;
             socket.onclose = event => stop(event.reason || "预览已断开");
             socket.onerror = () => stop("预览连接失败，请检查管理会话和设备状态");
 
@@ -243,7 +249,7 @@ export default function Mirror({
         setStatus("正在连接预览…");
         void start().catch(() => stop("无法初始化预览"));
         return () => stop();
-    }, [id, control, mobile, generation]);
+    }, [id, control, mobile, usbWeb, hostWeb, generation]);
     function navigation(key: string) {
         if (channel.current?.readyState === WebSocket.OPEN)
             channel.current.send(JSON.stringify({ type: "key", key }));

@@ -27,6 +27,7 @@ async function request(port: number, transport: number, signal: AbortSignal, ser
     try {
         send(`host:transport-id:${transport}`);
         if ((await read(4)).toString() !== "OKAY") return;
+        signal.throwIfAborted();
         send(service);
         if (service !== "sync:") {
             const response = (await read(Infinity)).toString();
@@ -47,6 +48,11 @@ async function request(port: number, transport: number, signal: AbortSignal, ser
     } finally {
         socket.destroy();
     }
+}
+
+// An exact response on an already selected transport; never fall back to -s.
+export function usbSerial(port: number, transport: number, signal: AbortSignal) {
+    return request(port, transport, signal, "exec:getprop ro.serialno");
 }
 
 // Separate short-lived service on the pinned transport, never an existing interactive shell.

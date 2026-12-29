@@ -4,18 +4,18 @@ A standalone Node.js 24+ client for [Staff Device Bridge](https://github.com/Chi
 
 **Use only on a trusted, isolated network. Never expose the bridge directly to the public internet.** There is no server authentication or transport encryption. Anyone on the network path can read or alter admin passwords, tokens, device commands and screen streams.
 
-**Client 0.2.3 and Server 0.2.8 are not published yet.** Upgrade both ends together using verified local packages from the same build, not npm’s `latest`. The device service still uses TCP protocol v2, but the new shared connection requires a matching Server. Existing approvals carry over with the original keys and settings.
+**Upgrade Server and Client together to 0.3.0.** Shared ADB no longer uses the control channel from Client 0.2.2. That client cannot connect to Server 0.3.0, and Client 0.3.0 rejects Server 0.2.6 because its TCP v2 challenge lacks `adb:control:2`. Stop the old clients, upgrade Server, then start matching clients. Preserve the original settings and each environment’s own identity. Use exact versions, not `latest`.
 
 ## Shared ADB by serial
 
-Install the verified local package in the test environment. Check its checksum against a trusted `SHA256SUMS` first. Use `--help` / `-h` or `--version` / `-v` without starting a client.
+Install the matching Client in the test environment. For offline use, first verify the local package against a trusted checksum. Use `--help` / `-h` or `--version` / `-v` without starting a client.
 
 ```sh
-npm install -g --offline ./staff-device-client-0.2.3.tgz
+npm install -g staff-device-client@0.3.0
 staff-device-client --version
 ```
 
-To run without a global install, replace `staff-device-client` in the examples with `npx --offline -y --package ./staff-device-client-0.2.3.tgz staff-device-client` from the package directory.
+To run without a global install, replace `staff-device-client` in the examples with `npx --offline -y --package ./staff-device-client-0.3.0.tgz staff-device-client` from the package directory.
 
 Start **once per environment, before adb or tools that start an ADB daemon**. Replace `HOST` with the reachable phone host address (`HOST:PORT` for a non-default device port; default 9528). Choose one:
 
@@ -29,18 +29,34 @@ staff-device-client -d --server HOST --group mobile-qa
 
 Client listens only on `127.0.0.1` for local ADB requests. Leave the default port **5037** free. If it is in use, Client refuses to start without stopping the existing service. Do not publish this port. For another free port, add e.g. `--adb-port 5038` to launch, `status`, `logs`, `wait-ready` and `stop`, and use `adb -P 5038` for every ADB command. Alternatively set `ANDROID_ADB_SERVER_PORT` consistently for the client and all callers. Keep this separate from the phone host's ADB server.
 
-Have the operator compare the full client SHA256 fingerprint from startup with the request in the console and review the group and device permissions before approval. Then run the following in the same environment, replacing `SERIAL` with the exact serial in the first column:
+Have the operator compare the full SHA256 fingerprint with the console request and review the group and devices before approval. **If only A is assigned to you and it is online, omit `-s` by default.** Phones assigned only to other clients are invisible and do not affect selection.
 
 ```sh
 adb devices -l
-adb -s SERIAL get-state
-adb -s SERIAL shell echo ok
-adb -s SERIAL shell pm path android
+adb get-state
+adb shell echo ok
+staff-device-client wait-ready --timeout 180
+adb shell pm path android
 ```
 
-Sharing by real serial replaces per-device ADB connections. Only approved, available devices appear. Any `usb:` details describe the phone host; `transport_id` identifies a local connection, not a physical phone. No receiver, USB mount or container privileges are needed. The phone still trusts the host's ADB key. This is not a transparent proxy to the host ADB server. Listing, tracking, shell and file sync are supported.
+**Both A and B assigned, A online:** Check the synchronized list.
 
-**Shared ADB is a protocol subset.** Client handles common host requests locally and filters advertised features. Server selects the authorized transport and forwards allowed device requests unchanged. Vendor programs invoked inside `adb shell` depend on phone permissions. Separate vendor services (such as `vendor:status`) require exact per-client, per-device approval; custom host commands are not forwarded. `adb tcpip`, `adb usb`, `adb connect`, pairing and reverse are not supported through shared access. Switching adbd listeners affects the whole phone; it is not the same as forwarding an application port.
+- B is listed as `device` or `offline`: default selection fails with multiple matches. Use `adb -s SERIAL shell echo ok` with A's real serial from the first column.
+- B is absent from the host's ADB list: Client shows only A and selects it by default. `status` still lists both assignments, so `wait-ready` still needs `--device`.
+
+An `offline` row requires a confirmed USB identity, a unique matching host transport and a valid matching `usb:` path (e.g. `usb:1-2.3`). Both host `offline` rows and `device` rows still under inspection can appear this way. Selecting one alone fails with `device offline`; it has no shell, features or forwards. Temporary exclusivity hides the row from other clients, not the owner. Remote ADB, unauthorized, detached, conflicting, paused or returning devices get no offline rows. If a Linux phone host has one online row and a leftover detached row for the same serial and USB path, only the online row can appear, after additional Server checks. This exception does not apply to the container’s own ADB.
+
+Without an exact serial or local transport ID, Server rechecks new selections, direct `get-*` / `features` queries and `forward` changes against the latest list published for this Client. The sole match must be a live connection from the original candidates. Existing streams and forwards stay pinned. This recheck and offline rows apply only to ordinary sharing, not `--mixed` or exclusive USB.
+
+`usb:` describes the phone host; `transport_id` is local to Client and changes when the phone comes online. No receiver, USB mount or container privileges are needed. The phone trusts the host's ADB key.
+
+### Shared ADB protocol limits
+
+- Use the serial or local `-t` ID to pin a target. `adb -d` (USB), `adb -e` (remote ADB) and supported `usb:`, `product:`, `model:` and `device:` qualifiers narrow the search.
+- Lists, tracking, waits and direct `get-*` / `features` queries by exact serial or local transport ID use Client's local snapshot. `host:track-devices` and its `-l`, `-proto-binary` and `-proto-text` variants send the initial list and subsequent changes only. Limit: 32 trackers per Client.
+- `wait-for-<any|usb|local>-…` accepts `device`, `any`, `disconnect` or combinations. Multiple matches fail first, even for disconnect. `device` and `any` wait for an online transport, not Android readiness. An offline or absent target satisfies `disconnect`. Limit: 64 pending waits, including at most 56 waiting for arrival.
+- `host:host-features` advertises only `devicetracker_proto_format,server_status`. `host:server-status` describes the gateway, not the phone host. `features` returns a filtered set for the selected online shared device.
+- Server forwards allowed services such as shell and file sync, not custom host commands. `adb tcpip`, `adb usb`, `adb connect` and pairing are not supported. Vendor programs inside `adb shell` depend on phone permissions. Separate `vendor`, `odm` or `oem` ADB services (e.g. `vendor:status`) require exact approval for this client lease and phone. Changing the list closes the affected ADB streams.
 
 ### Port forwarding in shared mode
 
@@ -52,12 +68,16 @@ adb forward --list
 adb -s SERIAL forward --remove tcp:PORT
 ```
 
-- The listener must be `tcp:0` or `tcp:PORT`. The only device targets are `tcp:PORT`, `localabstract:NAME` (1–107 ASCII letters, digits or `._-`) and `jdwp:PID`. Use 1–65535 for `PORT` and 1–2147483647 for `PID`, without leading zeros. **`adb reverse` is not supported.**
+- The listener must be `tcp:0` or `tcp:PORT`. The only device targets are `tcp:PORT`, `localabstract:NAME` (1–107 ASCII letters, digits or `._-`) and `jdwp:PID`. Use 1–65535 for `PORT` and 1–2147483647 for `PID`, without leading zeros. **`adb reverse` is not supported on shared phones, including in mixed mode.**
 - Only the selected device's forwards can be rebound or removed. Use `--no-rebind` to prevent replacement or `adb -s SERIAL forward --remove-all` to clear that device's forwards. Each Client supports up to 128 forwards with 64 concurrent connections each. Device loss, revocation or a Server disconnect closes the affected listeners and connections. Recreate forwards after reconnecting.
 
 ## Exclusive Linux USB/IP preview
 
-Both options require Server `--usbip` and an independent Linux client, not a group. Use only mutually trusted systems on an isolated network: USB traffic reaches the Docker host kernel. Do not combine receivers or share credentials.
+Both options require Server `--usbip` and an independent Linux client, not a group. Trust the Server, receiver, container, DNS and network path: USB traffic reaches the Docker host kernel. Use an isolated network. Do not combine receivers or share credentials.
+
+**Web actions during exclusive USB require a new Server, Client and receiver from the same source snapshot.** Use a freshly rebuilt unified service for `--usb-host` and USB assignments in `--mixed`, or the updated slot `usb-receiver` for Client `--usbip`. Older packages or services can still support USB without these web actions, even with the same version numbers.
+
+On an existing unified host, schedule maintenance to stop all USB and mixed clients, verify handback and upgrade the service once. No per-container service installation or container rebuild is needed.
 
 **One service per Docker host (limited preview).** Install and start the matching [staff-device-usb host service](../../usb-host/README.md) once, with `vhci_hcd` and a fixed Server endpoint. This is for the recognized Linux amd64, systemd 255, cgroup v2 and Docker default policy combination, not arbitrary Docker configurations. It requires a private container `/dev` and a supported UID/capability profile. It provisions individual nodes and temporary runtime permissions without a USB mount, Docker API access or a container rebuild. Leave the local ADB port free, install stock `adb` in the container, then run:
 
@@ -79,9 +99,32 @@ Use a dedicated, initially empty ADB server in the container (`adb` on PATH or `
 
 **Both pure USB options** use the same USB identity, separate from shared access; groups are not supported. Compare fingerprints, approve USB access and authorize the container on the phone. A mount alone is not debugging authorization. The container gets the full ADB interface. Fastboot requires a separate grant for queries and reboots; use the USB serial for that mode from `fastboot devices`, not a TCP registration.
 
+Reload browser tabs after upgrading. The web terminal, mirroring and screen actions require the current connection generation (`hostWeb` for ordinary ADB or `usbWeb` for exclusive USB). Reopen sessions and select batch targets again after a connection change. A batch accepts only one entry per physical phone and never switches routes automatically. If the settings command was definitely not dispatched, Server restores the prior backup state. An uncertain result retains the recovery information; check the phone first.
+
+### Web actions during exclusive USB
+
+After the phone mounts in Android mode, authorize the container's debugging key on the phone. Client needs a working shell and one matching `device` in the container's stock ADB, with no serial, `usb:` path or transport ID conflicts. Android need not be `ready`.
+
+- **Access:** On the original USB card in **Device Management**, a signed-in administrator can reopen read-only mirroring, control or the ADB terminal. Mirroring and control require working scrcpy; only one controller per phone. End control to set or restore charging stay-awake and sleep timeout individually or in batches. Ordinary sharing and mobile QR access stay suspended. The same phone's TCP entry, identity settings and compatibility checks cannot use this route.
+- **Connection:** Client reuses the exact local ADB transport and opens a separately signed channel per operation through the receiver to the fixed Server. The Go service limits each container independently: **40 connections** for control, USB and shared traffic combined, plus **6 separate web connections**. The overall cap of 46 per container includes pending handshakes. Only new connections are rejected at capacity. Client checks scrcpy-server against a pinned SHA-256 before use and needs no runtime npm dependencies.
+- **Scope:** The terminal runs only the phone's Android shell, which is not read-only. This route exposes no host or container shell, file API, general proxy, network or port access, or Docker API. Web actions do not pause client streams, but manual input and automation can interfere.
+- **Sessions:** Old sessions end on access or mode changes (including Fastboot), re-enumeration, transport replacement, disconnection, pause or revocation. **Pausing access triggers USB handback.** Reopen manually after Android is verified again. Nothing is replayed. Screen changes may already have reached the phone; disconnection does not roll them back. Server checks the previous value again on Android before writing and verifies the result, but the check and write are not atomic. Avoid simultaneous changes elsewhere. Restore actions are bound to the backup version at confirmation. If the backup changes, refresh and confirm again.
+
+**Development validation, not a release guarantee.** In build9 a Samsung SM-S9260 completed exclusive USB mirroring, control, Android terminal and sleep-timeout changes and restoration. Unassigning it during playback led to a verified fresh shell on the original host. A two-phone batch changed and restored different timeouts with one exclusive phone and one on the original host. The second phone still needed Android authorization for exclusive access; simultaneous exclusive use of both real phones was not verified. Build8 covered a Huawei two-row handoff and return on the phone host only.
+
+Build9 used synthetic phones in isolated VMs for simultaneous exclusive previews, a single mixed Client with an uninterrupted shared Shell and SDK session, Server process failure and restart with the same settings, and a container stop/start. Restart Server externally. After a whole-container restart, start Client again from the container's initialization process. These results do not cover host power loss or later source changes.
+
+### Recovery and handback
+
 In USB and mixed modes, `-d` supervises the client worker. The reported PID belongs to the worker and changes on restart. After a successful startup, unexpected worker exits trigger a restart after two seconds, at most three times in 60 seconds. Startup failure, `stop` (including during the delay), SIGINT, SIGTERM and a received revocation do not trigger a restart. Recovery rechecks the current assignment and does not replay commands. If the supervisor, receiver or container exits, restart it externally. Use the foreground client without `-d` under an external process manager.
 
-Add or remove phones without rebuilding the container. To return one, unassign it. To return all, run `staff-device-client stop` in the container and confirm Android devices and shells on the phone host before stopping any receiver. The unified service can remain running for other clients. Keep both private directories. To resume sharing, omit `--usbip` and `--usb-host`, unset `STAFF_DEVICE_USBIP` and `STAFF_DEVICE_USB_HOST`, choose a free local ADB port and use a separately approved shared identity.
+With a matching Server, Client also reports a lost receiver connection over the control channel. This retires only the affected mount if the data connection did not signal closure. It does not replay commands or guarantee handback.
+
+Add or remove phones without rebuilding the container. To return one, unassign it. To return all, run `staff-device-client stop` in the container. Neither stopping nor remounting proves handback. Before stopping a receiver, confirm a unique matching online Android USB transport, a fresh working shell on the phone host and no return warning. On Server, a leftover `.pending` means a possible interrupted write and blocks ADB re-export. `.returning` means writes ended safely but handback is unconfirmed; it does not itself prevent a remount. If both exist, `.pending` takes precedence. Do not delete either marker.
+
+When a Linux phone host hands off a verified `device` / `detached` pair, Server excludes the old `detached` transport ID as an online target until its ADB tracking connection ends. A conflict or loss of pair tracking closes that phone’s USB stream and stops automatic attach for this handoff. Sharing resumes only after the exporter exits and Server verifies a fresh host shell. In ordinary sharing without a USB handoff, the rows may swap states, but Server must fully recheck the pair before using the new online row.
+
+The unified service can remain running for other clients. Keep both private directories. To resume ordinary sharing, omit `--mixed`, `--usbip` and `--usb-host`, unset `STAFF_DEVICE_USBIP` and `STAFF_DEVICE_USB_HOST`, choose a free local ADB port and use a separately approved shared identity.
 
 ## Persistent client identity
 
@@ -89,7 +132,7 @@ The server sends a fresh random challenge for each connection. The client signs 
 
 Keep the existing `*.key` files in `STAFF_DEVICE_HOME/client` (default `~/.staff-device/client`) to retain the same fingerprint and permissions across upgrades and restarts. Each combination of server address (hostname or IP plus port), local ADB port and scope (pure USB, mixed, independent shared access or a named group) has its own key. Renaming the client does not change it. A missing file creates a new identity that needs approval. If the key cannot be loaded or saved, startup fails rather than using a temporary identity. The server decides what access is authorized.
 
-`--name` is only a display label (default: hostname). Omitting `--group` always requests independent access. Group names are case-sensitive: 1–64 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit. Every new group member needs approval, even for a pre-existing group. Devices and optional USB Fastboot grants are shared by all members. Vendor extensions are session-specific and never inherited.
+`--name` is only a display label (default: hostname). Omitting `--group` always requests independent access. Group names are case-sensitive: 1–64 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit. Every new group member needs approval, even for a pre-existing group. Devices and optional USB Fastboot grants are shared by all members. Vendor ADB services are approved per client lease and device, never inherited.
 
 Clearing assignments, including removing the last phone, keeps approval. Removing a device closes only its streams. If the server connection drops, the local shared device list is cleared. Reconnection uses the latest grants and never replays interrupted commands. Temporary exclusivity or a manual pause can also interrupt streams without revoking approval.
 
@@ -144,16 +187,20 @@ staff-device-client wait-ready --device DEVICE_ID --timeout 180 --json
 }
 ```
 
-In shared mode, `online` and `status` come from Server, `adb` is the current hardware serial and `adbOnline` also requires a matching local `device` row and a successful channel probe. In USB mode, `online` indicates an Android USB mount, `status` reflects local probes and `adb` is the Android USB serial while mounted. `adbOnline` also requires a matching `device` row in local ADB. In both modes, `fastboot` is a separate availability flag, not Android readiness. Per-device `ready` does not include the `--after-boot` condition. Missing `model`, `adb` or `bootId` is an empty string; missing shared `status` is `unknown`.
+In shared mode, Server supplies `online` and `status`. `adbOnline` also requires a matching local `device` row and a successful channel probe. For an `offline` row in ordinary sharing, `adb` retains the serial, `status` remains `offline` or `checking`, and `online`, `adbOnline` and `ready` are all `false`. An absent phone has an empty `adb` field.
+
+In USB mode, `online` indicates an Android USB mount, `status` reflects local probes and `adb` is the Android USB serial while mounted. `adbOnline` also requires a matching `device` row in local ADB. In both modes, `fastboot` is a separate availability flag, not Android readiness. Per-device `ready` does not include the `--after-boot` condition. Missing `model`, `adb` or `bootId` is an empty string; missing shared `status` is `unknown`.
 
 Android readiness progresses through checks for shell access (`waiting`), boot completion (`booting`), the package manager (`package`) and first unlock (`locked` or `unconfirmed`). ADB may already work before `ready`; check application-specific prerequisites separately.
 
 After clearing all assignments, a connected, approved client reports `{"state":"approved","ready":false,"devices":[],"error":null}`. This is not a revocation.
 
-## Shared Fastboot and extensions
+## Optional Fastboot recovery
 
-Optional Fastboot recovery requires explicit permission per USB phone (individual or group) and `fastboot` with TCP registration support (PATH or `FASTBOOT_PATH`). Check `fastboot devices`, then use the listed port in `fastboot -s tcp:127.0.0.1:PORT getvar product`. The bridge supports `getvar`, `reboot`, and `reboot bootloader`, not flashing. Registration uses the local user profile, not the ADB server port. Do not share this profile between test environments.
+For shared and exclusive USB phones, the operator must check the separate Fastboot permission per phone (individually or for a shared group). Only `getvar`, `reboot`, `reboot-bootloader` and `reboot-fastboot` are allowed on the wire. No flashing, erasing or unlocking. The shared ADB services `adb reboot bootloader` and `adb reboot fastboot` also require this grant. This does not restrict commands inside a shell.
 
-The host operator can register different Bootloader and Fastbootd serials for the phone; when they differ, the reported `is-userspace` value must match. A host restart keeps the registration. ADB authorization on the phone is still required.
+- **Shared TCP:** Use `fastboot` with TCP registration support (PATH or `FASTBOOT_PATH`). Check `fastboot devices` and use `fastboot -s tcp:127.0.0.1:PORT getvar product` with the current port. `-s` with the original USB serial may wait for a device. Registration uses the local user profile, not the ADB port. Keep profiles separate.
+- Only shared TCP `reboot-fastboot` needs Server's optional Node.js `usb` module, a compatible driver and USB access. Server sends that frame once, with no CLI fallback or retry. Other shared Fastboot commands use the host's `fastboot`.
+- **USB/IP:** Use the USB serial for the current mode, not TCP. No Node.js `usb` module is required.
 
-Vendor ADB services and Fastboot diagnostic requests are disabled by default. The operator must approve exact requests per client and device. Fastboot extensions require the host's optional USB module, a compatible driver and separate Fastboot access. No DATA transfers or arbitrary USB forwarding. Changing the grant can interrupt existing streams.
+The operator can register distinct Bootloader and Fastbootd serials; when they differ, `is-userspace` must match. Only switch modes if the phone can safely return. Check `FAILED` and the actual device state, not just the exit code. Do not replay a reboot after a timeout.

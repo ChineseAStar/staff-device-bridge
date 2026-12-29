@@ -183,8 +183,8 @@ function Admin({ expired }: { expired: () => void }) {
                     .includes(query.trim().toLowerCase()),
         ) ?? [];
     // A remote entry for the same phone can still report an online ADB transport.
-    const webAvailable = (d: DeviceView) => !d.usbBusy;
-    const remotes = list.filter(d => d.remote && webAvailable(d));
+    const hostAvailable = (d: DeviceView) => !d.usbBusy;
+    const remotes = list.filter(d => d.remote && hostAvailable(d));
     const selected = remotes.filter(d => batch?.has(d.id));
     // A selection is a snapshot, not a rule for future matches. Drop hidden IDs permanently.
     if (batch && (data?.limited || page !== "设备管理")) select(undefined);
@@ -303,9 +303,7 @@ function Admin({ expired }: { expired: () => void }) {
                                     submit={load}
                                 />
                             )}
-                            {!data.limited && !batch && (
-                                <BatchScreen list={list.filter(webAvailable)} submit={load} />
-                            )}
+                            {!data.limited && !batch && <BatchScreen list={list} submit={load} />}
                             {!data.mirror && <p>投屏不可用，请在设置中检查 scrcpy-server。</p>}
                             <div className="grid">
                                 {!list.length && (
@@ -317,10 +315,15 @@ function Admin({ expired }: { expired: () => void }) {
                                 )}
                                 {list.map(d => (
                                     <Device
+                                        // A new USB session must not inherit a preview or dialog.
                                         key={
                                             d.remote
                                                 ? d.id
-                                                : d.id + ":" + (d.state === "device" && data.mirror)
+                                                : JSON.stringify([
+                                                      d.id,
+                                                      d.state === "device" && data.mirror,
+                                                      d.state === "usb" && d.usbWeb,
+                                                  ])
                                         }
                                         batch={batch && { ids: batch, select }}
                                         d={d}
@@ -396,7 +399,7 @@ function Admin({ expired }: { expired: () => void }) {
                             />
                             {!data.limited && (
                                 <Network
-                                    data={{ ...data, devices: data.devices.filter(webAvailable) }}
+                                    data={{ ...data, devices: data.devices.filter(hostAvailable) }}
                                     submit={load}
                                 />
                             )}

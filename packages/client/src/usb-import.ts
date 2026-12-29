@@ -205,7 +205,7 @@ async function publish(
     directory: string,
     uid: number,
     signal: AbortSignal,
-    mounted: () => void,
+    mounted: (usbPath: string) => void,
 ) {
     signal.throwIfAborted();
     const path = join(directory, device.path);
@@ -250,7 +250,7 @@ async function publish(
         await check();
         signal.throwIfAborted();
         chownSync(path, uid, uid);
-        mounted();
+        mounted(device.name);
         for (;;) {
             await delay(500, undefined, { signal });
             await check();
@@ -269,7 +269,7 @@ export async function importUsb(
     directory: string,
     uid: number,
     signal: AbortSignal,
-    mounted: () => void,
+    mounted: (usbPath: string) => void,
 ): Promise<void> {
     const stopped = new AbortController();
     const live = AbortSignal.any([signal, stopped.signal]);

@@ -1,16 +1,21 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, readdirSync, renameSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { join } from "node:path";
+import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { usbReturnLabels } from "../shared/admin.js";
 import { usbStatusLabels, type UsbStatus } from "../shared/checks.js";
+import type { inhibitAutomount } from "./automount.js";
 import type { Devices } from "./devices.js";
 import { writeMessage, type UsbTarget } from "../shared/wire.js";
 
+import type { UsbWebRoute } from "./usb-web.js";
+
 interface Exporting extends UsbTarget {
+    web?: UsbWebRoute & { owner: string; revoke: AbortController };
     owner: string;
     bus: string;
     status?: UsbStatus;
@@ -18,6 +23,7 @@ interface Exporting extends UsbTarget {
     socket: Socket;
     ready: boolean;
     transport?: number;
+    shadow?: number;
     usb?: string;
 }
 
@@ -53,8 +59,12 @@ async function adbInterfaces() {
 
 // A grant can be revoked and the same phone registered under a new device ID.
 // Never persist the owner, transport, USB path or permission to attach.
-function marker(serial: string) {
-    return `usb-${createHash("sha256").update(serial).digest("hex")}.pending`;
+function markerKey(serial: string) {
+    return `usb-${createHash("sha256").update(serial).digest("hex")}`;
+}
+
+function isMarker(file: Stats) {
+    return file.isFile() && file.size === 0 && file.nlink === 1;
 }
 
 type Warning = Exclude<keyof typeof usbReturnLabels, "pending">;
@@ -64,26 +74,39 @@ export class UsbExports {
     // by Android identity, including phones which have not reappeared yet.
     private active = new Map<string, Exporting>();
     private readonly unconfirmed = new Map<string, Warning>();
+    private readonly settling = new Map<string, ReturnType<typeof inhibitAutomount>>();
+    private readonly guardRetry = new Set<string>();
+    private readonly storageBackoff = new Set<string>();
 
     constructor(
         private devices: Devices,
         private home: string,
         private changed: () => void,
+        private readonly guard?: typeof inhibitAutomount,
     ) {
         for (const name of readdirSync(home)) {
-            if (/^usb-[a-f0-9]{64}\.pending$/.test(name)) this.unconfirmed.set(name, "interrupted");
+            const match = /^(usb-[a-f0-9]{64})\.(pending|returning)$/.exec(name);
+            if (!match) continue;
+            const [, key, state] = match;
+            // A retry may leave both files. Never downgrade a possible partial write.
+            if (state === "pending") this.unconfirmed.set(key, "interrupted");
+            else if (!this.unconfirmed.has(key)) this.unconfirmed.set(key, "unconfirmed");
         }
     }
 
-    private clearMarker(name: string) {
+    private finishMarker(name: string, moveTo?: string) {
         const path = join(this.home, name);
         try {
-            const file = lstatSync(path);
-            if (!file.isFile() || file.size !== 0 || file.nlink !== 1) return false;
-            unlinkSync(path);
+            if (!isMarker(lstatSync(path))) return false;
+            if (moveTo) {
+                const dest = join(this.home, moveTo);
+                const prior = lstatSync(dest, { throwIfNoEntry: false });
+                if (prior && !isMarker(prior)) return false;
+                renameSync(path, dest);
+            } else unlinkSync(path);
             return true;
         } catch (error) {
-            return (error as NodeJS.ErrnoException).code === "ENOENT";
+            return !moveTo && (error as NodeJS.ErrnoException).code === "ENOENT";
         }
     }
 
@@ -92,7 +115,7 @@ export class UsbExports {
         if (stream?.mode === "adb" && stream.socket.destroyed) return "pending";
         if (!this.unconfirmed.size) return;
         const d = this.devices.entries.get(id);
-        if (d && !d.remote) return this.unconfirmed.get(marker(d.serial));
+        if (d && !d.remote) return this.unconfirmed.get(markerKey(d.serial));
     }
 
     // The control lease can end before READY, or before the exporter releases the
@@ -138,6 +161,31 @@ export class UsbExports {
         if (this.view(id)) return this.active.get(id)?.status;
     }
 
+    webRoute(id: string) {
+        const stream = this.active.get(id);
+        if (stream?.ready && stream.mode === "adb" && !stream.socket.destroyed) return stream.web;
+    }
+
+    private webFeedback(stream: Exporting, web?: string) {
+        if (stream.web?.web === web) return false;
+        stream.web?.revoke.abort();
+        stream.web = undefined;
+        if (web) {
+            const { id, bus, owner } = stream;
+            const revoke = new AbortController();
+            stream.web = {
+                id,
+                bus,
+                owner,
+                web,
+                generation: randomUUID(),
+                signal: revoke.signal,
+                revoke,
+            };
+        }
+        return true;
+    }
+
     feedback(owner: string, line: string) {
         let reports;
         try {
@@ -145,8 +193,28 @@ export class UsbExports {
         } catch {
             return false;
         }
-        if (!Array.isArray(reports) || reports.length > 32) return false;
+        if (!Array.isArray(reports)) {
+            // Only an explicit close on the current control lease retires an
+            // export. Missing rows in a snapshot do not prove a data socket died.
+            const closed = reports?.usbClosed;
+            if (
+                typeof closed?.id !== "string" ||
+                typeof closed.bus !== "string" ||
+                !/^[0-9a-f-]{36}$/.test(closed.id) ||
+                !/^(?!00)[0-7][a-f0-9]{7}$/.test(closed.bus)
+            )
+                return false;
+            const stream = this.active.get(closed.id);
+            if (stream?.owner === owner && stream.bus === closed.bus && !stream.socket.destroyed) {
+                this.webFeedback(stream);
+                stream.socket.destroy();
+                this.changed();
+            }
+            return true;
+        }
+        if (reports.length > 32) return false;
         let changed = false;
+        const seen = new Set<string>();
         for (const item of reports) {
             if (typeof item?.status !== "string" || !Object.hasOwn(usbStatusLabels, item.status))
                 return false;
@@ -160,6 +228,17 @@ export class UsbExports {
             )
                 continue;
             if (stream.mode === "fastboot" && item.status !== "mounted") return false;
+            if (seen.has(stream.id)) return false;
+            seen.add(stream.id);
+            if (
+                item.web !== undefined &&
+                (stream.mode !== "adb" ||
+                    typeof item.web !== "string" ||
+                    !/^[0-9a-f]{24}$/.test(item.web) ||
+                    !["booting", "package", "locked", "unconfirmed", "ready"].includes(item.status))
+            )
+                return false;
+            if (this.webFeedback(stream, item.web)) changed = true;
             if (stream.status !== item.status) {
                 // The first CNXN response can be lost before a Shell ever ran.
                 // Don't time out a user deciding an authorization prompt.
@@ -173,6 +252,12 @@ export class UsbExports {
                 stream.status = item.status;
                 changed = true;
             }
+        }
+        // Feedback is a complete snapshot. Disappearing mounts immediately
+        // lose web access, even before we observe the USB data socket close.
+        for (const stream of this.active.values()) {
+            if (stream.owner === owner && !seen.has(stream.id) && this.webFeedback(stream))
+                changed = true;
         }
         if (changed) this.changed();
         return true;
@@ -208,6 +293,9 @@ export class UsbExports {
                 mode === "adb" &&
                 (d.bootSerial ||
                     (!active.ready && !this.devices.online) ||
+                    active.shadow !== d.adbRow?.shadow ||
+                    (active.shadow !== undefined &&
+                        (!this.devices.online || d.state === "checking")) ||
                     d.state === "unauthorized" ||
                     (d.adbRow &&
                         (d.adbRow.transport !== active.transport || d.adbRow.usb !== active.usb)))
@@ -215,6 +303,7 @@ export class UsbExports {
                 return;
             return { id, serial, mode };
         }
+        if (this.guardRetry.has(id)) return;
         if (d.state === "fastboot" && d.bootSerial && this.devices.fastboot && allowBoot)
             return { id, serial: d.bootSerial, mode: "fastboot" };
         // If a physical write failed, a new CNXN could be taken as part of
@@ -223,7 +312,7 @@ export class UsbExports {
         if (warning === "interrupted" || warning === "storage") return;
         // Readiness belongs to the container's own ADB connection.
         if (
-            this.hostShell(id) ||
+            (this.hostShell(id) && (!this.guard || !this.settling.has(markerKey(d.serial)))) ||
             (this.devices.online && d.state === "offline" && !d.adbRow && this.detected(d.serial))
         )
             return { id, serial: d.serial, mode: "adb" };
@@ -239,6 +328,7 @@ export class UsbExports {
             d.adbRow?.serial === d.serial &&
             d.adbRow.state === "device" &&
             usbPath(d.adbRow.usb) &&
+            (!d.adbRow.shadow || d.enumeration) &&
             d.transport &&
             d.transport === d.adbRow.transport &&
             d.inspection &&
@@ -253,18 +343,42 @@ export class UsbExports {
         // a unique host ADB transport can run a Shell again.
         if (this.unconfirmed.size) {
             for (const d of this.devices.entries.values()) {
-                if (this.active.has(d.id) || !this.hostShell(d.id)) continue;
-                const name = marker(d.serial);
-                const reason = this.unconfirmed.get(name);
-                if ((reason === "interrupted" || reason === "storage") && !this.clearMarker(name)) {
-                    this.unconfirmed.set(name, "storage");
+                if (this.active.has(d.id) || d.remote) continue;
+                const key = markerKey(d.serial);
+                const reason = this.unconfirmed.get(key);
+                if (!reason || this.storageBackoff.has(key)) continue;
+                const guard = this.settling.get(key);
+                if (!this.hostShell(d.id)) {
+                    guard?.reset();
                     continue;
                 }
-                this.unconfirmed.delete(name);
+                if (
+                    guard &&
+                    !guard.stable(
+                        this.devices.port,
+                        d.transport!,
+                        d.inspection!.signal,
+                        this.changed,
+                    )
+                )
+                    continue;
+                // If both exist, retain the stronger write guard until cleanup succeeds.
+                if (
+                    !this.finishMarker(`${key}.returning`) ||
+                    ((reason === "interrupted" || reason === "storage") &&
+                        !this.finishMarker(`${key}.pending`))
+                ) {
+                    this.unconfirmed.set(key, "storage");
+                    continue;
+                }
+                this.unconfirmed.delete(key);
+                guard?.finish();
+                this.settling.delete(key);
             }
         }
         for (const stream of this.active.values()) {
             if (!allowed(stream.owner, stream.id)) {
+                this.webFeedback(stream);
                 stream.socket.destroy();
                 continue;
             }
@@ -292,17 +406,33 @@ export class UsbExports {
         if (this.active.has(id) || (d.transport && !process.env.ADB_PATH)) return socket.destroy();
         // Record before spawning: after a hard stop there may be no close
         // handler, and the helper may already have written part of a packet.
-        const pending = mode === "adb" ? marker(serial) : undefined;
-        if (pending) {
+        const key = mode === "adb" ? markerKey(serial) : undefined;
+        if (key) {
             try {
-                writeFileSync(join(this.home, pending), "", {
+                writeFileSync(join(this.home, `${key}.pending`), "", {
                     flag: "wx",
                     mode: 0o600,
                     flush: true,
                 });
             } catch {
                 console.warn("无法创建 USB 交接记录，已取消本次导出，请检查配置目录");
-                return socket.destroy();
+                socket.destroy();
+                // A flush or close failure can leave the exclusive file behind.
+                // Only a fresh host Shell may retire it, just as after restart.
+                try {
+                    if (!lstatSync(join(this.home, `${key}.pending`), { throwIfNoEntry: false }))
+                        return;
+                } catch {
+                    // An unreadable marker is not an absent marker.
+                }
+                // A successful Shell and unlink can otherwise trigger immediate
+                // re-export in a loop on a filesystem that keeps failing flush.
+                this.unconfirmed.set(key, "storage");
+                this.storageBackoff.add(key);
+                setTimeout(() => this.storageBackoff.delete(key), 5000).unref();
+                this.devices.recheckUsb(id);
+                this.changed();
+                return;
             }
         }
         const stream: Exporting = {
@@ -312,12 +442,14 @@ export class UsbExports {
             socket,
             ready: false,
             transport: d.transport,
+            shadow: d.adbRow?.shadow,
             usb: d.adbRow?.usb,
         };
         this.candidates.delete(serial);
         this.active.set(id, stream);
         const file = fileURLToPath(new URL("./assets/usb-export.py", import.meta.url));
-        const child = spawn("python3", ["-I", "-u", file], {
+        const child = spawn(this.guard ? "/usr/bin/python3" : "python3", ["-I", "-u", file], {
+            ...(this.guard && { stdio: ["pipe", "pipe", "pipe", "pipe"] as const }),
             env: {
                 ...process.env,
                 ANDROID_SERIAL: undefined,
@@ -325,6 +457,34 @@ export class UsbExports {
                 ANDROID_ADB_SERVER_ADDRESS: undefined,
             },
         });
+        const guardFailed = () => {
+            console.warn(
+                "GNOME 自动挂载保护不可用，停止本次 USB 交接，请检查活动桌面、会话总线和 python3-dbus",
+            );
+            this.guardRetry.add(id);
+            setTimeout(() => this.guardRetry.delete(id), 15000).unref();
+            socket.destroy();
+            this.changed();
+        };
+        const control = this.guard && child.stdio?.[3];
+        const guard = control && this.guard?.(control as Duplex, guardFailed);
+        let invalid = false;
+        let attaching = false;
+        let proto = false;
+        if (stream.transport) {
+            // A tracker contradiction vetoes attach even after a data FIN.
+            // Closing the socket for an ordinary release does not revoke it.
+            this.devices.beginHandoff(
+                id,
+                () => {
+                    if (!invalid) child.kill("SIGUSR2");
+                    invalid = true;
+                    this.webFeedback(stream);
+                    socket.destroy();
+                },
+                () => attaching,
+            );
+        }
         const timeout = setTimeout(() => socket.destroy(), 15000);
         const fail = () => socket.destroy();
         child.on("error", fail);
@@ -335,6 +495,29 @@ export class UsbExports {
         child.stderr.on("data", text => {
             // stderr can split a line across reads or deliver the final error with READY.
             line = (line + text).slice(0, 256);
+            // stderr stays independent of USB data backpressure. Neither a
+            // socket FIN nor ADB-IDLE means our helper started an attach.
+            if (mode === "adb") {
+                const notice = /(?:^|\n)ADB-ATTACH(-PROTO)?\n/.exec(line);
+                if (
+                    !attaching &&
+                    !invalid &&
+                    stream.transport &&
+                    notice &&
+                    (!notice[1] || !stream.shadow)
+                ) {
+                    // The tracker and stderr are independently scheduled. The
+                    // exporter must not cause an auth event before this point.
+                    proto = !!notice[1];
+                    attaching = true;
+                    child.kill("SIGUSR1");
+                }
+                if (attaching || line.includes("\nADB-IDLE\n")) {
+                    this.webFeedback(stream);
+                    socket.destroy();
+                    return;
+                }
+            }
             if (stream.ready || socket.destroyed) return;
             if (!line.includes("\n") && line.length < 128) return;
             if (line.split("\n")[0] !== "READY") return fail();
@@ -351,11 +534,12 @@ export class UsbExports {
         child.stdout.pipe(socket);
         socket.once("close", () => {
             clearTimeout(timeout);
+            this.webFeedback(stream);
             if (stream.ready) child.kill("SIGTERM");
             child.stdin.end(); // EOF releases the USB handle and reattaches just this transport.
             if (stream.ready && mode === "adb" && this.active.get(id) === stream) this.changed();
         });
-        child.once("close", () => {
+        child.once("close", code => {
             clearTimeout(timeout);
             socket.destroy();
             // SIGKILL or a crash can prevent the helper reporting a short
@@ -364,24 +548,55 @@ export class UsbExports {
                 mode === "adb" && stream.ready && !line.includes("\nADB-IDLE\n")
                     ? "interrupted"
                     : /^adb restore not confirmed: (\w+)$/m.exec(line)?.[1];
-            if (pending && failure !== "interrupted" && !this.clearMarker(pending))
-                failure = "storage";
             // A transport may have detached before READY, even if the helper
             // then vanished or the peer cancelled before we read its reply.
-            if (pending && (stream.transport || line.startsWith("READY\n") || failure)) {
-                this.devices.recheckUsb(id);
-                if (!this.unconfirmed.has(pending)) this.unconfirmed.set(pending, "unconfirmed");
+            const recheck = stream.transport || line.startsWith("READY\n") || failure;
+            if (key && failure !== "interrupted") {
+                // A safe write frees the next export's .pending slot, but isn't a
+                // host return. An unclaimed failure before READY leaves any prior
+                // .returning intact and only retires this attempt's .pending.
+                const next = recheck ? `${key}.returning` : undefined;
+                if (!this.finishMarker(`${key}.pending`, next)) failure = "storage";
+            }
+            if (key && (recheck || failure)) {
+                // Only the helper's explicit ACK diagnosis permits later list
+                // checks. Never retry attach or clear a warning based on the ACK.
+                let check: "once" | "acknowledged" | undefined;
+                if (!invalid) {
+                    if (!failure && (code === 0 || attaching)) check = "once";
+                    if (attaching && failure === "acknowledged") check = "acknowledged";
+                }
+                this.devices.recheckUsb(id, check, proto);
+                // A retry that reached handback supersedes an earlier busy or
+                // detached warning. The marker still blocks sharing until Shell.
+                if (!failure) this.unconfirmed.set(key, "unconfirmed");
+            }
+            if (guard) {
+                if (key && (recheck || failure)) {
+                    // When an unclaimed retry actually reached READY, its own
+                    // verified inhibitor has taken over protection for this phone.
+                    const prior = this.settling.get(key);
+                    prior?.reset();
+                    if (stream.ready) prior?.finish();
+                    this.settling.set(key, guard);
+                    guard.returning();
+                } else {
+                    // No Android return to verify (e.g. Fastboot). Cover the
+                    // immediate post-release desktop hotplug window only.
+                    setTimeout(guard.finish, 5000).unref();
+                }
             }
             this.active.delete(id);
-            if (pending && failure) {
+            if (key && failure) {
                 const reason =
+                    failure === "acknowledged" ||
                     failure === "busy" ||
                     failure === "detached" ||
                     failure === "interrupted" ||
                     failure === "storage"
                         ? failure
                         : "unconfirmed";
-                this.unconfirmed.set(pending, reason);
+                this.unconfirmed.set(key, reason);
                 console.warn(`USB/IP ${id.slice(0, 8)}: ${usbReturnLabels[reason]}`);
             } else if (!stream.ready) {
                 const reason = line.split("\n")[0];
@@ -398,6 +613,11 @@ export class UsbExports {
                 ...Object.values(this.devices.profiles.get(d.serial)?.modes ?? {}),
             ]),
         ];
+        if (this.guard && !guard) {
+            // No control pipe (e.g. a failed spawn): never send a configuration.
+            guardFailed();
+            return;
+        }
         child.stdin.write(
             JSON.stringify({
                 serial,
@@ -405,10 +625,13 @@ export class UsbExports {
                 aliases,
                 busId,
                 transport: stream.transport,
+                shadow: stream.shadow,
+                enumeration: stream.shadow ? d.enumeration : undefined,
                 usb: stream.usb,
                 unclaimed: mode === "adb" && !d.transport,
                 port: this.devices.port,
                 adb: process.env.ADB_PATH,
+                automount: this.guard ? true : undefined,
             }) + "\n",
         );
     }

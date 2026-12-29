@@ -15,6 +15,11 @@ export default function Network({
     const [device, choose] = useState("");
     const [control, allow] = useState(false);
     const [saved, mark] = useState(false);
+    const online = data.devices.filter(d => data.mirror && d.state === "device");
+    if (device && !online.some(d => d.id === device)) {
+        choose("");
+        allow(false);
+    }
     const listener = (form: HTMLFormElement): Listener => ({
         host: form.hostAddress.value,
         port: Number(form.portNumber.value),
@@ -131,13 +136,11 @@ export default function Network({
                                 开放设备
                                 <select value={device} onChange={e => choose(e.target.value)}>
                                     <option value="">选择在线设备</option>
-                                    {data.devices
-                                        .filter(d => data.mirror && d.state === "device")
-                                        .map(d => (
-                                            <option key={d.id} value={d.id}>
-                                                {d.alias || d.model} · {d.serial}
-                                            </option>
-                                        ))}
+                                    {online.map(d => (
+                                        <option key={d.id} value={d.id}>
+                                            {d.alias || d.model} · {d.serial}
+                                        </option>
+                                    ))}
                                 </select>
                             </label>
                             <label>

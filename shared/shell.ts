@@ -6,7 +6,20 @@ const MAX_OUTPUT = 256 * 1024;
 
 class ShellError extends Error {}
 
-async function execute(socket: Socket, transport: number, command: string) {
+// Set before the first write that may deliver the command, not when selecting
+// a transport. Once set, even a write error cannot prove non-delivery.
+export interface ShellDispatch {
+    sent: boolean;
+}
+
+async function execute(
+    socket: Socket,
+    transport: number,
+    command: string,
+    signal: AbortSignal,
+    dispatch: ShellDispatch,
+    valid?: () => boolean,
+) {
     const chunks = socket[Symbol.asyncIterator]();
     let pending: Buffer = Buffer.alloc(0);
     // Smart socket replies and shell frames can be split or coalesced at any byte.
@@ -36,6 +49,9 @@ async function execute(socket: Socket, transport: number, command: string) {
         socket.readableLength
     )
         throw new ShellError("ADB 无法选择指定设备");
+    signal.throwIfAborted();
+    if (valid && !valid()) throw new ShellError("管理会话已结束");
+    dispatch.sent = true;
     if (!(await request(`shell,v2,raw:${command}`)))
         throw new ShellError("无法启动 Android Shell v2");
     socket.write(CLOSE_STDIN);
@@ -65,6 +81,8 @@ export async function runShell(
     transport: number,
     command: string,
     signal: AbortSignal,
+    valid?: () => boolean,
+    dispatch: ShellDispatch = { sent: false },
 ): Promise<{ output: string; exit: number; elapsed: number }> {
     if (
         !Number.isInteger(port) ||
@@ -89,7 +107,7 @@ export async function runShell(
     try {
         stop.throwIfAborted();
         socket = createConnection({ host: "127.0.0.1", port, signal: stop });
-        const result = await execute(socket, transport, command);
+        const result = await execute(socket, transport, command, stop, dispatch, valid);
         stop.throwIfAborted();
         return { ...result, elapsed: Math.round(performance.now() - start) };
     } catch (error) {

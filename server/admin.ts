@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type Server, type IncomingMessage } from "node:http";
 import type { AdminAuth } from "./admin-auth.js";
 import { RemoteAdmin } from "./remote-admin.js";
@@ -18,9 +19,9 @@ import type { Devices } from "./devices.js";
 import type { Sessions } from "./session.js";
 import type { ToolSettings } from "./settings.js";
 import { readinessLabels, usbStatusLabels } from "../shared/checks.js";
-import { Screens } from "./screen.js";
-import { runShell } from "./shell.js";
-import { mirror } from "./mirror.js";
+import { Screens, type WebAccess } from "./screen.js";
+import { UsbShellUnconfirmed } from "./usb-web.js";
+import { mirror, withMirrorPeer } from "./mirror.js";
 
 const types: Record<string, string> = {
     ".html": "text/html; charset=utf-8",
@@ -46,10 +47,9 @@ export function admin(
     auth: AdminAuth,
     endpoint: string,
     tools: ToolSettings,
-    usbAvailable: boolean,
 ) {
     const web = resolve(import.meta.dirname, "web");
-    const screens = new Screens(devices);
+    const screens = new Screens(devices, sessions);
     const activity: Activity[] = [];
     const previous = new Map<string, string>();
     function log(device: string, message: string) {
@@ -62,19 +62,51 @@ export function admin(
     );
     const viewers = new Map<
         WebSocket,
-        { id: string; transport: number; pair?: string; login?: string; origin: string }
+        { id: string; signal: AbortSignal; pair?: string; login?: string; origin: string }
     >();
-    function expireViewers() {
+    // At most one cancellation source per live login. Explicit invalidation
+    // cancels immediately; check the clock again before dispatching each step.
+    const logins = new Map<string, { origin: string; cancel: AbortController }>();
+    function accessFor(login: string, origin: string): WebAccess {
+        const valid = () => auth.valid(login, origin);
+        if (!valid()) return { valid, signal: AbortSignal.abort() };
+        const cancel = logins.get(login)?.cancel ?? new AbortController();
+        logins.set(login, { origin, cancel });
+        return { valid, signal: cancel.signal };
+    }
+    function expireAccess() {
+        for (const [login, { origin, cancel }] of logins) {
+            if (!auth.valid(login, origin)) {
+                logins.delete(login);
+                cancel.abort(Error("管理会话已结束"));
+            }
+        }
         for (const [ws, viewer] of viewers) {
             if (viewer.login && !auth.valid(viewer.login, viewer.origin)) ws.terminate();
         }
     }
-    setInterval(expireViewers, 1000).unref();
+    setInterval(expireAccess, 1000).unref();
     const mobile = new Mobile(pair => {
         for (const [ws, viewer] of viewers) if (viewer.pair === pair) ws.terminate();
     });
     // One web controller per phone. This never changes client access.
     const controlling = new Set<string>();
+    // A batch can wait behind other phones. A controller that started and
+    // finished during that wait must invalidate this phone's queued change.
+    const batch = new Map<string, string>();
+    function batchRevision(hardware: string) {
+        if (controlling.has(hardware)) return;
+        let revision = batch.get(hardware);
+        if (!revision) {
+            revision = randomUUID();
+            batch.set(hardware, revision);
+        }
+        return revision;
+    }
+    function takeControl(hardware: string) {
+        batch.delete(hardware);
+        controlling.add(hardware);
+    }
     function controlled(id: string) {
         const hardware = devices.entries.get(id)?.hardware;
         return !!hardware && controlling.has(hardware);
@@ -103,15 +135,8 @@ export function admin(
                 previous.set(d.id, status);
             }
         }
-        for (const [ws, { id, transport }] of viewers) {
-            const d = devices.entries.get(id);
-            if (
-                d?.transport !== transport ||
-                d.state !== "device" ||
-                sessions.usbBusy(id) ||
-                !tools.scrcpy
-            )
-                ws.terminate();
+        for (const [ws, { signal }] of viewers) {
+            if (signal.aborted || !tools.scrcpy) ws.terminate();
         }
     }
     function requireHost(id: string) {
@@ -119,7 +144,7 @@ export function admin(
         if (busy === "exclusive") throw Error("设备已交给 USB 独占客户端");
         if (busy === "returning") throw Error("请先等待 USB 归还完成");
     }
-    async function act(data: Action) {
+    async function act(data: Action, access: WebAccess) {
         if (
             (data.op === "createGroup" ||
                 data.op === "join" ||
@@ -130,7 +155,6 @@ export function admin(
             throw Error("权限组不支持 USB 独占");
         if (
             data.op === "check" ||
-            data.op === "screen" ||
             data.op === "invite" ||
             data.op === "identity" ||
             data.op === "ping"
@@ -151,17 +175,22 @@ export function admin(
                         data.timeoutMs % 1000 !== 0)
                 )
                     throw Error("自动休眠时间应为 15 至 86400 的整数秒");
-                const target = screens.target(data.device);
+                const target = screens.target(data.device, data.usbWeb, access, data.hostWeb);
                 if (controlling.has(target.hardware)) throw Error("设备已有控制会话");
-                controlling.add(target.hardware);
+                if (
+                    data.batch !== undefined &&
+                    (!data.batch || batch.get(target.hardware) !== data.batch)
+                )
+                    throw Error("设备控制状态已变化，请重新勾选");
+                takeControl(target.hardware);
                 try {
                     const signal = AbortSignal.any([target.signal, AbortSignal.timeout(10000)]);
                     if (data.action === "stay" || data.action === "restore") {
                         const enabled = data.action === "stay";
-                        await screens.stay(target, enabled, signal);
+                        await screens.stay(target, enabled, signal, data.backup);
                         log(target.id, enabled ? "启用充电常亮" : "恢复原充电常亮设置");
                     } else if (data.action === "timeout") {
-                        await screens.timeout(target, data.timeoutMs, signal);
+                        await screens.timeout(target, data.timeoutMs, signal, data.backup);
                         log(
                             target.id,
                             data.timeoutMs === null
@@ -215,11 +244,8 @@ export function admin(
                 return;
             }
             case "extensions": {
-                sessions.setExtensions(data.client, data.device, data.rules, usbAvailable);
-                log(
-                    data.device,
-                    `更新扩展授权：ADB ${data.rules.adb.length} 条 · Fastboot ${data.rules.fastboot.length} 条`,
-                );
+                sessions.setExtensions(data.client, data.device, data.rules, data.leaseRevision);
+                log(data.device, `更新 ADB 厂商扩展授权：${data.rules.adb.length} 条`);
                 return;
             }
             case "check": {
@@ -233,7 +259,7 @@ export function admin(
                 return;
             }
             case "exclusive":
-                sessions.setExclusive(data.device, data.client);
+                sessions.setExclusive(data.device, data.client, data.leaseRevision);
                 log(
                     data.device,
                     data.client ? `临时独占 ${data.client.slice(0, 8)}` : "已解除独占",
@@ -335,13 +361,15 @@ export function admin(
                 if (path !== "/api/state" || req.method !== "GET") return fail(403);
                 const d = devices.entries.get(pair.device);
                 if (!d) return fail(403);
+                const online = d.state === "device" && !sessions.usbBusy(d.id) && !!tools.scrcpy;
                 const view: MobileView = {
                     device: d.id,
                     name:
                         (d.hardware && devices.profiles.get(d.hardware)?.alias) ||
                         d.model ||
                         "Android",
-                    online: d.state === "device" && !sessions.usbBusy(d.id) && !!tools.scrcpy,
+                    online,
+                    hostWeb: online ? devices.webSession(d.id).generation : undefined,
                     control: pair.control,
                     controlled: controlled(d.id),
                 };
@@ -358,7 +386,7 @@ export function admin(
                         const session = await auth.login(origin, address, password, remember);
                         if (session === "busy") return fail(429, "登录过于频繁，请一分钟后重试");
                         if (!session) return fail(401, "管理密码不正确");
-                        expireViewers();
+                        expireAccess();
                         return res.writeHead(200, { "Content-Type": "text/plain" }).end(session);
                     } catch {
                         return fail(400, "无法登录，请检查请求和设置目录权限");
@@ -370,21 +398,27 @@ export function admin(
                 if (post && path === "/api/logout") {
                     try {
                         auth.logout(login);
-                        expireViewers();
+                        expireAccess();
                         return res.writeHead(204).end();
                     } catch {
                         return fail(400, "退出失败，请检查设置目录权限");
                     }
                 }
-                if (path === "/api/shell" && post) {
+                function requestAccess(): WebAccess {
+                    const session = accessFor(login!, origin);
                     const cancel = new AbortController();
-                    res.once("close", () => cancel.abort());
+                    res.once("close", () => cancel.abort(Error("管理请求已断开")));
+                    return {
+                        signal: AbortSignal.any([session.signal, cancel.signal]),
+                        valid: () => !res.destroyed && session.valid(),
+                    };
+                }
+                if (path === "/api/shell" && post) {
                     try {
-                        const { device, command } = await parseBody(req, 16384);
+                        const { device, command, usbWeb, hostWeb } = await parseBody(req, 16384);
                         if (!auth.valid(login, origin)) return fail(401);
                         if (res.destroyed) return;
-                        requireHost(device);
-                        const target = screens.target(device);
+                        const target = screens.target(device, usbWeb, requestAccess(), hostWeb);
                         if (
                             typeof command !== "string" ||
                             !command.trim() ||
@@ -392,20 +426,22 @@ export function admin(
                             Buffer.byteLength(command) > 4096
                         )
                             return fail(400, "无效的 Shell 命令");
-                        log(device, "执行设备 ADB Shell");
-                        const signal = AbortSignal.any([target.signal, cancel.signal]);
-                        const result = await runShell(
-                            devices.port,
-                            target.transport,
-                            command,
-                            signal,
-                        );
+                        let result;
+                        try {
+                            result = await screens.shell(target, command);
+                        } catch (error) {
+                            if (error instanceof UsbShellUnconfirmed)
+                                log(device, "USB 终端未收到退出码，执行结果未知");
+                            throw error;
+                        }
+                        log(device, `ADB Shell 已返回，退出码 ${result.exit}`);
                         if (!auth.valid(login, origin)) return fail(401);
                         return res
                             .writeHead(200, { "Content-Type": "application/json" })
                             .end(JSON.stringify(result));
                     } catch (error) {
                         if (res.destroyed) return;
+                        if (!auth.valid(login, origin)) return fail(401);
                         return fail(
                             400,
                             error instanceof Error && !(error instanceof SyntaxError)
@@ -427,13 +463,17 @@ export function admin(
                                 action.password,
                             );
                             res.setHeader("X-Admin-Session", session);
-                            expireViewers();
+                            expireAccess();
                             log("", "管理密码已更新");
                         } else {
-                            await act(action);
+                            if (res.destroyed) return;
+                            await act(action, requestAccess());
+                            if (!auth.valid(login, origin)) return fail(401);
                         }
                         refresh();
                     } catch (e) {
+                        if (res.destroyed) return;
+                        if (!auth.valid(login, origin)) return fail(401);
                         return fail(400, e instanceof Error ? e.message : "请求失败");
                     }
                 } else if (path === "/api/detect" && post) {
@@ -453,6 +493,10 @@ export function admin(
                         return fail(503, "登录续期保存失败，请检查设置目录权限");
                     }
                 }
+                const active =
+                    !post && req.headers["x-admin-active"] === "1"
+                        ? accessFor(login, origin)
+                        : undefined;
                 const grants = sessions.allocations();
                 const state: Dashboard = {
                     endpoint,
@@ -461,7 +505,6 @@ export function admin(
                     mobile: mobile.view,
                     adbOnline: devices.online,
                     fastbootEnabled: Boolean(devices.fastboot),
-                    usbAvailable,
                     usbEnabled: sessions.usbEnabled,
                     mirror: Boolean(tools.scrcpy),
                     tools: tools.view,
@@ -472,17 +515,31 @@ export function admin(
                         const usbMode = sessions.usb.view(d.id);
                         const state = usbMode ? "usb" : sessions.hostState(d);
                         const usbBusy = !!sessions.usbBusy(d.id);
+                        const hostWeb =
+                            state === "device" && !usbBusy
+                                ? devices.webSession(d.id).generation
+                                : undefined;
+                        const usbWeb =
+                            usbMode === "adb" ? sessions.usbWeb(d.id)?.route.generation : undefined;
+                        const screen =
+                            usbBusy && !usbWeb
+                                ? undefined
+                                : screens.view(d, active, usbWeb, hostWeb);
                         return {
                             ...d,
                             state,
                             readiness: state === "device" ? d.readiness : undefined,
+                            detachedSibling: state === "device" ? d.detachedSibling : undefined,
                             usbBusy,
                             usbMode,
+                            usbWeb,
+                            hostWeb,
                             usbStatus: sessions.usb.status(d.id),
                             usbReturn: sessions.usb.returnState(d.id),
-                            screen: usbBusy
-                                ? undefined
-                                : screens.view(d, req.headers["x-admin-active"] === "1"),
+                            screen:
+                                screen && serial
+                                    ? { ...screen, batch: batchRevision(serial) }
+                                    : undefined,
                             controlled: controlled(d.id),
                             allocated: !!row,
                             occupants: row?.occupants ?? [],
@@ -533,27 +590,37 @@ export function admin(
             const query = new URL(req.url, origin).searchParams;
             const id = query.get("id") || "";
             const control = query.get("control") === "1";
-            const device = devices.entries.get(id);
             if (
-                !device?.transport ||
-                !device.inspection ||
-                !device.hardware ||
+                (paired && query.has("usbWeb")) ||
                 (pair &&
                     (pair.device !== id ||
                         (control && !pair.control) ||
                         [...viewers.values()].filter(v => v.pair === pair.id).length >= 2)) ||
-                device.state !== "device" ||
-                sessions.usbBusy(id) ||
                 (control && controlled(id))
             )
                 return socket.destroy();
-            const { transport, hardware } = device;
+            const access = login
+                ? accessFor(login, origin)
+                : { signal: new AbortController().signal, valid: () => !!pair };
+            let target;
+            try {
+                target = screens.target(
+                    id,
+                    query.get("usbWeb") ?? undefined,
+                    access,
+                    query.get("hostWeb") ?? undefined,
+                );
+            } catch {
+                return socket.destroy();
+            }
+            const { transport, hardware, usb } = target;
+            const signal = AbortSignal.any([target.signal, access.signal]);
             wss.handleUpgrade(req, socket, head, ws => {
                 if (control) {
-                    controlling.add(hardware);
+                    takeControl(hardware);
                     log(id, pair ? "开始移动端控制" : "开始人工控制");
                 }
-                viewers.set(ws, { id, transport, pair: pair?.id, login, origin });
+                viewers.set(ws, { id, signal, pair: pair?.id, login, origin });
                 ws.on("error", () => ws.terminate());
                 let responsive = true;
                 ws.on("pong", () => {
@@ -572,16 +639,31 @@ export function admin(
                         log(id, "结束人工控制");
                     }
                 });
-                mirror(
-                    ws,
-                    devices.port,
-                    transport,
-                    control,
-                    scrcpy,
-                    query.get("decoder") === "software",
-                    devices.webSignal(id),
-                    devices.contact(id),
-                );
+                const software = query.get("decoder") === "software";
+                if (usb) {
+                    withMirrorPeer(ws, signal, (peer, live) =>
+                        usb.channel.mirror(
+                            usb.route,
+                            peer,
+                            control,
+                            scrcpy,
+                            software,
+                            live,
+                            access.valid,
+                        ),
+                    );
+                } else {
+                    mirror(
+                        ws,
+                        devices.port,
+                        transport,
+                        control,
+                        scrcpy,
+                        software,
+                        signal,
+                        devices.contact(id),
+                    );
+                }
             });
         });
     }

@@ -19,7 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const version = "0.2.3-preview.1"
+const version = "0.3.0"
 const help = `Usage: staff-device-usb check | tool-isolation | serve | --version
   check           Inspect local prerequisites; does not mount, connect or load modules.
   tool-isolation  Print a systemd snippet for admin review (dedicated VHCI buses only).

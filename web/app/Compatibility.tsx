@@ -20,13 +20,26 @@ export function Compatibility({ d, submit }: Props) {
                 </p>
                 <p>
                     手机上的厂商程序可用 adb shell 调用，结果取决于设备权限。独立的 vendor、odm、oem
-                    设备服务需在「厂商扩展」为当前客户端和设备逐条登记。
+                    设备服务需在「ADB 厂商扩展」为当前客户端和设备逐条登记。
                 </p>
                 <p>
                     混合接入的 5037 仍只支持部分主机请求，USB 设备服务交给容器内的原版 adb。
                     依赖原版 ADB Server 的工具优先使用纯 USB 独占。
                 </p>
             </details>
+            {!d.remote && (
+                <details>
+                    <summary>Fastboot 能用哪些命令？</summary>
+                    <p>
+                        共享和 USB 独占均需单独授权 Fastboot。仅允许 getvar 查询和标准重启
+                        （reboot、reboot-bootloader、reboot-fastboot），不支持厂商扩展、刷写或解锁。
+                    </p>
+                    <p>
+                        共享（TCP）的 reboot-fastboot 单帧请求需办公电脑上的可选 Node.js usb
+                        模块和匹配的 USB 驱动。USB/IP 导出无需该模块。
+                    </p>
+                </details>
+            )}
             <button
                 disabled={busy || !["device", "fastboot"].includes(d.state)}
                 onClick={async () => {
@@ -124,32 +137,25 @@ function lines(text: string) {
         .map(line => line.trim())
         .filter(Boolean);
 }
-export function Extensions({
-    d,
-    owner,
-    usbAvailable,
-    submit,
-}: Props & { owner: ClientView; usbAvailable: boolean }) {
-    const assigned = owner.extensions?.[d.id];
-    const [adb, setAdb] = useState(assigned?.adb.join("\n") ?? "");
-    const [boot, setBoot] = useState(assigned?.fastboot.join("\n") ?? "");
-    const enabled = owner.fastboot.includes(d.id) && usbAvailable;
+export function Extensions({ d, owner, submit }: Props & { owner: ClientView }) {
+    const assigned = owner.extensions?.[d.id]?.adb.join("\n") ?? "";
+    const [adb, setAdb] = useState(assigned);
     function grant(clear: boolean) {
-        const rules = clear
-            ? { adb: [], fastboot: [] }
-            : { adb: lines(adb), fastboot: enabled ? lines(boot) : [] };
+        const { leaseRevision } = owner;
+        if (!leaseRevision) return;
+        const rules = { adb: clear ? [] : lines(adb), fastboot: [] };
         if (
             !clear &&
             !confirm(
-                `仅允许 ${owner.name}（${owner.id.slice(0, 8)}） 在此设备上使用所列请求？厂商请求可能改变设备状态。变更会断开对应通道。`,
+                `仅允许 ${owner.name}（${owner.id.slice(0, 8)}）在此设备上使用所列 ADB 服务？厂商请求可能改变设备状态。变更会断开对应 ADB 通道。`,
             )
         )
             return;
-        void submit({ op: "extensions", device: d.id, client: owner.id, rules });
+        void submit({ op: "extensions", device: d.id, client: owner.id, leaseRevision, rules });
     }
     return (
         <details className="access">
-            <summary>厂商扩展 · {assigned ? "已单独授权" : "默认关闭"}</summary>
+            <summary>ADB 厂商扩展 · {assigned ? "已单独授权" : "默认关闭"}</summary>
             <p>
                 仅授权给 {owner.name}（{owner.id.slice(0, 8)}
                 ），不与其他实例共享。每行是一条已核实的完整协议请求，不是 Shell
@@ -164,19 +170,6 @@ export function Extensions({
                     onChange={e => setAdb(e.target.value)}
                 />
             </label>
-            {enabled ? (
-                <label>
-                    Fastboot USB 诊断命令
-                    <textarea
-                        rows={2}
-                        placeholder="oem get-version"
-                        value={boot}
-                        onChange={e => setBoot(e.target.value)}
-                    />
-                </label>
-            ) : (
-                <small>Fastboot 扩展需要 USB 组件和独立的 Fastboot 基础授权。</small>
-            )}
             <div className="actions">
                 <button onClick={() => grant(false)}>更新扩展授权</button>
                 {assigned && <button onClick={() => grant(true)}>清除扩展</button>}

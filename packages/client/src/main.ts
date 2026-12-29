@@ -3,6 +3,7 @@ import { validGroup } from "../../../shared/client.js";
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { SharedAdb } from "./adb-server.js";
+import { UsbWebClient } from "./usb-web.js";
 import { UsbClient } from "./usb-client.js";
 import { connectUsbHost, guardAdb, HostAdb, privateAdbPort, requestUsbHost } from "./usb-host.js";
 import { receiverPath, receiveUsb } from "./usb-receiver.js";
@@ -29,6 +30,8 @@ import {
     type Challenge,
     type Hello,
     type Update,
+    type UsbClosed,
+    type UsbWebOpen,
 } from "../../../shared/wire.js";
 
 const command = process.argv[2];
@@ -204,7 +207,8 @@ const usb =
     usbip || usbHost
         ? new UsbClient(backendPort, open, log, sendUsbStatus, hostAdb, mixed)
         : undefined;
-const shared = !usb || mixed ? new SharedAdb(open) : undefined;
+const usbWeb = usb ? new UsbWebClient(usb, open) : undefined;
+const shared = !usb || mixed ? new SharedAdb(open, !mixed) : undefined;
 const controlName = mixed ? mixedControl : usb ? usbControl : adbControl;
 const listeners = new Map<string, FastbootEndpoint>();
 let control: Socket | undefined;
@@ -248,6 +252,13 @@ function open(device: string, ready: (socket: Socket) => void) {
                 !/^[a-f0-9]{64}$/.test(offer.challenge)
             ) {
                 socket.destroy(Error(`Expected Staff Device Server protocol v${protocolVersion}`));
+                return;
+            }
+            // v2 alone predates scoped selection. Don't send a legacy hello or retry
+            // an incompatible shared Server as if it were a transient network loss.
+            if (device === adbControl && offer.adbControl !== adbControl) {
+                report("Incompatible shared ADB Server. Use the matching Server build.");
+                void stop(1);
                 return;
             }
             clearTimeout(timer);
@@ -364,6 +375,15 @@ function update(input: unknown) {
         throw Error("Invalid server state");
     const next = input as Update;
     const ids = next.usbDevices;
+    if (controlName === adbControl) {
+        if (
+            !Array.isArray(next.adbOffline) ||
+            next.usb !== undefined ||
+            ids !== undefined ||
+            next.usbFeedback !== undefined
+        )
+            throw Error("Expected shared ADB device list; check Server version");
+    } else if (next.adbOffline !== undefined) throw Error("Unexpected offline ADB devices");
     if (mixed) {
         if (
             !Array.isArray(ids) ||
@@ -379,8 +399,12 @@ function update(input: unknown) {
     }
     // Remove obsolete mounts before publishing a new shared route (and vice
     // versa). No USB target can be inferred merely from an offline ADB row.
-    usb?.sync(mixed ? devices.filter(d => ids!.includes(d.id)) : devices, next.usb);
-    shared?.sync(devices, next.adb, mixed ? usb?.routes() : undefined);
+    usb?.sync(
+        mixed ? devices.filter(d => ids!.includes(d.id)) : devices,
+        next.usb,
+        next.usbWeb === 1,
+    );
+    shared?.sync(devices, next.adb, mixed ? usb?.routes() : undefined, next.adbOffline);
     latest = next;
     lastUpdate = Date.now();
     if (usb && !mixed) {
@@ -422,10 +446,15 @@ function update(input: unknown) {
         endpoint.setOnline(true);
     }
 }
-function sendUsbStatus() {
+function sendUsbStatus(closed?: UsbClosed) {
     if (!usb || !latest || stopping) return;
     if (mixed) shared!.sync(latest.devices, latest.adb, usb.routes());
-    if (latest.usbFeedback && control?.writable) control.write(usb.feedback());
+    if (!latest.usbFeedback || !control?.writable) return;
+    // An independent control message survives a lost data-channel FIN. Older
+    // Servers only understand status arrays, never send them a close event.
+    if (closed && latest.usbClose === 1)
+        control.write(JSON.stringify({ usbClosed: closed }) + "\n");
+    control.write(usb.feedback());
 }
 function dial(startup?: { resolve(): void; reject(error: Error): void }) {
     if (stopping) return;
@@ -440,6 +469,17 @@ function dial(startup?: { resolve(): void; reject(error: Error): void }) {
         // previous session and some proxies do not propagate its close promptly.
         const first = setTimeout(() => stream.destroy(), 6000);
         messages(stream, input => {
+            // A one-shot invitation is not an assignment or a lease heartbeat.
+            if (input && typeof input === "object" && "usbOpen" in input) {
+                if (
+                    !stopping &&
+                    control === stream &&
+                    latest?.state === "approved" &&
+                    latest.usbWeb === 1
+                )
+                    usbWeb?.accept(input.usbOpen as UsbWebOpen);
+                return;
+            }
             clearTimeout(first);
             update(input);
             // Old receivers and shared-only Servers can offer a v2 challenge
@@ -536,7 +576,7 @@ function snapshot(): Snapshot {
                 status: status ?? "unknown",
                 model: model ?? "",
                 bootId: online ? (bootId ?? "") : "",
-                adb: target?.serial ?? "",
+                adb: target?.serial ?? latest?.adbOffline?.find(d => d.id === id)?.serial ?? "",
                 localTransport: target?.transport,
                 active: !!target,
             };
